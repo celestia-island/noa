@@ -82,13 +82,13 @@ jobs:
         node-version: 22
 
     - name: Install frontend deps
-      run: corepack pnpm@11.18.0 install --frozen-lockfile
+      run: corepack pnpm@12.16.1 install --frozen-lockfile
 
     - name: WebUI typecheck
-      run: corepack pnpm@11.18.0 --filter @celestia-island/noa-webui typecheck
+      run: corepack pnpm@12.16.1 --filter @celestia-island/noa-webui typecheck
 
     - name: WebUI test
-      run: corepack pnpm@11.18.0 --filter @celestia-island/noa-webui test
+      run: corepack pnpm@12.16.1 --filter @celestia-island/noa-webui test
 
     - name: WebUI build
-      run: corepack pnpm@11.18.0 --filter @celestia-island/noa-webui build
+      run: corepack pnpm@12.16.1 --filter @celestia-island/noa-webui build

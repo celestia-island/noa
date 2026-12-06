@@ -17,14 +17,14 @@
     "vue-router": "^5"
   },
   "devDependencies": {
-    "@vitejs/plugin-vue": "^*",
-    "@vitejs/plugin-vue-jsx": "^*",
-    "@vue/test-utils": "^*",
-    "happy-dom": "^*",
+    "@vitejs/plugin-vue": "*",
+    "@vitejs/plugin-vue-jsx": "*",
+    "@vue/test-utils": "*",
+    "happy-dom": "*",
     "sass-embedded": "^1",
-    "typescript": "^*",
-    "vite": "^*",
-    "vitest": "^*",
-    "vue-tsc": "^*"
+    "typescript": "*",
+    "vite": "*",
+    "vitest": "*",
+    "vue-tsc": "*"
   }
 }
