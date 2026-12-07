@@ -11,6 +11,11 @@ allowBuilds:
 # (published by our own OIDC pipelines; entries must be exact names).
 minimumReleaseAge: 1440
 minimumReleaseAgeExclude:
+  # Same-day pickup (2026-12-06): @celestia-island/kirino (workspace-wide pnpm 12 lockfile refresh).
+  - "@celestia-island/kirino@0.13.0"
+  # Bare name for resolution: first-party family packages republish frequently
+  # and the release-age gate would otherwise keep consumers on stale versions.
+  - '@celestia-island/kirino'
   # Bare-name entries do not gate-exempt in pnpm 11 — the exact version pin
   # is the working form (same lesson as chest/erp's lists).
   - '@celestia-island/hikari'
