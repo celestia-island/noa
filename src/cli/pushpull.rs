@@ -183,17 +183,27 @@ fn pick_server_token(server: Option<String>, api: Option<String>) -> Option<Stri
         .find(|v| !v.is_empty())
 }
 
-fn print_remote_refs(label: &str, refs: &[crate::remote::RemoteRef]) {
+/// Prints the ref list. Names and ids are server-controlled, so both pass
+/// through the bearer redaction before reaching stdout: `noa` prints the
+/// error chain verbatim and nothing outside the remote module redacts.
+fn print_remote_refs(label: &str, refs: &[crate::remote::RemoteRef], token: &str) {
     if refs.is_empty() {
         println!("No remote refs found.");
         return;
     }
+    let redact = |text: &str| -> String {
+        if token.is_empty() {
+            text.to_string()
+        } else {
+            text.replace(token, "<redacted>")
+        }
+    };
     println!("Remote refs from {label}:");
     for r in refs {
         // Abbreviate on a char boundary: the id is server-controlled, and a
         // byte slice could split a multi-byte character and panic.
         let short: String = r.commit_hash.chars().take(12).collect();
-        println!("  {} -> {}", r.name, short);
+        println!("  {} -> {}", redact(&r.name), redact(&short));
     }
 }
 
@@ -216,14 +226,14 @@ pub async fn run_fetch(target_name: &str) -> Result<()> {
         })?;
         let backend = crate::remote::NoaServerBackend::new(&base, &token)?;
         let refs = crate::remote::RemoteBackend::list_refs(&backend, "").await?;
-        print_remote_refs(target_name, &refs);
+        print_remote_refs(target_name, &refs, &token);
         return Ok(());
     }
 
     let backend = crate::git::GitBackend::new();
     let refs = crate::remote::RemoteBackend::list_refs(&backend, &remote.url).await?;
 
-    print_remote_refs(target_name, &refs);
+    print_remote_refs(target_name, &refs, "");
     Ok(())
 }
 
