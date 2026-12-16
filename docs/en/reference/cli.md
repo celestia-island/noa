@@ -52,6 +52,33 @@ noa push origin master
 Pushes go through receive-pack and require an authenticated identity (the token doubles as the
 password; the role must have write).
 
+## Native pull from a noa-server
+
+Repositories registered on noa-server with `origin = manual` have no git mirror, so
+`clone` / `pull` / `push` (which all shell out to git) cannot reach them. A remote added with
+`--noa` talks to the server's own read API instead (`/api/v1/refs`, `/snapshots`,
+`/tree/{hash}`, `/blob/{hash}`):
+
+```bash
+noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
+NOA_SERVER_TOKEN=<bearer> noa pull -r rsoc
+noa fetch -r rsoc   # lists every ref the server knows
+```
+
+- The URL is `<server base>/<repo>/<branch>`: the first path segment is the repository and the
+  rest is the branch (branches may contain `/`).
+- `pull` selects the ref `<repo>/<branch>`, falling back to `mirror/<repo>/<branch>` when only the
+  mirrored form exists; it pages the global snapshot list until that snapshot appears, fetches
+  every tree and blob into the local object store (hash-verified), writes the files under the
+  workspace, and advances the `HEAD` ref and the `default` workspace head to the snapshot.
+- The bearer token is read from `NOA_SERVER_TOKEN` (fallback `NOA_API_TOKEN`) and is never
+  persisted into `.noa/config`.
+- Only files present in the snapshot are written; files already on disk that the snapshot does not
+  mention are left alone (this is a materialization, not a clean checkout). A tree entry that
+  would land outside the workspace or inside `.noa/` aborts the pull before anything is written.
+- `push` is not available over this lane; mirror repositories keep working through their git
+  remote.
+
 ## verify and the ledger
 
 `noa verify` is the CLI writer for the verification ledger: records are appended to the current

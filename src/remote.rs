@@ -1,5 +1,9 @@
+mod noa_server;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+
+pub use noa_server::{pull_from_server, split_remote_url, NoaServerBackend, PullOutcome};
 
 use crate::error::Result;
 

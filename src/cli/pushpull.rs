@@ -88,6 +88,12 @@ pub async fn run_pull(remote_name: &str) -> Result<()> {
         .get_remote(remote_name)
         .ok_or_else(|| anyhow::anyhow!("remote '{remote_name}' not found"))?
         .clone();
+    if remote.protocol == crate::config::RemoteProtocol::Noa {
+        // The native lane reopens the repository (redb allows one opener),
+        // so release this handle before handing over.
+        drop(repo);
+        return run_pull_noa(&root, &remote).await;
+    }
     crate::git::export::validate_git_url(&remote.url)?;
     let root_pull = root.clone();
     let url_for_pull = inject_git_creds(&remote.url);
@@ -130,6 +136,63 @@ pub async fn run_pull(remote_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Native pull through a noa-server read API (the `remote add --noa` kind).
+///
+/// The remote URL carries the target: `<server base>/<repo>/<branch>`. The
+/// bearer token comes from the environment only and is never persisted.
+async fn run_pull_noa(root: &std::path::Path, remote: &crate::config::RemoteConfig) -> Result<()> {
+    let (base, repo_name, branch) = crate::remote::split_remote_url(&remote.url)?;
+    let token = server_token_from_env().ok_or_else(|| {
+        anyhow::anyhow!(
+            "noa remote '{}' needs a bearer token: set NOA_SERVER_TOKEN (or NOA_API_TOKEN)",
+            remote.name
+        )
+    })?;
+    let outcome = crate::remote::pull_from_server(root, &base, &token, &repo_name, &branch).await?;
+    println!(
+        "Pulled from {}: {} -> snapshot {} ({} files, {} bytes)",
+        remote.name,
+        outcome.ref_name,
+        outcome.snapshot_id,
+        outcome.files_written,
+        outcome.bytes_written
+    );
+    Ok(())
+}
+
+/// Bearer token for a noa-server remote: `NOA_SERVER_TOKEN`, falling back to
+/// `NOA_API_TOKEN` (the server-side name, convenient on a host that already
+/// runs one). Transport-only: never written into the repo config.
+pub(crate) fn server_token_from_env() -> Option<String> {
+    pick_server_token(
+        std::env::var("NOA_SERVER_TOKEN").ok(),
+        std::env::var("NOA_API_TOKEN").ok(),
+    )
+}
+
+fn pick_server_token(server: Option<String>, api: Option<String>) -> Option<String> {
+    server
+        .into_iter()
+        .chain(api)
+        .map(|v| v.trim().to_string())
+        .find(|v| !v.is_empty())
+}
+
+fn print_remote_refs(label: &str, refs: &[crate::remote::RemoteRef]) {
+    if refs.is_empty() {
+        println!("No remote refs found.");
+        return;
+    }
+    println!("Remote refs from {label}:");
+    for r in refs {
+        println!(
+            "  {} -> {}",
+            r.name,
+            &r.commit_hash[..12.min(r.commit_hash.len())]
+        );
+    }
+}
+
 pub async fn run_fetch(target_name: &str) -> Result<()> {
     let root = Repository::find(std::path::Path::new("."))?;
     let repo = Repository::open(&root)?;
@@ -140,22 +203,23 @@ pub async fn run_fetch(target_name: &str) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("remote '{target_name}' not found"))?
         .clone();
 
-    let backend = crate::git::GitBackend::new();
-    let refs = crate::remote::RemoteBackend::list_refs(&backend, &remote.url).await?;
-
-    if refs.is_empty() {
-        println!("No remote refs found.");
+    if remote.protocol == crate::config::RemoteProtocol::Noa {
+        let (base, _, _) = crate::remote::split_remote_url(&remote.url)?;
+        let token = server_token_from_env().ok_or_else(|| {
+            anyhow::anyhow!(
+                "noa remote '{target_name}' needs a bearer token: set NOA_SERVER_TOKEN (or NOA_API_TOKEN)"
+            )
+        })?;
+        let backend = crate::remote::NoaServerBackend::new(&base, &token)?;
+        let refs = crate::remote::RemoteBackend::list_refs(&backend, "").await?;
+        print_remote_refs(target_name, &refs);
         return Ok(());
     }
 
-    println!("Remote refs from {target_name}:");
-    for r in &refs {
-        println!(
-            "  {} -> {}",
-            r.name,
-            &r.commit_hash[..12.min(r.commit_hash.len())]
-        );
-    }
+    let backend = crate::git::GitBackend::new();
+    let refs = crate::remote::RemoteBackend::list_refs(&backend, &remote.url).await?;
+
+    print_remote_refs(target_name, &refs);
     Ok(())
 }
 
@@ -324,6 +388,35 @@ mod tests {
     fn test_validate_svn_url_invalid_scheme() {
         assert!(validate_svn_url("ftp://example.com/repo").is_err());
         assert!(validate_svn_url("git://example.com/repo").is_err());
+    }
+
+    #[test]
+    fn server_token_prefers_the_dedicated_variable() {
+        assert_eq!(
+            pick_server_token(Some(" dedicated ".into()), Some("api".into())),
+            Some("dedicated".to_string())
+        );
+    }
+
+    #[test]
+    fn server_token_falls_back_to_the_api_variable() {
+        assert_eq!(
+            pick_server_token(None, Some(" api ".into())),
+            Some("api".to_string())
+        );
+        assert_eq!(
+            pick_server_token(Some("  ".into()), Some("api".into())),
+            Some("api".to_string())
+        );
+    }
+
+    #[test]
+    fn server_token_absent_is_none() {
+        assert_eq!(pick_server_token(None, None), None);
+        assert_eq!(
+            pick_server_token(Some(String::new()), Some(String::new())),
+            None
+        );
     }
 }
 
