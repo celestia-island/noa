@@ -67,9 +67,15 @@ noa fetch -r rsoc   # liste toutes les refs connues du serveur
 - Le jeton bearer est lu depuis `NOA_SERVER_TOKEN` (repli `NOA_API_TOKEN`) et n'est jamais
   persisté dans `.noa/config`.
 - Seuls les fichiers présents dans l'instantané sont écrits ; ceux déjà sur le disque et absents de
-  l'instantané restent intacts (c'est une matérialisation, pas un checkout propre). Une entrée
-  d'arborescence qui atterrirait hors de l'espace de travail ou dans `.noa/` interrompt le pull
-  avant toute écriture.
+  l'instantané restent intacts (c'est une matérialisation, pas un checkout propre), et un lien
+  symbolique déjà présent sur un chemin n'est ni suivi ni supprimé — l'entrée en conflit est refusée.
+- Un pull refusé n'écrit **aucun fichier de l'espace de travail** : chaque chemin est validé avant la
+  première écriture (une entrée qui atterrirait hors de l'espace de travail ou dans `.noa/` ou
+  `.git/` à n'importe quelle profondeur, ou qui contient un composant `.`/`..`, est refusée) et un
+  échec en cours de route restaure tout ce que le pull a touché. Il a pu déjà initialiser `.noa/`
+  et stocker les objets récupérés.
+- Une ref pointant sur le sentinelle `noa_empty` saute le scan des instantanés et ne matérialise
+  rien ; les deux têtes sont fixées à la sentinelle.
 - `push` n'est pas disponible sur cette voie ; les dépôts miroirs continuent de fonctionner via
   leur distant git.
 

@@ -67,9 +67,15 @@ noa fetch -r rsoc   # lista todas las refs que conoce el servidor
 - El token bearer se lee de `NOA_SERVER_TOKEN` (o `NOA_API_TOKEN` como alternativa) y nunca se
   persiste en `.noa/config`.
 - Solo se escriben los archivos presentes en la instantánea; los que ya están en disco y no aparecen
-  en ella quedan intactos (es una materialización, no un checkout limpio). Una entrada de árbol que
-  fuera a caer fuera del espacio de trabajo o dentro de `.noa/` aborta el pull antes de escribir
-  nada.
+  en ella quedan intactos (es una materialización, no un checkout limpio), y un enlace simbólico ya
+  presente en una ruta no se sigue ni se borra: la entrada en conflicto se rechaza.
+- Un pull rechazado no escribe **ningún archivo del espacio de trabajo**: todas las rutas se validan
+  antes de la primera escritura (se rechaza una entrada que caería fuera del espacio de trabajo o
+  dentro de `.noa/` o `.git/` a cualquier profundidad, o que tiene un componente `.`/`..`) y un
+  fallo a mitad restaura todo lo que el pull tocó. Puede haber inicializado ya `.noa/` y guardado
+  los objetos descargados.
+- Una ref que apunta al centinela `noa_empty` omite el escaneo de instantáneas y no materializa
+  nada; ambas cabezas se fijan al centinela.
 - `push` no está disponible por esta vía; los repositorios espejo siguen funcionando por su remoto
   git.
 

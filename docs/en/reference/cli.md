@@ -74,9 +74,14 @@ noa fetch -r rsoc   # lists every ref the server knows
 - The bearer token is read from `NOA_SERVER_TOKEN` (fallback `NOA_API_TOKEN`) and is never
   persisted into `.noa/config`.
 - Only files present in the snapshot are written; files already on disk that the snapshot does not
-  mention are left alone (this is a materialization, not a clean checkout). A tree entry that
-  would land outside the workspace or inside `.noa/` or `.git/` (at any depth), or that has a
-  `.`/`..` component, aborts the pull before anything is written.
+  mention are left alone (this is a materialization, not a clean checkout), and a symlink already
+  on a path is never followed or deleted — the conflicting entry is refused.
+- A refused pull writes **no workspace files**: every path is validated before the first write
+  (a tree entry that would land outside the workspace or inside `.noa/` or `.git/` at any depth,
+  or that has a `.`/`..` component, is refused) and a failure part-way restores what the pull
+  touched. It may already have initialized `.noa/` and stored the objects it fetched.
+- A ref pointing at the `noa_empty` sentinel skips the snapshot scan and materializes nothing;
+  both heads are set to the sentinel.
 - `push` is not available over this lane; mirror repositories keep working through their git
   remote.
 
