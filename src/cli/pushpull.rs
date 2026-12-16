@@ -55,6 +55,11 @@ pub async fn run_push(remote_name: &str) -> Result<()> {
         .get_remote(remote_name)
         .ok_or_else(|| anyhow::anyhow!("remote '{remote_name}' not found"))?
         .clone();
+    if remote.protocol == crate::config::RemoteProtocol::Noa {
+        anyhow::bail!(
+            "remote '{remote_name}' is a noa-server remote: push over the native protocol is not implemented; use a git remote"
+        );
+    }
     let db = Arc::clone(&repo.db);
     let remote_url = remote.url.clone();
     let remote_name_owned = remote_name.to_string();
@@ -185,11 +190,10 @@ fn print_remote_refs(label: &str, refs: &[crate::remote::RemoteRef]) {
     }
     println!("Remote refs from {label}:");
     for r in refs {
-        println!(
-            "  {} -> {}",
-            r.name,
-            &r.commit_hash[..12.min(r.commit_hash.len())]
-        );
+        // Abbreviate on a char boundary: the id is server-controlled, and a
+        // byte slice could split a multi-byte character and panic.
+        let short: String = r.commit_hash.chars().take(12).collect();
+        println!("  {} -> {}", r.name, short);
     }
 }
 

@@ -44,6 +44,35 @@ noa push origin master
 
 El push va por receive-pack y requiere una identidad autenticada (el token hace de contraseña; el rol debe permitir escribir). Ten en cuenta que `noa push` publica **la instantánea actual del espacio de trabajo** (serializada en el cliente como commit git `[noa export]`) — tras editar, ejecuta primero `noa snapshot create` y luego haz push; hacer push directamente con cambios sin instantánea publica una instantánea obsoleta.
 
+## Pull nativo desde un noa-server
+
+Los repositorios registrados en noa-server con `origin = manual` no tienen espejo git, así que
+`clone` / `pull` / `push` (que usan subprocesos de git) no pueden alcanzarlos. Un remoto añadido
+con `--noa` habla con la API de lectura del propio servidor (`/api/v1/refs`, `/snapshots`,
+`/tree/{hash}`, `/blob/{hash}`):
+
+```bash
+noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
+NOA_SERVER_TOKEN=<bearer> noa pull -r rsoc
+noa fetch -r rsoc   # lista todas las refs que conoce el servidor
+```
+
+- La URL es `<server base>/<repo>/<branch>`: el primer segmento es el repositorio y el resto es la
+  rama (las ramas pueden contener `/`).
+- `pull` selecciona la ref `<repo>/<branch>`, y si no existe recurre a
+  `mirror/<repo>/<branch>`; pagina la lista global de instantáneas hasta encontrar la suya,
+  descarga cada tree y blob al almacén de objetos local (con verificación de hash), escribe los
+  archivos bajo el espacio de trabajo y avanza la ref `HEAD` y la cabeza del espacio de trabajo
+  `default` hasta esa instantánea.
+- El token bearer se lee de `NOA_SERVER_TOKEN` (o `NOA_API_TOKEN` como alternativa) y nunca se
+  persiste en `.noa/config`.
+- Solo se escriben los archivos presentes en la instantánea; los que ya están en disco y no aparecen
+  en ella quedan intactos (es una materialización, no un checkout limpio). Una entrada de árbol que
+  fuera a caer fuera del espacio de trabajo o dentro de `.noa/` aborta el pull antes de escribir
+  nada.
+- `push` no está disponible por esta vía; los repositorios espejo siguen funcionando por su remoto
+  git.
+
 ## verify y el registro
 
 `noa verify` es el escritor CLI del registro de verificación: los registros se añaden, con el schema `verify.run/1`, al log de agente del espacio de trabajo actual (JSONL, solo adición). Un registro puede llevar un enlace `hardware=<hw-id>` (junto con el audit por registro de hardware del lado del espacio de trabajo).

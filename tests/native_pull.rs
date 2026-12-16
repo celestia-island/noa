@@ -276,7 +276,6 @@ async fn cli_remote_add_noa_and_pull_dispatch_to_the_native_path() {
     let srv = repo.config.get_remote("srv").unwrap();
     assert_eq!(srv.protocol, libnoa::config::RemoteProtocol::Noa);
     assert_eq!(srv.url, url);
-    assert!(!config_text.contains(TOKEN), "the token never persists");
     drop(repo);
 
     // Without a token the pull refuses with a hint naming the variable.
@@ -314,4 +313,101 @@ async fn cli_remote_add_noa_and_pull_dispatch_to_the_native_path() {
         repo.ref_store().unwrap().get("HEAD").await.unwrap(),
         Some(seeded.snapshot_id.clone())
     );
+    drop(repo);
+
+    // A pull that USED the token must not have persisted it anywhere in the
+    // repo config (the token only ever travels in the Authorization header).
+    let config_after = std::fs::read_to_string(work.join(".noa/config")).unwrap();
+    assert!(
+        !config_after.contains(TOKEN),
+        "the bearer token must never be persisted: {config_after}"
+    );
+    let gitignore = std::fs::read_to_string(work.join(".gitignore")).unwrap_or_default();
+    assert!(!gitignore.contains(TOKEN));
+
+    // `fetch -r` on a noa remote lists the server refs (abbreviated id).
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_noa"))
+        .args(["fetch", "-r", "srv"])
+        .current_dir(&work)
+        .env_remove("NOA_SERVER_TOKEN")
+        .env("NOA_API_TOKEN", TOKEN)
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let listing = stdout(&out);
+    let short: String = seeded.snapshot_id.0.chars().take(12).collect();
+    assert!(
+        listing.contains(&format!("{REPO}/{BRANCH} -> {short}")),
+        "{listing}"
+    );
+    assert!(!listing.contains(TOKEN));
+
+    // `push -r` on a noa remote is refused BEFORE any git export happens:
+    // the refusal must not have created `.git`.
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_noa"))
+        .args(["push", "-r", "srv"])
+        .current_dir(&work)
+        .env_remove("NOA_SERVER_TOKEN")
+        .env("NOA_API_TOKEN", TOKEN)
+        .output()
+        .await
+        .unwrap();
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("not implemented"), "{err}");
+    assert!(
+        !work.join(".git").exists(),
+        "a refused push must not run the git export"
+    );
+}
+
+/// Proof that the public re-exports line up with the PR contract: this test is
+/// compiled as an external consumer crate (like scepter's), so every name
+/// listed here must be reachable through `libnoa::remote`.
+#[test]
+fn remote_contract_is_reachable_from_an_external_consumer() {
+    use libnoa::remote::{
+        pull_from_server, select_ref, split_remote_url, NoaServerBackend, PullOutcome,
+        CONNECT_TIMEOUT, DEFAULT_MAX_PAGES, DEFAULT_PAGE_SIZE, MAX_BLOB_BODY_BYTES,
+        MAX_JSON_BODY_BYTES, MAX_PAGE_SIZE, MAX_RETRIES, MAX_RETRY_DELAY, MAX_TREE_DEPTH, PROTOCOL,
+        REQUEST_TIMEOUT,
+    };
+    let refs = vec![
+        libnoa::remote::RemoteRef {
+            name: "repo/main".to_string(),
+            commit_hash: "noa_".to_string() + &"ab".repeat(32),
+        },
+        libnoa::remote::RemoteRef {
+            name: "repo/dev".to_string(),
+            commit_hash: "noa_".to_string() + &"cd".repeat(32),
+        },
+    ];
+    let picked = select_ref(&refs, "repo", "dev").unwrap();
+    assert!(picked.commit_hash.starts_with("noa_cd"));
+    let (base, repo, branch) = split_remote_url("http://127.0.0.1:3016/repo/dev").unwrap();
+    assert_eq!(
+        (base.as_str(), repo.as_str(), branch.as_str()),
+        ("http://127.0.0.1:3016", "repo", "dev")
+    );
+    assert_eq!(PROTOCOL, "noa");
+    assert_eq!(DEFAULT_PAGE_SIZE, 200);
+    assert_eq!(DEFAULT_MAX_PAGES, 200);
+    const {
+        assert!(MAX_PAGE_SIZE >= DEFAULT_PAGE_SIZE);
+        assert!(MAX_JSON_BODY_BYTES > 0 && MAX_BLOB_BODY_BYTES >= MAX_JSON_BODY_BYTES);
+        assert!(MAX_RETRIES > 0 && !MAX_RETRY_DELAY.is_zero() && MAX_TREE_DEPTH > 0);
+        assert!(!CONNECT_TIMEOUT.is_zero() && !REQUEST_TIMEOUT.is_zero());
+    }
+    let _backend: fn(&str, &str) -> anyhow::Result<NoaServerBackend> = NoaServerBackend::new;
+    // An async fn cannot be coerced to a plain fn pointer; referencing it proves
+    // the re-export resolves for an external crate.
+    let _ = pull_from_server;
+    let outcome = PullOutcome {
+        snapshot_id: String::new(),
+        ref_name: String::new(),
+        files_written: 0,
+        bytes_written: 0,
+    };
+    assert_eq!(outcome.files_written, 0);
 }

@@ -44,6 +44,32 @@ noa push origin master
 
 push は receive-pack を通り、認証済みのアイデンティティを必要とします（トークンがパスワードを兼ねます。ロールは書き込み可能でなければなりません）。`noa push` が公開するのは**現在のワークスペースのスナップショット**である点に注意してください（クライアント側で `[noa export]` git コミットへシリアライズされます）——編集したらまず `noa snapshot create` を実行してから push してください。スナップショット化していない変更をそのまま push すると、古いスナップショットが公開されます。
 
+## noa-server からのネイティブ pull
+
+noa-server に `origin = manual` で登録されたリポジトリには git ミラーがありません。そのため
+`clone` / `pull` / `push`（いずれも git サブプロセス）では到達できません。`--noa` を付けて
+追加したリモートは、代わりにサーバー自身の読み取り API（`/api/v1/refs`、`/snapshots`、
+`/tree/{hash}`、`/blob/{hash}`）を利用します：
+
+```bash
+noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
+NOA_SERVER_TOKEN=<bearer> noa pull -r rsoc
+noa fetch -r rsoc   # サーバーが知るすべての ref を一覧表示
+```
+
+- URL は `<server base>/<repo>/<branch>` です。最初のパスセグメントがリポジトリ、残りがブランチ
+  です（ブランチには `/` を含められます）。
+- `pull` は ref `<repo>/<branch>` を選び、無ければ `mirror/<repo>/<branch>` にフォールバック
+  します。グローバルのスナップショット一覧をページ送りして目的のスナップショットを見つけ、すべての
+  tree と blob をローカルオブジェクトストアへ取り込み（ハッシュ検証つき）、ファイルをワークスペースへ
+  書き出し、`HEAD` ref と `default` ワークスペースの head をそのスナップショットへ進めます。
+- bearer トークンは `NOA_SERVER_TOKEN`（フォールバックは `NOA_API_TOKEN`）から読み取られ、
+  `.noa/config` には決して書き込まれません。
+- スナップショットに存在するファイルだけを書き込みます。ディスク上にあってスナップショットに無いファイルは
+  そのまま残します（これはマテリアライズであり、クリーンな checkout ではありません）。ワークスペースの
+  外や `.noa/` の中に落ちるツリーエントリは、何かを書き込む前に pull を中止させます。
+- この経路では `push` は利用できません。ミラーリポジトリは git リモート経由で従来どおり動作します。
+
 ## verify と台帳
 
 `noa verify` は検証台帳の CLI ライターです: レコードは `verify.run/1` スキーマで、現在のワークスペースのエージェントログ（JSONL、追記専用）へ追記されます。レコードは `hardware=<hw-id>` のバインディングを運べます（ワークスペース側のハードウェアレジストリ監査と連携します）。

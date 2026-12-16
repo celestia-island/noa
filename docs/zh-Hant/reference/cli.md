@@ -50,6 +50,27 @@ noa push origin master
 **目前工作區快照**（用戶端側序列化為 `[noa export]` git 提交）——編輯後先 `noa snapshot create`
 再 push；直接 push 未快照的改動會發布舊快照。
 
+## 從 noa-server 原生拉取
+
+在 noa-server 上以 `origin = manual` 註冊的倉庫沒有 git 鏡像，因此 `clone` / `pull` / `push`
+（全都走 git 子行程）無法存取它們。以 `--noa` 加入的遠端改為存取伺服器自己的讀取 API
+（`/api/v1/refs`、`/snapshots`、`/tree/{hash}`、`/blob/{hash}`）：
+
+```bash
+noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
+NOA_SERVER_TOKEN=<bearer> noa pull -r rsoc
+noa fetch -r rsoc   # 列出伺服器知道的所有 ref
+```
+
+- URL 形式為 `<server base>/<repo>/<branch>`：第一段路徑是倉庫，其後是分支（分支可含 `/`）。
+- `pull` 選擇 ref `<repo>/<branch>`，不存在時回退到 `mirror/<repo>/<branch>`；它分頁掃描全域
+  快照列表直到找到該快照，把所有 tree 與 blob 拉進本機物件庫（逐一校驗雜湊），把檔案寫到工作區，
+  並把 `HEAD` ref 與 `default` 工作區頭推進到該快照。
+- bearer token 從 `NOA_SERVER_TOKEN`（回退 `NOA_API_TOKEN`）讀取，絕不寫入 `.noa/config`。
+- 只寫快照裡存在的檔案；磁碟上已有而快照未提及的檔案保持不變（這是物化，不是乾淨的 checkout）。
+  任何會落到工作區之外或 `.noa/` 之內的樹條目都會在寫入任何檔案前中止本次拉取。
+- 這一通道不支援 `push`；鏡像倉庫繼續透過其 git 遠端工作。
+
 ## verify 與帳本
 
 `noa verify` 是驗證帳本的 CLI 寫入者：紀錄以 `verify.run/1` schema 附加到目前工作區的

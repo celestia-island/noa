@@ -44,6 +44,35 @@ noa push origin master
 
 Le push passe par receive-pack et exige une identité authentifiée (le token fait office de mot de passe ; le rôle doit autoriser l'écriture). Notez que `noa push` publie **l'instantané courant de l'espace de travail** (sérialisé côté client en commit git `[noa export]`) — après vos modifications, exécutez d'abord `noa snapshot create` puis poussez ; pousser directement des changements non instantanés publie un instantané périmé.
 
+## Pull natif depuis un noa-server
+
+Les dépôts enregistrés sur noa-server avec `origin = manual` n'ont pas de miroir git : `clone` /
+`pull` / `push` (qui passent tous par un sous-processus git) ne peuvent pas les atteindre. Un
+distant ajouté avec `--noa` s'adresse à l'API de lecture du serveur (`/api/v1/refs`, `/snapshots`,
+`/tree/{hash}`, `/blob/{hash}`) :
+
+```bash
+noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
+NOA_SERVER_TOKEN=<bearer> noa pull -r rsoc
+noa fetch -r rsoc   # liste toutes les refs connues du serveur
+```
+
+- L'URL est `<server base>/<repo>/<branch>` : le premier segment est le dépôt, le reste est la
+  branche (les branches peuvent contenir `/`).
+- `pull` sélectionne la ref `<repo>/<branch>`, puis `mirror/<repo>/<branch>` si elle n'existe pas ;
+  il parcourt la liste globale des instantanés page par page jusqu'à trouver celui visé, récupère
+  chaque tree et blob dans le magasin d'objets local (hachage vérifié), écrit les fichiers sous
+  l'espace de travail, et avance la ref `HEAD` ainsi que la tête de l'espace de travail `default`
+  jusqu'à cet instantané.
+- Le jeton bearer est lu depuis `NOA_SERVER_TOKEN` (repli `NOA_API_TOKEN`) et n'est jamais
+  persisté dans `.noa/config`.
+- Seuls les fichiers présents dans l'instantané sont écrits ; ceux déjà sur le disque et absents de
+  l'instantané restent intacts (c'est une matérialisation, pas un checkout propre). Une entrée
+  d'arborescence qui atterrirait hors de l'espace de travail ou dans `.noa/` interrompt le pull
+  avant toute écriture.
+- `push` n'est pas disponible sur cette voie ; les dépôts miroirs continuent de fonctionner via
+  leur distant git.
+
 ## verify et le registre
 
 `noa verify` est l'écrivain CLI du registre de vérification : les enregistrements sont ajoutés, selon le schema `verify.run/1`, au journal d'agent de l'espace de travail courant (JSONL, ajout seul). Un enregistrement peut porter une liaison `hardware=<hw-id>` (de pair avec l'audit par registre matériel côté espace de travail).

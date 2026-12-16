@@ -3,7 +3,11 @@ mod noa_server;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-pub use noa_server::{pull_from_server, split_remote_url, NoaServerBackend, PullOutcome};
+pub use noa_server::{
+    pull_from_server, select_ref, split_remote_url, NoaServerBackend, PullOutcome, CONNECT_TIMEOUT,
+    DEFAULT_MAX_PAGES, DEFAULT_PAGE_SIZE, MAX_BLOB_BODY_BYTES, MAX_JSON_BODY_BYTES, MAX_PAGE_SIZE,
+    MAX_RETRIES, MAX_RETRY_DELAY, MAX_TREE_DEPTH, PROTOCOL, REQUEST_TIMEOUT,
+};
 
 use crate::error::Result;
 

@@ -57,6 +57,31 @@ noa push origin master
 `noa snapshot create`를 실행하고 푸시하세요; 스냅샷으로 만들지 않은 변경을
 그대로 푸시하면 오래된 스냅샷이 게시됩니다.
 
+## noa-server에서 네이티브 pull
+
+noa-server에 `origin = manual`로 등록된 저장소에는 git 미러가 없으므로 `clone` / `pull` /
+`push`(모두 git 서브프로세스)로는 접근할 수 없습니다. `--noa`로 추가한 원격은 대신 서버 자신의
+읽기 API(`/api/v1/refs`, `/snapshots`, `/tree/{hash}`, `/blob/{hash}`)를 사용합니다:
+
+```bash
+noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
+NOA_SERVER_TOKEN=<bearer> noa pull -r rsoc
+noa fetch -r rsoc   # 서버가 아는 모든 ref 나열
+```
+
+- URL은 `<server base>/<repo>/<branch>`입니다. 첫 경로 세그먼트가 저장소이고 나머지가 브랜치입니다
+  (브랜치에는 `/`가 들어갈 수 있습니다).
+- `pull`은 ref `<repo>/<branch>`를 선택하고 없으면 `mirror/<repo>/<branch>`로 폴백합니다. 전역
+  스냅샷 목록을 페이지 단위로 훑어 해당 스냅샷을 찾고, 모든 tree와 blob을 로컬 오브젝트 스토어로
+  가져와(해시 검증) 파일을 워크스페이스에 쓰고, `HEAD` ref와 `default` 워크스페이스 head를 그
+  스냅샷으로 진행시킵니다.
+- bearer 토큰은 `NOA_SERVER_TOKEN`(`NOA_API_TOKEN` 폴백)에서 읽으며 `.noa/config`에 결코 기록되지
+  않습니다.
+- 스냅샷에 있는 파일만 씁니다. 디스크에 이미 있고 스냅샷에 없는 파일은 그대로 둡니다(이는
+  materialize이며 클린 checkout이 아닙니다). 워크스페이스 밖이나 `.noa/` 안으로 떨어지는 트리 엔트리는
+  아무것도 쓰기 전에 pull을 중단시킵니다.
+- 이 경로에서는 `push`를 사용할 수 없습니다. 미러 저장소는 git 원격으로 계속 동작합니다.
+
 ## verify와 장부
 
 `noa verify`는 검증 장부(verification ledger)의 CLI 기록기입니다: 기록은

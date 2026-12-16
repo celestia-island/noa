@@ -75,7 +75,8 @@ noa fetch -r rsoc   # lists every ref the server knows
   persisted into `.noa/config`.
 - Only files present in the snapshot are written; files already on disk that the snapshot does not
   mention are left alone (this is a materialization, not a clean checkout). A tree entry that
-  would land outside the workspace or inside `.noa/` aborts the pull before anything is written.
+  would land outside the workspace or inside `.noa/` or `.git/` (at any depth), or that has a
+  `.`/`..` component, aborts the pull before anything is written.
 - `push` is not available over this lane; mirror repositories keep working through their git
   remote.
 
