@@ -44,6 +44,35 @@ noa push origin master
 
 El push va por receive-pack y requiere una identidad autenticada (el token hace de contraseña; el rol debe permitir escribir). Ten en cuenta que `noa push` publica **la instantánea actual del espacio de trabajo** (serializada en el cliente como commit git `[noa export]`) — tras editar, ejecuta primero `noa snapshot create` y luego haz push; hacer push directamente con cambios sin instantánea publica una instantánea obsoleta.
 
+## Remotos nativos en un noa-server
+
+Los repositorios registrados en noa-server con `origin = manual` no tienen espejo git, así que las
+vías `clone` / `pull` / `push` basadas en git no pueden alcanzarlos. Un remoto añadido con `--noa`
+habla con la API de lectura del servidor (`/api/v1/refs`, `/snapshots`, `/tree/{hash}`,
+`/blob/{hash}`):
+
+```bash
+noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
+NOA_SERVER_TOKEN=<bearer> noa fetch -r rsoc   # lista todas las refs que conoce el servidor
+```
+
+Ambos comandos necesitan el bearer, leído de `NOA_SERVER_TOKEN` (alternativa `NOA_API_TOKEN`); nunca
+se persiste en `.noa/config`.
+
+- La URL es `<server base>/<repo>/<branch>`: el primer segmento es el repositorio y el resto la rama.
+- `fetch` lista las refs del servidor con su id abreviado. Los nombres se comparan completos; una ref
+  con caracteres de control, un segmento vacío/`.`/`..` o más de 128 bytes se **omite con un aviso**,
+  de modo que una sola ref inusual no rompa la lista.
+- La capa de datos también expone `libnoa::remote::pull_plan_from_server`, que descarga todos los trees
+  y blobs de una instantánea al almacén de objetos local y devuelve un `PullPlan` en memoria, **sin
+  escribir ningún archivo del espacio de trabajo**.
+- El trabajo está acotado: 256 niveles de anidamiento, 2^20 entradas vivas, 256 MiB de expansión
+  contada, 2^18 blobs y 8 GiB de bytes de blob por plan. Al superarlo falla de inmediato.
+- Un registro de instantánea cuyo `author`, `message`, `workspace` o `parents` contenga el bearer se
+  **rechaza** (fail-closed).
+- Esta vía admite `noa fetch` hoy; la materialización (`noa pull -r`) vive en el cambio de
+  materialización apilado.
+
 ## verify y el registro
 
 `noa verify` es el escritor CLI del registro de verificación: los registros se añaden, con el schema `verify.run/1`, al log de agente del espacio de trabajo actual (JSONL, solo adición). Un registro puede llevar un enlace `hardware=<hw-id>` (junto con el audit por registro de hardware del lado del espacio de trabajo).

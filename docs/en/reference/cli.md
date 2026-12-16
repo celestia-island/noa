@@ -52,6 +52,38 @@ noa push origin master
 Pushes go through receive-pack and require an authenticated identity (the token doubles as the
 password; the role must have write).
 
+## Native remotes on a noa-server
+
+Repositories registered on noa-server with `origin = manual` have no git mirror, so the
+git-backed `clone` / `pull` / `push` lanes cannot reach them. A remote added with `--noa`
+talks to the server's own read API instead (`/api/v1/refs`, `/snapshots`, `/tree/{hash}`,
+`/blob/{hash}`):
+
+```bash
+noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
+NOA_SERVER_TOKEN=<bearer> noa fetch -r rsoc   # lists every ref the server knows
+```
+
+Both commands need the bearer, read from `NOA_SERVER_TOKEN` (fallback `NOA_API_TOKEN`); it is
+never persisted into `.noa/config`.
+
+- The URL is `<server base>/<repo>/<branch>`: the first path segment is the repository and the
+  rest is the branch (branches may contain `/`).
+- `fetch` lists the server's refs with each id abbreviated. Ref names are matched whole; a ref
+  whose name has control characters, an empty/`.`/`..` segment, or is longer than 128 bytes is
+  **skipped with a warning**, so one unusual ref cannot break the list for every repository.
+- The data layer also exposes `libnoa::remote::pull_plan_from_server`, which fetches a whole
+  snapshot's trees and blobs into the local object store and returns an in-memory `PullPlan`
+  **without writing any workspace file**.
+- Work is bounded: at most 256 levels of tree nesting, 2^20 live entries, a 256 MiB accounted
+  expansion (entry bytes plus the ancestor chains the frontier carries), 2^18 distinct blobs and
+  8 GiB of blob bytes per plan. A tree that would exceed these fails fast with `tree expansion
+  too large`.
+- A snapshot record whose `author`, `message`, `workspace` or `parents` contain the bearer is
+  **refused** (fail-closed): it would otherwise be stored locally and printed by `noa log`.
+- `noa fetch` works against this lane today; materializing a workspace (`noa pull -r`) lives in
+  the stacked materialization change.
+
 ## verify and the ledger
 
 `noa verify` is the CLI writer for the verification ledger: records are appended to the current

@@ -57,6 +57,33 @@ noa push origin master
 `noa snapshot create`를 실행하고 푸시하세요; 스냅샷으로 만들지 않은 변경을
 그대로 푸시하면 오래된 스냅샷이 게시됩니다.
 
+## noa-server의 네이티브 원격
+
+noa-server에 `origin = manual`로 등록된 저장소에는 git 미러가 없으므로 git 기반 `clone` / `pull` /
+`push` 경로로는 접근할 수 없습니다. `--noa`로 추가한 원격은 대신 서버 자신의 읽기 API
+(`/api/v1/refs`, `/snapshots`, `/tree/{hash}`, `/blob/{hash}`)를 사용합니다:
+
+```bash
+noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
+NOA_SERVER_TOKEN=<bearer> noa fetch -r rsoc   # 서버가 아는 모든 ref 나열
+```
+
+두 명령 모두 bearer가 필요하며 `NOA_SERVER_TOKEN`(`NOA_API_TOKEN` 폴백)에서 읽습니다. `.noa/config`에는
+결코 기록되지 않습니다.
+
+- URL은 `<server base>/<repo>/<branch>`입니다. 첫 세그먼트가 저장소, 나머지가 브랜치입니다.
+- `fetch`는 서버의 ref를 id를 줄여 나열합니다. 이름은 전체 일치로 비교하며, 제어 문자나 빈 `.`/`..`
+  세그먼트, 128바이트 초과 ref는 **경고와 함께 건너뛰므로** 비정상 ref 하나가 목록 전체를 망가뜨리지
+  않습니다.
+- 데이터 계층은 `libnoa::remote::pull_plan_from_server`도 제공합니다. 스냅샷 전체의 tree와 blob을 로컬
+  오브젝트 스토어로 가져와 메모리상의 `PullPlan`을 반환하며 **워크스페이스 파일은 전혀 쓰지 않습니다**.
+- 작업량에는 상한이 있습니다: 트리 중첩 256단계, 활성 항목 2^20개, 계상된 확장량 256 MiB, 계획당
+  blob 2^18개와 blob 바이트 8 GiB. 초과 시 즉시 실패합니다.
+- 스냅샷 레코드의 `author` / `message` / `workspace` / `parents`에 bearer가 있으면 **거부**합니다
+  (fail-closed).
+- 이 경로는 현재 `noa fetch`를 지원합니다. 워크스페이스로의 물질화(`noa pull -r`)는 스택된 물질화
+  변경에 있습니다.
+
 ## verify와 장부
 
 `noa verify`는 검증 장부(verification ledger)의 CLI 기록기입니다: 기록은

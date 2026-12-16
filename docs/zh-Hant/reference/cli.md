@@ -50,6 +50,29 @@ noa push origin master
 **目前工作區快照**（用戶端側序列化為 `[noa export]` git 提交）——編輯後先 `noa snapshot create`
 再 push；直接 push 未快照的改動會發布舊快照。
 
+## noa-server 上的原生遠端
+
+在 noa-server 上以 `origin = manual` 註冊的倉庫沒有 git 鏡像，因此基於 git 的 `clone` / `pull` /
+`push` 通道無法存取它們。以 `--noa` 加入的遠端改為存取伺服器自己的讀取 API
+（`/api/v1/refs`、`/snapshots`、`/tree/{hash}`、`/blob/{hash}`）：
+
+```bash
+noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
+NOA_SERVER_TOKEN=<bearer> noa fetch -r rsoc   # 列出伺服器知道的所有 ref
+```
+
+兩條命令都需要 bearer，從 `NOA_SERVER_TOKEN`（回退 `NOA_API_TOKEN`）讀取；絕不寫入 `.noa/config`。
+
+- URL 形式為 `<server base>/<repo>/<branch>`：第一段路徑是倉庫，其後是分支（分支可含 `/`）。
+- `fetch` 列出伺服器的 ref 並縮寫其 id。引用名整名匹配；含控制字元、空/`.`/`..` 分量或超過
+  128 位元組的 ref 會被**跳過並告警**，因此單一異常 ref 不會破壞整份清單。
+- 資料層另提供 `libnoa::remote::pull_plan_from_server`：把整個快照的 tree 與 blob 拉進本機物件庫，
+  回傳記憶體中的 `PullPlan`，**不寫任何工作區檔案**。
+- 工作量有界：樹巢狀 ≤256 層、活躍條目 ≤2^20、計入擴展量 ≤256 MiB、單次計畫 ≤2^18 個 blob 與
+  8 GiB blob 位元組；超限快速失敗。
+- 若快照記錄的 `author` / `message` / `workspace` / `parents` 含 bearer，則**拒絕**該記錄（fail-closed）。
+- 此通道目前支援 `noa fetch`；把快照物化為工作區（`noa pull -r`）在堆疊的物化變更中。
+
 ## verify 與帳本
 
 `noa verify` 是驗證帳本的 CLI 寫入者：紀錄以 `verify.run/1` schema 附加到目前工作區的
