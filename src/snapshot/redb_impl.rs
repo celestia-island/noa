@@ -32,6 +32,43 @@ impl RedbSnapshotStore {
     fn index_key(parent_id: &str, child_id: &str) -> String {
         format!("{parent_id}:{child_id}")
     }
+
+    /// Removes one snapshot record and its parent-index entries.
+    ///
+    /// Not part of [`SnapshotStore`]: it exists so a failed pull can compensate a
+    /// record it had just written. Callers must know the record was not already
+    /// present.
+    pub async fn delete(&self, id: &SnapshotId) -> Result<bool> {
+        let db = Arc::clone(&self.db);
+        let id = id.clone();
+        tokio::task::spawn_blocking(move || -> crate::error::Result<bool> {
+            let txn = db.begin_write()?;
+            let existed = {
+                let mut table = txn.open_table(SNAPSHOTS)?;
+                let removed = table.remove(id.as_str())?.is_some();
+                if removed {
+                    let mut parents = Vec::new();
+                    {
+                        let index = txn.open_table(PARENT_INDEX)?;
+                        for entry in index.iter()? {
+                            let (key, value) = entry?;
+                            if value.value() == id.as_str() {
+                                parents.push(key.value().to_string());
+                            }
+                        }
+                    }
+                    let mut index = txn.open_table(PARENT_INDEX)?;
+                    for key in parents {
+                        index.remove(key.as_str())?;
+                    }
+                }
+                removed
+            };
+            txn.commit()?;
+            Ok(existed)
+        })
+        .await?
+    }
 }
 
 #[async_trait::async_trait]

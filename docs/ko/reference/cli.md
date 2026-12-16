@@ -66,7 +66,7 @@ noa-server에 `origin = manual`로 등록된 저장소에는 git 미러가 없�
 ```bash
 noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
 NOA_SERVER_TOKEN=<bearer> noa pull -r rsoc
-noa fetch -r rsoc   # 서버가 아는 모든 ref 나열
+NOA_SERVER_TOKEN=<bearer> noa fetch -r rsoc   # 서버가 아는 모든 ref 나열
 ```
 
 - URL은 `<server base>/<repo>/<branch>`입니다. 첫 경로 세그먼트가 저장소이고 나머지가 브랜치입니다
@@ -87,6 +87,16 @@ noa fetch -r rsoc   # 서버가 아는 모든 ref 나열
 - `noa_empty` 센티널을 가리키는 ref는 스냅샷 스캔을 건너뛰고 아무것도 materialize하지 않으며,
   두 head 모두 센티널이 됩니다.
 - 이 경로에서는 `push`를 사용할 수 없습니다. 미러 저장소는 git 원격으로 계속 동작합니다.
+
+- ref 이름은 전체 일치로 비교합니다. 제어 문자나 빈 `.`/`..` 세그먼트를 가진 비정상 ref는 경고와 함께
+  건너뛰어 목록 전체를 망가뜨리지 않습니다. 실제로 선택된 ref는 엄격하게 검증합니다.
+- 작업량에는 상한이 있습니다: 트리 중첩 256단계, 동시 보유 항목 2^20개, 계상된 확장량 256 MiB
+  (항목 바이트 + 미처리 노드가 보유한 조상 체인), pull당 blob 2^18개와 blob 바이트 8 GiB. 초과 시
+  메모리를 소진하지 않고 즉시 실패합니다.
+- 덮어쓸 파일은 pull 동안 `.noa/pull-tmp/`로 **이동**되고 성공 시 삭제됩니다. 실패하면 이름을 되돌립니다.
+  중단 잔여물은 다음 pull 시작 시 청소되므로 이 디렉터리는 보통 비어 있습니다.
+- 스냅샷 레코드의 author / message / workspace / parents에 bearer가 있으면 거부합니다(그렇지 않으면
+  로컬에 저장되어 `noa log`가 출력하게 됨).
 
 ## verify와 장부
 

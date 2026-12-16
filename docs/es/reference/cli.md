@@ -54,7 +54,7 @@ con `--noa` habla con la API de lectura del propio servidor (`/api/v1/refs`, `/s
 ```bash
 noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
 NOA_SERVER_TOKEN=<bearer> noa pull -r rsoc
-noa fetch -r rsoc   # lista todas las refs que conoce el servidor
+NOA_SERVER_TOKEN=<bearer> noa fetch -r rsoc   # lista todas las refs que conoce el servidor
 ```
 
 - La URL es `<server base>/<repo>/<branch>`: el primer segmento es el repositorio y el resto es la
@@ -78,6 +78,18 @@ noa fetch -r rsoc   # lista todas las refs que conoce el servidor
   nada; ambas cabezas se fijan al centinela.
 - `push` no está disponible por esta vía; los repositorios espejo siguen funcionando por su remoto
   git.
+
+- Los nombres de ref se comparan completos. Una ref inusual (caracteres de control, segmento vacío o
+  `.`/`..`) se omite con un aviso en lugar de romper la lista; la ref realmente seleccionada se valida
+  estrictamente.
+- El trabajo está acotado: 256 niveles de anidamiento, 2^20 entradas vivas, 256 MiB de expansión contada
+  (bytes de entradas + cadenas de ancestros que lleva la frontera), 2^18 blobs y 8 GiB de bytes de blob por
+  pull. Al superarlo falla de inmediato en vez de agotar la memoria.
+- Los archivos sobrescritos se **mueven** a `.noa/pull-tmp/` durante el pull y se borran al terminar bien;
+  un pull fallido los renombra de vuelta. Los restos de una ejecución interrumpida se barren al inicio del
+  siguiente pull, así que ese directorio normalmente está vacío.
+- El registro de instantánea se rechaza si su author, message, workspace o parents contienen el bearer (si
+  no, se guardaría localmente y `noa log` lo imprimiría).
 
 ## verify y el registro
 

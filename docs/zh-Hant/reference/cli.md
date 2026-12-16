@@ -59,7 +59,7 @@ noa push origin master
 ```bash
 noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
 NOA_SERVER_TOKEN=<bearer> noa pull -r rsoc
-noa fetch -r rsoc   # 列出伺服器知道的所有 ref
+NOA_SERVER_TOKEN=<bearer> noa fetch -r rsoc   # 列出伺服器知道的所有 ref
 ```
 
 - URL 形式為 `<server base>/<repo>/<branch>`：第一段路徑是倉庫，其後是分支（分支可含 `/`）。
@@ -74,6 +74,15 @@ noa fetch -r rsoc   # 列出伺服器知道的所有 ref
   還原本順拉取改動過的一切。它可能已經初始化 `.noa/` 並儲存了已取得的物件。
 - 指向 `noa_empty` 哨兵的 ref 會跳過快照掃描且不物化任何檔案；兩個頭都設為該哨兵。
 - 這一通道不支援 `push`；鏡像倉庫繼續透過其 git 遠端工作。
+
+- 引用名整名匹配；含控制字元、空/`.`/`..` 分量的異常 ref 會被跳過並告警，不影響整份清單；
+  實際被選中的 ref 仍嚴格校驗。
+- 工作量有界：樹嵌套 ≤256 層、活躍條目 ≤2^20、計入擴展量 ≤256 MiB（條目位元組 + 待處理節點攜帶的祖先鏈）、
+  單次拉取 ≤2^18 個 blob 與 8 GiB blob 位元組；超限快速失敗，不會耗盡記憶體。
+- 被覆寫的檔案在拉取期間被**移到** `.noa/pull-tmp/`，成功後刪除；失敗則改名還原。中斷殘留會在下次
+  拉取開始時清掃，因此該目錄通常是空的。
+- 若快照記錄的 author / message / workspace / parents 含 bearer，則拒絕該記錄（否則會被本機儲存並由
+  `noa log` 列印）。
 
 ## verify 與帳本
 

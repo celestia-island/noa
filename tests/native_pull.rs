@@ -17,7 +17,7 @@ use libnoa::{
     snapshot::{SnapshotId, SnapshotStore},
 };
 
-const TOKEN: &str = "integration-token-0123456789";
+const TOKEN: &str = "test-bearer-integration";
 const REPO: &str = "hed-rsoc-platform";
 const BRANCH: &str = "master";
 const README: &[u8] = b"hello from the server\n";

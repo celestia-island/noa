@@ -54,7 +54,7 @@ distant ajouté avec `--noa` s'adresse à l'API de lecture du serveur (`/api/v1/
 ```bash
 noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
 NOA_SERVER_TOKEN=<bearer> noa pull -r rsoc
-noa fetch -r rsoc   # liste toutes les refs connues du serveur
+NOA_SERVER_TOKEN=<bearer> noa fetch -r rsoc   # liste toutes les refs connues du serveur
 ```
 
 - L'URL est `<server base>/<repo>/<branch>` : le premier segment est le dépôt, le reste est la
@@ -78,6 +78,18 @@ noa fetch -r rsoc   # liste toutes les refs connues du serveur
   rien ; les deux têtes sont fixées à la sentinelle.
 - `push` n'est pas disponible sur cette voie ; les dépôts miroirs continuent de fonctionner via
   leur distant git.
+
+- Les noms de ref sont comparés en entier. Une ref inhabituelle (caractères de contrôle, segment vide ou
+  `.`/`..`) est ignorée avec un avertissement au lieu de casser la liste ; la ref effectivement sélectionnée
+  est validée strictement.
+- Le travail est borné : 256 niveaux d'imbrication, 2^20 entrées vivantes, 256 Mio d'expansion comptée
+  (octets des entrées + chaînes d'ancêtres portées par la frontière), 2^18 blobs et 8 Gio d'octets de blobs
+  par pull. Au-delà, l'échec est immédiat plutôt que d'épuiser la mémoire.
+- Les fichiers écrasés sont **déplacés** dans `.noa/pull-tmp/` le temps du pull puis supprimés en cas de
+  succès ; un pull échoué les renomme à leur place. Les restes d'une exécution interrompue sont balayés au
+  début du pull suivant, ce répertoire est donc normalement vide.
+- L'enregistrement d'instantané est refusé si son author, message, workspace ou parents contient le bearer
+  (il serait sinon stocké localement et affiché par `noa log`).
 
 ## verify et le registre
 

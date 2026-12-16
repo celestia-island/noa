@@ -54,7 +54,7 @@ noa-server に `origin = manual` で登録されたリポジトリには git ミ
 ```bash
 noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
 NOA_SERVER_TOKEN=<bearer> noa pull -r rsoc
-noa fetch -r rsoc   # サーバーが知るすべての ref を一覧表示
+NOA_SERVER_TOKEN=<bearer> noa fetch -r rsoc   # サーバーが知るすべての ref を一覧表示
 ```
 
 - URL は `<server base>/<repo>/<branch>` です。最初のパスセグメントがリポジトリ、残りがブランチ
@@ -75,6 +75,16 @@ noa fetch -r rsoc   # サーバーが知るすべての ref を一覧表示
 - `noa_empty` センチネルを指す ref はスナップショットのスキャンを省略し、何もマテリアライズしません。
   両方の head がセンチネルになります。
 - この経路では `push` は利用できません。ミラーリポジトリは git リモート経由で従来どおり動作します。
+
+- ref 名は完全一致で照合します。制御文字や空の `.`/`..` セグメントを含む異常な ref は警告つきで
+  スキップされ、一覧全体を壊しません。実際に選択された ref は厳格に検証します。
+- 作業量には上限があります: ツリーのネスト 256 階層、同時に保持するエントリ 2^20 件、計上される展開量
+  256 MiB（エントリのバイト数 + 未処理ノードが保持する祖先チェーン）、1 回の pull で 2^18 個の blob と
+  8 GiB の blob バイト数。超過時はメモリを食い尽くさず即座に失敗します。
+- 上書きされるファイルは pull 中 `.noa/pull-tmp/` に**移動**され、成功時に削除されます。失敗時は
+  リネームで戻します。中断の残骸は次の pull の開始時に掃除されるため、通常このディレクトリは空です。
+- スナップショット記録の author / message / workspace / parents に bearer が含まれる場合は拒否します
+  （そうでなければローカルに保存され `noa log` が表示してしまうため）。
 
 ## verify と台帳
 

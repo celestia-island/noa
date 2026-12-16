@@ -62,8 +62,10 @@ Repositories registered on noa-server with `origin = manual` have no git mirror,
 ```bash
 noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
 NOA_SERVER_TOKEN=<bearer> noa pull -r rsoc
-noa fetch -r rsoc   # lists every ref the server knows
+NOA_SERVER_TOKEN=<bearer> noa fetch -r rsoc   # lists every ref the server knows
 ```
+
+Both commands need the bearer: it is read from `NOA_SERVER_TOKEN` (fallback `NOA_API_TOKEN`).
 
 - The URL is `<server base>/<repo>/<branch>`: the first path segment is the repository and the
   rest is the branch (branches may contain `/`).
@@ -84,6 +86,18 @@ noa fetch -r rsoc   # lists every ref the server knows
   both heads are set to the sentinel.
 - `push` is not available over this lane; mirror repositories keep working through their git
   remote.
+- Ref names are matched whole. A ref whose name has control characters, a leading/trailing
+  slash, or an empty/`.`/`..` segment is skipped with a warning so one unusual ref cannot break the
+  list for every repository; the ref a pull actually selects is validated strictly.
+- Work is bounded: at most 256 levels of tree nesting, 2^20 live entries, a 256 MiB accounted
+  expansion (entry bytes plus the ancestor chains the frontier carries), 2^18 distinct blobs and
+  8 GiB of blob bytes per pull. A tree that would exceed these fails fast with `tree expansion too
+  large` rather than exhausting memory.
+- The files a pull overwrites are **moved aside** into `.noa/pull-tmp/` for the duration of the
+  pull and deleted when it succeeds; a failed pull renames them back. Anything left behind by an
+  interrupted run is swept at the start of the next pull, so that directory is normally empty.
+- The snapshot record is refused if its author, message, workspace or parents contain the bearer:
+  the record would otherwise be stored locally and printed by `noa log`.
 
 ## verify and the ledger
 
