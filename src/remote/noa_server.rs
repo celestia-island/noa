@@ -1012,6 +1012,16 @@ impl NoaServerBackend {
             return Ok(0);
         }
         let content = self.blob(hash).await?;
+        // Fail closed on a blob whose CONTENT carries the bearer: a Symlink
+        // entry's bytes are its link target, so a hostile server could park the
+        // token in the local object store (and a materializer would write it
+        // into the workspace).
+        if self.token.leaked(&String::from_utf8_lossy(&content)) {
+            return Err(err(
+                &self.token,
+                format!("blob {hash}: its content carries the bearer token; refusing the plan"),
+            ));
+        }
         let actual = sha256_hex(&content);
         if actual != hash {
             return Err(err(
@@ -3380,4 +3390,38 @@ mod tests {
         assert!(!text.contains(HEXTOK), "leaked: {text}");
         assert!(text.contains("blob id carries the bearer"), "{text}");
     }
+
+    /// R4 pin: a leaf blob whose CONTENT carries the bearer is refused (a
+    /// Symlink's bytes are its target, so the token would land in the store).
+    #[tokio::test]
+    async fn a_blob_whose_content_carries_the_bearer_is_refused() {
+        for kind in [EntryKind::Symlink, EntryKind::Blob, EntryKind::Executable] {
+            let s = spawn().await;
+            let body = format!("/etc/{TOKEN}/passwd");
+            let blob = blob_of(&s.state, body.as_bytes()).await;
+            let tree = tree_of(
+                &s.state,
+                TreeEntries(vec![TreeEntry {
+                    name: "link".to_string(),
+                    kind,
+                    id: blob.clone(),
+                }]),
+            )
+            .await;
+            let id = seed_with_tree_hash(&s.state, &tree, 1000).await;
+            push_ref(&s.state, "hed/master", &id).await;
+            let store = tmp_store();
+            let e = NoaServerBackend::new(&s.base, TOKEN)
+                .unwrap()
+                .plan_into(&store, "hed", "master")
+                .await
+                .unwrap_err();
+            let text = format!("{e:#}");
+            assert!(!text.contains(TOKEN), "{kind:?} leaked: {text}");
+            assert!(text.contains("content carries the bearer"), "{kind:?}: {text}");
+            // The blob must not be in the store either.
+            assert!(!store.has_blob(&BlobId(blob)).await.unwrap());
+        }
+    }
+
 }
