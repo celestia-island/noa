@@ -4858,6 +4858,39 @@ mod tests {
             "an entry that is not ours must survive the sweep"
         );
     }
+    /// R5 pin (N9): `is_own_spill_name` requires TWO numeric segments. A
+    /// single-segment-shaped foreign entry (a bare directory, or a `123.bak`
+    /// file whose stem has one numeric segment) is NOT ours and must survive
+    /// the sweep - a relaxed one-segment check would delete it and this pin
+    /// would die.
+    #[tokio::test]
+    async fn a_single_segment_foreign_entry_survives_the_sweep() {
+        let s = spawn().await;
+        let id = seed_flat(&s.state, &[("a.txt", b"new", EntryKind::Blob)], 1000).await;
+        push_ref(&s.state, "hed/master", &id).await;
+        let root = s.tmp.path().join("root");
+        Repository::init(&root).unwrap();
+        let spill = root.join(".noa").join("pull-tmp");
+        std::fs::create_dir_all(&spill).unwrap();
+        // A directory in the pool (the seat's "shared/" probe) and a file
+        // whose stem has ONE numeric segment.
+        std::fs::create_dir_all(spill.join("shared")).unwrap();
+        std::fs::write(spill.join("shared").join("user.dat"), b"keep").unwrap();
+        std::fs::write(spill.join("123.bak"), b"single-segment foreign").unwrap();
+        NoaServerBackend::new(&s.base, TOKEN)
+            .unwrap()
+            .pull_into(&root, "hed", "master")
+            .await
+            .unwrap();
+        assert!(
+            spill.join("shared").join("user.dat").exists(),
+            "a directory in the pool must never be swept",
+        );
+        assert!(
+            spill.join("123.bak").exists(),
+            "a ONE-segment .bak is not ours and must survive",
+        );
+    }
 
     #[cfg(unix)]
     #[tokio::test]
