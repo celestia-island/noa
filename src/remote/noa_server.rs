@@ -195,6 +195,9 @@ pub struct PullPlan {
 /// - any component that names `.noa` or `.git` after ASCII case folding and
 ///   trailing dot/space trimming (`.GIT`, `.noa.`, `.git ` …).
 ///
+/// The folding is ASCII-only by design: `．git` (fullwidth dot),
+/// `.gıt` (dotted dotless-i) and zero-width variants all pass.
+///
 /// Resolution against the real root (symlinks, case folding, existing files)
 /// is the materializer's job; this is only the shape the data layer promises.
 fn record_plan_rel(token: &Secret, rel: &str, seen_paths: &mut HashSet<String>) -> Result<()> {
@@ -2427,8 +2430,6 @@ mod tests {
         }
     }
 
-    // ---- R4 S1-3: the journal never orphans its backups ----
-
     /// A successful pull leaves no spill files behind.
     #[tokio::test]
     async fn a_deep_wide_tree_is_refused_fast() {
@@ -2529,9 +2530,6 @@ mod tests {
         const { assert!(MAX_TOTAL_BLOBS <= MAX_TOTAL_ENTRIES) };
     }
 
-    // ---- R4 S3: the wide-tree fixture the body claims ----
-
-    /// A very wide (80k-entry) single tree materializes.
     #[test]
     fn the_boundary_helper_redacts_a_plain_anyhow_error() {
         let b = NoaServerBackend::new("http://127.0.0.1:1", TOKEN).unwrap();
@@ -3437,12 +3435,14 @@ mod tests {
                 .unwrap_err();
             let text = format!("{e:#}");
             assert!(!text.contains(TOKEN), "{kind:?} leaked: {text}");
-            assert!(text.contains("content carries the bearer"), "{kind:?}: {text}");
+            assert!(
+                text.contains("content carries the bearer"),
+                "{kind:?}: {text}"
+            );
             // The blob must not be in the store either.
             assert!(!store.has_blob(&BlobId(blob)).await.unwrap());
         }
     }
-
 
     /// R4 pin: a hex-shaped bearer that is a SUBSTRING of a real snapshot id must
     /// not break the plan — internal selection uses the raw id, redaction only
@@ -3485,7 +3485,6 @@ mod tests {
         assert!(!plan.snapshot.id.0.contains(&token), "id leaked");
     }
 
-
     /// R4 pin: the marker rule is closed — a token that interacts with the
     /// marker (`abc<`, `redacted`, `<`) must not survive in the output.
     #[test]
@@ -3502,5 +3501,4 @@ mod tests {
             }
         }
     }
-
 }
