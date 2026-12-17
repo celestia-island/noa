@@ -6395,7 +6395,10 @@ mod tests {
     #[tokio::test]
     async fn a_pull_lane_gitlink_id_carrying_the_bearer_is_refused() {
         const HEXTOK: &str = "abcdef0123456789abcdef0123456789";
-        let commit: String = format!("{HEXTOK}{HEXTOK}{HEXTOK}{HEXTOK}").chars().take(40).collect();
+        let commit: String = format!("{HEXTOK}{HEXTOK}{HEXTOK}{HEXTOK}")
+            .chars()
+            .take(40)
+            .collect();
         let s = spawn_with_token(HEXTOK).await;
         let tree = tree_of(
             &s.state,
@@ -6501,33 +6504,45 @@ mod tests {
         assert!(!plan.snapshot.id.0.contains(&token), "id leaked");
     }
     /// R5 pins (N6+N7): the pull lane keeps BOTH invariants of the plan
-    /// lane — a hex bearer inside a real snapshot id still yields a pull
+    /// lane — a hex bearer inside the REAL seeded snapshot id still pulls
     /// (raw-id selection), and the returned `PullOutcome.snapshot_id` is
-    /// redacted at the boundary.
+    /// redacted at the boundary. The bearer is cut from the SEEDED id
+    /// itself: seed on a scratch server to learn the content-addressed id,
+    /// then serve with a bearer built from it (the id is content-addressed,
+    /// so re-seeding the same tree reproduces the same id).
     #[tokio::test]
     async fn a_pull_lane_hex_bearer_snapshot_id_pulls_and_is_redacted() {
-        let tree_hash = "ab".repeat(32);
-        let id = crate::snapshot::content_addressed_snapshot_id_with_ts(
-            &tree_hash,
-            &[],
-            "default",
-            "test",
-            "seed",
-            1000,
-        );
-        let hex = id.0.strip_prefix("noa_").unwrap();
+        // Seed on a scratch server only to LEARN the content-addressed id.
+        let probe = spawn().await;
+        let tree = tree_of(
+            &probe.state,
+            TreeEntries(vec![TreeEntry {
+                name: "f.txt".to_string(),
+                kind: EntryKind::Blob,
+                id: blob_of(&probe.state, b"x").await,
+            }]),
+        )
+        .await;
+        let seeded = seed_with_tree_hash(&probe.state, &tree, 1000).await;
+        let hex = seeded.0.strip_prefix("noa_").unwrap();
         let token = hex[8..24].to_string();
+        drop(probe);
+        // The real server accepts THAT bearer; rebuild the same tree there
+        // (blob and tree ids are content-addressed, so the rebuilt tree and
+        // the seeded record reproduce the same content-addressed id).
         let s = spawn_with_token(&token).await;
+        let blob = blob_of(&s.state, b"x").await;
         let tree = tree_of(
             &s.state,
             TreeEntries(vec![TreeEntry {
                 name: "f.txt".to_string(),
                 kind: EntryKind::Blob,
-                id: blob_of(&s.state, b"x").await,
+                id: blob,
             }]),
         )
         .await;
         let id = seed_with_tree_hash(&s.state, &tree, 1000).await;
+        assert_eq!(id, seeded, "the re-seeded id must match");
         push_ref(&s.state, "hed/master", &id).await;
         let root = s.tmp.path().join("root");
         let outcome = NoaServerBackend::new(&s.base, &token)
@@ -6536,10 +6551,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outcome.files_written, 1);
-        // N6: the outcome id is redacted before it leaves the module.
+        // N6: the outcome id is redacted before it leaves the module — the
+        // raw id DOES carry the bearer-shaped substring.
         assert!(
             !outcome.snapshot_id.contains(&token),
-            "outcome id leaked",
+            "outcome id leaked: {}",
+            outcome.snapshot_id,
         );
         // N7: the local head carries the REAL id (selection used raw ids).
         let repo = Repository::open(&root).unwrap();
