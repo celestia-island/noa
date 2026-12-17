@@ -60,7 +60,7 @@ noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
 NOA_SERVER_TOKEN=<bearer> noa fetch -r rsoc   # サーバーが知るすべての ref を一覧表示
 ```
 
-どちらのコマンドも bearer が必要で、`NOA_SERVER_TOKEN`（フォールバックは `NOA_API_TOKEN`）から
+`fetch` と `pull` は bearer が必要で、`NOA_SERVER_TOKEN`（フォールバックは `NOA_API_TOKEN`）から
 読み取ります。`.noa/config` には決して書き込まれません。
 
 - URL は `<server base>/<repo>/<branch>` です。最初のパスセグメントがリポジトリ、残りがブランチです。

@@ -1092,8 +1092,8 @@ impl NoaServerBackend {
                     fetched
                 }
             };
-            expanded_bytes += entries.0.iter().map(entry_cost).sum::<u64>();
             for entry in entries.0.iter() {
+                expanded_bytes += entry_cost(entry);
                 let rel = if prefix.is_empty() {
                     entry.name.clone()
                 } else {
@@ -1110,12 +1110,16 @@ impl NoaServerBackend {
                 }
                 match entry.kind {
                     EntryKind::Tree => {
+                        // Charge and CHECK the child BEFORE cloning its ancestor
+                        // chain or pushing it (same ordering as A's walk_tree).
+                        expanded_bytes += pending_node_cost_n(ancestors.len() + 1, rel.len());
+                        check_expansion_budget(
+                            &self.token,
+                            plan.len() + pending.len() + 1,
+                            expanded_bytes,
+                        )?;
                         let mut chain = ancestors.clone();
                         chain.push(hash.clone());
-                        // Charge at ENQUEUE time: the chain is cloned into the
-                        // frontier here, so a deep frontier must be charged as it
-                        // grows, not when each node is finally popped.
-                        expanded_bytes += pending_node_cost(&chain, rel.len());
                         pending.push_back((rel, entry.id.clone(), chain));
                     }
                     EntryKind::Gitlink => {
@@ -1129,12 +1133,22 @@ impl NoaServerBackend {
                             ));
                         }
                         expanded_bytes += leaf_cost(&rel);
+                        check_expansion_budget(
+                            &self.token,
+                            plan.len() + pending.len() + 1,
+                            expanded_bytes,
+                        )?;
                     }
                     _ => {
                         // Validate the path BEFORE downloading the blob.
                         let path = resolve_entry_path(&self.token, root_canon, &rel)?;
                         record_plan_path(&self.token, root_canon, path, entry, plan, seen_paths)?;
                         expanded_bytes += leaf_cost(&rel);
+                        check_expansion_budget(
+                            &self.token,
+                            plan.len() + pending.len() + 1,
+                            expanded_bytes,
+                        )?;
                         if seen_blobs.insert(entry.id.clone()) {
                             let size = self
                                 .fetch_blob_budgeted(
@@ -1459,16 +1473,22 @@ fn refuse_leaky_snapshot_metadata(token: &Secret, snapshot: &Snapshot) -> Result
     if token.is_empty() {
         return Ok(());
     }
-    let parents_leak = snapshot.parents.iter().any(|p| token.leaked(&p.0));
-    if token.leaked(&snapshot.author)
-        || token.leaked(&snapshot.message)
-        || token.leaked(&snapshot.workspace)
-        || parents_leak
-    {
+    let offending = if token.leaked(&snapshot.author) {
+        Some("author")
+    } else if token.leaked(&snapshot.message) {
+        Some("message")
+    } else if token.leaked(&snapshot.workspace) {
+        Some("workspace")
+    } else if snapshot.parents.iter().any(|p| token.leaked(&p.0)) {
+        Some("parents")
+    } else {
+        None
+    };
+    if let Some(field) = offending {
         return Err(err(
             token,
             format!(
-                "refusing snapshot {}: its metadata carries the bearer token",
+                "refusing snapshot {}: its {field} metadata carries the bearer token",
                 snapshot.id
             ),
         ));
@@ -1599,6 +1619,21 @@ fn open_or_init(token: &Secret, root: &Path) -> Result<Repository> {
 /// root returns an error so the tail-compensation path can be driven
 /// deterministically. Keyed BY ROOT so two tests in one process cannot disarm
 /// each other. Compiled out of production builds.
+/// Test-only failpoint: a path listed here fails its rename-back during rollback,
+/// so the keep-the-backup path and the appended error text can be driven.
+#[cfg(test)]
+static FAIL_RESTORE_FOR: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn restore_should_fail(path: &std::path::Path) -> bool {
+    FAIL_RESTORE_FOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|p| p == path)
+}
+
 #[cfg(test)]
 static FAIL_HEAD_CAS_FOR: std::sync::Mutex<Vec<std::path::PathBuf>> =
     std::sync::Mutex::new(Vec::new());
@@ -1909,6 +1944,7 @@ struct Undo {
 /// file is never deleted, and a pre-existing symlink is never touched: a
 /// conflicting entry is refused before any write.
 struct Journal {
+    token: Secret,
     undo: Vec<Undo>,
     created_dirs: Vec<PathBuf>,
     spill_dir: PathBuf,
@@ -1923,6 +1959,7 @@ impl Default for Journal {
     /// task. Never used for a write.
     fn default() -> Self {
         Self {
+            token: Secret(String::new()),
             undo: Vec::new(),
             created_dirs: Vec::new(),
             spill_dir: PathBuf::new(),
@@ -1961,6 +1998,7 @@ impl Journal {
         std::fs::create_dir_all(&spill_dir)
             .map_err(|e| err(token, format!("creating {}: {e}", spill_dir.display())))?;
         Ok(Self {
+            token: token.clone(),
             undo: Vec::new(),
             created_dirs: Vec::new(),
             spill_dir,
@@ -2037,7 +2075,18 @@ impl Journal {
                     Ok(()) => true,
                     Err(e) => e.kind() == std::io::ErrorKind::NotFound,
                 },
-                Restore::File { backup } => std::fs::rename(backup, &undo.path).is_ok(),
+                Restore::File { backup } => {
+                    // Test-only failpoint: pretend the rename-back failed so the
+                    // keep-the-backup path and its error text can be driven.
+                    #[cfg(test)]
+                    if restore_should_fail(&undo.path) {
+                        false
+                    } else {
+                        std::fs::rename(backup, &undo.path).is_ok()
+                    }
+                    #[cfg(not(test))]
+                    std::fs::rename(backup, &undo.path).is_ok()
+                }
             };
             if !ok {
                 let backup = match &undo.restore {
@@ -2067,7 +2116,12 @@ impl Journal {
                     None => p.display().to_string(),
                 })
                 .collect();
-            *e = anyhow::anyhow!("{e:#}; could not restore: {}", paths.join(", "));
+            // Through `err()` so the appended text is redacted at the producer,
+            // not only at the public boundary.
+            *e = err(
+                &self.token,
+                format!("{e:#}; could not restore: {}", paths.join(", ")),
+            );
         }
     }
 
@@ -2276,6 +2330,7 @@ fn write_leaf_apply(
     match entry.kind {
         EntryKind::Tree | EntryKind::Gitlink => Ok(None),
         EntryKind::Symlink => {
+            refuse_symlink_obstacles(token, root, path)?;
             if let Ok(md) = std::fs::symlink_metadata(path) {
                 if md.file_type().is_symlink() {
                     let current = std::fs::read_link(path)
@@ -2293,7 +2348,6 @@ fn write_leaf_apply(
                     ));
                 }
             }
-            refuse_symlink_obstacles(token, root, path)?;
             if let Some(parent) = path.parent() {
                 journal.note_created_dirs(root, parent);
                 std::fs::create_dir_all(parent)
@@ -4618,6 +4672,14 @@ mod tests {
         );
         assert!(root.join(".noa").is_dir(), ".noa/ may already exist");
         assert!(!root.join("good.txt").exists(), "no workspace file written");
+        // Outside parasitic mode repo initialisation may create/append .gitignore;
+        // that is not a content file and is allowed.
+        if let Ok(gitignore) = std::fs::read_to_string(root.join(".gitignore")) {
+            assert!(
+                gitignore.contains(".noa"),
+                "only the .noa ignore entry may be added: {gitignore}"
+            );
+        }
     }
 
     // ---- R4 S0-1: the write phase cannot leak, through BOTH public entry points ----
@@ -5155,6 +5217,7 @@ mod tests {
         let root = s.tmp.path().join("root");
         Repository::init(&root).unwrap();
         std::fs::write(root.join(&name), b"OLD").unwrap();
+        // A later entry fails to write, which rolls the captured file back.
         std::fs::create_dir(root.join("zzz")).unwrap();
         let e = NoaServerBackend::new(&s.base, TOKEN)
             .unwrap()
@@ -6469,5 +6532,104 @@ mod tests {
             b"OLDER"
         );
         assert!(spill.join("lost-999-0.bak-1").exists());
+    }
+
+    /// R4 pin: the restore failure path produces an error whose text is redacted
+    /// at the producer (`rollback_into` goes through `err`), and the boundary
+    /// wrap is still exercised on the returned error.
+    #[tokio::test]
+    async fn a_failed_restore_error_is_redacted_by_pull_into() {
+        let s = spawn().await;
+        let name = "aaaaaaaa-keep.txt".to_string();
+        let id = seed_flat(
+            &s.state,
+            &[
+                (name.as_str(), b"new", EntryKind::Blob),
+                ("zzz", b"blocked", EntryKind::Blob),
+            ],
+            1000,
+        )
+        .await;
+        push_ref(&s.state, "hed/master", &id).await;
+        // The token lives in the ROOT path: the write path refuses bearer-named
+        // leaves before capture, so a leaf cannot carry it.
+        let root = s.tmp.path().join(format!("root-{TOKEN}"));
+        Repository::init(&root).unwrap();
+        std::fs::write(root.join(&name), b"OLD").unwrap();
+        // A later entry fails to write, which rolls the captured file back.
+        std::fs::create_dir(root.join("zzz")).unwrap();
+        // Force the restore of the captured file to fail.
+        std::sync::Mutex::lock(&FAIL_RESTORE_FOR)
+            .unwrap_or_else(|e| e.into_inner())
+            .push(root.join(&name));
+        let e = NoaServerBackend::new(&s.base, TOKEN)
+            .unwrap()
+            .pull_into(&root, "hed", "master")
+            .await
+            .unwrap_err();
+        std::sync::Mutex::lock(&FAIL_RESTORE_FOR)
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let text = format!("{e:#}");
+        assert!(text.contains("could not restore"), "{text}");
+        assert!(
+            !text.contains(TOKEN),
+            "the restore error leaked the bearer: {text}"
+        );
+    }
+
+    /// R4 pin: a symlinked `.noa` directory is refused by `Journal::new`.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_noa_directory_is_refused() {
+        let root = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join(".noa")).unwrap();
+        let tok = Secret(TOKEN.to_string());
+        match Journal::new(&tok, root.path()) {
+            Ok(_) => panic!("a symlinked .noa must be refused"),
+            Err(e) => assert!(format!("{e:#}").contains("symlinked noa"), "{e:#}"),
+        }
+    }
+
+    /// R4 pin: `write_atomic` writes a temp file and renames, so a direct write
+    /// would truncate but the rename fails leaving the original intact.
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_keeps_the_original_when_the_directory_is_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::TempDir::new().unwrap();
+        let dir = root.path().join("ro");
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("f.txt");
+        std::fs::write(&target, b"ORIGINAL").unwrap();
+        let spill = root.path().join("spill");
+        std::fs::create_dir(&spill).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let tok = Secret(TOKEN.to_string());
+        let _ = write_atomic(&tok, &spill, &target, b"NEW", None);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"ORIGINAL");
+        // No temp file is left behind.
+        assert_eq!(std::fs::read_dir(&spill).unwrap().count(), 0);
+    }
+
+    /// R4 pin: a depth error whose prefix carries the bearer does not leak a
+    /// partial token through the shortening.
+    #[tokio::test]
+    async fn a_depth_error_prefix_carrying_the_bearer_is_redacted_before_shortening() {
+        let tok = Secret(TOKEN.to_string());
+        let long_prefix = "a".repeat(45) + TOKEN + &"b".repeat(10);
+        let ancestors: Vec<String> = (0..MAX_TREE_DEPTH).map(|i| format!("{i:064x}")).collect();
+        let e = check_tree_ancestors(&tok, &ancestors, &"ff".repeat(32), &long_prefix).unwrap_err();
+        let text = format!("{e:#}");
+        assert!(
+            !text.contains(TOKEN),
+            "the depth error leaked the bearer: {text}"
+        );
+        assert!(
+            !text.contains(&TOKEN[..TOKEN.len() / 2]),
+            "a partial token leaked: {text}"
+        );
     }
 }

@@ -71,7 +71,7 @@ noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
 NOA_SERVER_TOKEN=<bearer> noa fetch -r rsoc   # 서버가 아는 모든 ref 나열
 ```
 
-두 명령 모두 bearer가 필요하며 `NOA_SERVER_TOKEN`(`NOA_API_TOKEN` 폴백)에서 읽습니다. `.noa/config`에는
+`fetch`와 `pull`은 bearer가 필요하며 `NOA_SERVER_TOKEN`(`NOA_API_TOKEN` 폴백)에서 읽습니다. `.noa/config`에는
 결코 기록되지 않습니다.
 
 - URL은 `<server base>/<repo>/<branch>`입니다. 첫 세그먼트가 저장소, 나머지가 브랜치입니다.

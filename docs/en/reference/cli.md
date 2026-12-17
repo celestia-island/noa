@@ -84,7 +84,7 @@ noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
 NOA_SERVER_TOKEN=<bearer> noa fetch -r rsoc   # lists every ref the server knows
 ```
 
-Both commands need the bearer, read from `NOA_SERVER_TOKEN` (fallback `NOA_API_TOKEN`); it is
+`fetch` and `pull` need the bearer, read from `NOA_SERVER_TOKEN` (fallback `NOA_API_TOKEN`); it is
 never persisted into `.noa/config`.
 
 - The URL is `<server base>/<repo>/<branch>`: the first path segment is the repository and the

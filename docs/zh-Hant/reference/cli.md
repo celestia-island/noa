@@ -64,7 +64,7 @@ noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
 NOA_SERVER_TOKEN=<bearer> noa fetch -r rsoc   # 列出伺服器知道的所有 ref
 ```
 
-兩條命令都需要 bearer，從 `NOA_SERVER_TOKEN`（回退 `NOA_API_TOKEN`）讀取；絕不寫入 `.noa/config`。
+`fetch` 與 `pull` 需要 bearer，從 `NOA_SERVER_TOKEN`（回退 `NOA_API_TOKEN`）讀取；絕不寫入 `.noa/config`。
 
 - URL 形式為 `<server base>/<repo>/<branch>`：第一段路徑是倉庫，其後是分支（分支可含 `/`）。
 - `fetch` 列出伺服器的 ref 並縮寫其 id。引用名整名匹配；含控制字元、空/`.`/`..` 分量或超過

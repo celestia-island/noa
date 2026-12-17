@@ -386,10 +386,11 @@ async fn cli_remote_add_noa_and_pull_dispatch_to_the_native_path() {
 #[test]
 fn remote_contract_is_reachable_from_an_external_consumer() {
     use libnoa::remote::{
-        pull_from_server, select_ref, split_remote_url, NoaServerBackend, PullOutcome,
-        CONNECT_TIMEOUT, DEFAULT_MAX_PAGES, DEFAULT_PAGE_SIZE, MAX_BLOB_BODY_BYTES,
-        MAX_JSON_BODY_BYTES, MAX_PAGE_SIZE, MAX_RETRIES, MAX_RETRY_DELAY, MAX_TREE_DEPTH, PROTOCOL,
-        REQUEST_TIMEOUT,
+        pull_from_server, pull_plan_from_server, select_ref, split_remote_url, NoaServerBackend,
+        PlannedLeaf, PullOutcome, PullPlan, CONNECT_TIMEOUT, DEFAULT_MAX_PAGES, DEFAULT_PAGE_SIZE,
+        MAX_BLOB_BODY_BYTES, MAX_EXPANDED_BYTES, MAX_JSON_BODY_BYTES, MAX_PAGE_SIZE, MAX_RETRIES,
+        MAX_RETRY_DELAY, MAX_TOTAL_BLOBS, MAX_TOTAL_BLOB_BYTES, MAX_TOTAL_ENTRIES, MAX_TREE_DEPTH,
+        PROTOCOL, REQUEST_TIMEOUT,
     };
     let refs = vec![
         libnoa::remote::RemoteRef {
@@ -421,6 +422,24 @@ fn remote_contract_is_reachable_from_an_external_consumer() {
     // An async fn cannot be coerced to a plain fn pointer; referencing it proves
     // the re-export resolves for an external crate.
     let _ = pull_from_server;
+    let _ = pull_plan_from_server;
+    const {
+        assert!(MAX_TOTAL_ENTRIES > 0);
+        assert!(MAX_EXPANDED_BYTES > 0);
+        assert!(MAX_TOTAL_BLOBS > 0);
+        assert!(MAX_TOTAL_BLOB_BYTES > 0);
+        assert!(MAX_TOTAL_BLOBS <= MAX_TOTAL_ENTRIES);
+    }
+    let leaf = PlannedLeaf {
+        path: "a.txt".to_string(),
+        kind: libnoa::object::EntryKind::Blob,
+        blob: "ab".repeat(32),
+    };
+    assert_eq!(leaf.path, "a.txt");
+    let _ = |p: &std::path::Path| -> anyhow::Result<PullPlan> {
+        let _ = p;
+        unreachable!()
+    };
     let outcome = PullOutcome {
         snapshot_id: String::new(),
         ref_name: String::new(),
