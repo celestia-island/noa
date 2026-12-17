@@ -1259,6 +1259,10 @@ pub async fn pull_plan_from_server(
 ) -> Result<PullPlan> {
     let secret = Secret(token.to_string());
     let repo_dir = open_or_init(&secret, root)?;
+    // Defensive: the Err arm is currently unreachable — `open_or_init` opens the
+    // same `noa.redb` handle and runs `init_tables` (which begins a write) before
+    // this line, so any open-window failure lands in its map_err. Kept fail-closed
+    // so a future `RedbObjectStore::new` failure mode cannot panic this entry.
     let store = repo_dir
         .object_store()
         .map_err(|e| err(&secret, format!("opening the object store: {e:#}")))?;
@@ -2296,6 +2300,41 @@ mod tests {
         // outlive this helper.
         std::mem::forget(tmp);
         RedbObjectStore::new(db).unwrap()
+    }
+
+    /// R5 pin: a CORRUPTED `.noa` store (the `blobs` table planted as a redb
+    /// multimap, which fails the BTree-vs-multimap check) makes the public
+    /// `pull_plan_from_server` entry return the redacted boundary error
+    /// instead of panicking.
+    #[tokio::test]
+    async fn a_failing_object_store_open_is_a_clean_boundary_error() {
+        let s = spawn().await;
+        let root = tempfile::TempDir::new().unwrap();
+        // The workspace shape is valid so the corruption is the only failure.
+        std::fs::create_dir_all(root.path().join(".noa")).unwrap();
+        let db_path = root.path().join(".noa").join("noa.redb");
+        let planted = redb::Database::builder().create(&db_path).unwrap();
+        let txn = planted.begin_write().unwrap();
+        // `Repository::open` (and `RedbObjectStore::ensure_tables`) open `blobs`
+        // as a BTree table; a committed multimap of the same name is refused
+        // with redb `TableIsMultimap`.
+        txn.open_multimap_table::<&str, &str>(redb::MultimapTableDefinition::new("blobs"))
+            .unwrap()
+            .insert("x", "y")
+            .unwrap();
+        txn.commit().unwrap();
+        drop(planted);
+        std::fs::create_dir_all(root.path().join(".noa").join("agent-logs")).unwrap();
+        std::fs::write(root.path().join(".noa").join("config"), "default").unwrap();
+        let e = pull_plan_from_server(root.path(), &s.base, TOKEN, "hed", "master")
+            .await
+            .unwrap_err();
+        let text = format!("{e:#}");
+        assert!(
+            text.contains("remote store error (noa)"),
+            "not the boundary error: {text}",
+        );
+        assert!(!text.contains(TOKEN), "leaked: {text}");
     }
 
     // ---- R3 S1-2: unbounded DAG expansion ----
