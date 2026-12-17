@@ -2325,30 +2325,6 @@ mod tests {
         assert!(!format!("{out:#}").contains(TOKEN), "{out:#}");
         assert!(format!("{out:#}").contains("<redacted>"), "{out:#}");
     }
-    /// R5 pin: the ancestor charge is a pure function, and a frontier whose
-    /// entry bytes fit the cap but whose ancestor chains do not is refused.
-    #[test]
-    fn pending_nodes_are_charged_for_their_ancestor_chains() {
-        let chain: Vec<String> = (0..100).map(|i| format!("{i:064x}")).collect();
-        let deep = pending_node_cost(&chain, 8);
-        let shallow = pending_node_cost(&[], 8);
-        assert_eq!(shallow, 8);
-        assert_eq!(deep, 100 * ANCESTOR_COST + 8);
-        assert!(deep > shallow);
-        // Concrete numbers: 100k pending nodes at depth 100 exceed the byte cap
-        // (100_000 * 6400 = 640 MB) while their entry bytes alone do not.
-        let nodes = 100_000u64;
-        let ancestor_bytes = nodes * pending_node_cost(&chain, 0);
-        let entry_bytes = nodes
-            * entry_cost(&TreeEntry {
-                name: "f.txt".to_string(),
-                kind: EntryKind::Blob,
-                id: "a".repeat(64),
-            });
-        assert!(ancestor_bytes > MAX_EXPANDED_BYTES, "{ancestor_bytes}");
-        assert!(entry_bytes < MAX_EXPANDED_BYTES, "{entry_bytes}");
-    }
-
     /// R5 pin: a real fixture whose entry bytes stay under the cap while the
     /// ancestor chains alone push it over.
     #[tokio::test]
