@@ -6463,35 +6463,45 @@ mod tests {
         }
     }
 
-    /// R4 pin: a hex-shaped bearer that is a SUBSTRING of a real snapshot id must
-    /// not break the plan — internal selection uses the raw id, redaction only
-    /// happens at the boundary.
+    /// R5 pin (F2, rebuilt): a hex bearer cut from the REAL seeded snapshot
+    /// id must not break the plan — internal selection uses the raw id, and
+    /// a swap of `plan_inner` to the redacted `refs()` would make the lookup
+    /// fail (the redacted id is not a valid record id) and this pin would
+    /// die. Seeded on a scratch server first so the token IS a substring of
+    /// the seeded record's id.
     #[tokio::test]
     async fn a_hex_bearer_inside_a_real_snapshot_id_still_yields_a_plan() {
-        // Build the id first so the token can be chosen from it, then serve with
-        // a server that accepts THAT token.
-        let tree_hash = "ab".repeat(32);
-        let id = crate::snapshot::content_addressed_snapshot_id_with_ts(
-            &tree_hash,
-            &[],
-            "default",
-            "test",
-            "seed",
-            1000,
-        );
-        let hex = id.0.strip_prefix("noa_").unwrap();
+        // Seed on a scratch server only to LEARN the content-addressed id.
+        let probe = spawn().await;
+        let tree = tree_of(
+            &probe.state,
+            TreeEntries(vec![TreeEntry {
+                name: "f.txt".to_string(),
+                kind: EntryKind::Blob,
+                id: blob_of(&probe.state, b"x").await,
+            }]),
+        )
+        .await;
+        let seeded = seed_with_tree_hash(&probe.state, &tree, 1000).await;
+        let hex = seeded.0.strip_prefix("noa_").unwrap();
         let token = hex[8..24].to_string();
+        drop(probe);
+        // The real server accepts THAT bearer; rebuild the same tree there
+        // (blob and tree ids are content-addressed, so the rebuilt tree and
+        // the seeded record reproduce the same content-addressed id).
         let s = spawn_with_token(&token).await;
+        let blob = blob_of(&s.state, b"x").await;
         let tree = tree_of(
             &s.state,
             TreeEntries(vec![TreeEntry {
                 name: "f.txt".to_string(),
                 kind: EntryKind::Blob,
-                id: blob_of(&s.state, b"x").await,
+                id: blob,
             }]),
         )
         .await;
         let id = seed_with_tree_hash(&s.state, &tree, 1000).await;
+        assert_eq!(id, seeded, "the re-seeded id must match");
         push_ref(&s.state, "hed/master", &id).await;
         let store = tmp_store();
         let plan = NoaServerBackend::new(&s.base, &token)
@@ -6805,9 +6815,11 @@ mod tests {
             Repository::init(root).unwrap();
             std::fs::write(root.join(&name), b"OLD").unwrap();
         }
-        // Only root A carries the blocker that fails its write and forces
-        // the (armed) restore; root B pulls cleanly by design.
+        // BOTH roots carry the blocker: each pull captures the pre-existing
+        // leaf, fails the later write, and must RESTORE it during rollback —
+        // so the per-root arming is observable in root B's own error.
         std::fs::create_dir(root_a.join("zzz")).unwrap();
+        std::fs::create_dir(root_b.join("zzz")).unwrap();
         std::sync::Mutex::lock(&FAIL_RESTORE_FOR)
             .unwrap_or_else(|e| e.into_inner())
             .push(root_a.join(&name));
@@ -6816,21 +6828,31 @@ mod tests {
             .pull_into(&root_a, "hed", "master")
             .await
             .unwrap_err();
-        std::sync::Mutex::lock(&FAIL_RESTORE_FOR)
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
         assert!(
             format!("{err_a:#}").contains("could not restore"),
             "the armed root must fail its restore: {err_a:#}",
         );
-        // Root B, never armed, must pull CLEANLY (a global failpoint would
-        // fail B's restore and make this unwrap die).
-        let outcome_b = NoaServerBackend::new(&s.base, TOKEN)
+        // Root B, never armed, must still pull (its own write fails on the
+        // blocker) and its restore must SUCCEED: the error names the blocked
+        // leaf but does NOT say "could not restore". A global failpoint
+        // would fail B's restore too, add that text, and the assert below
+        // would die.
+        let err_b = NoaServerBackend::new(&s.base, TOKEN)
             .unwrap()
             .pull_into(&root_b, "hed", "master")
             .await
-            .unwrap();
-        assert_eq!(outcome_b.files_written, 2);
+            .unwrap_err();
+        std::sync::Mutex::lock(&FAIL_RESTORE_FOR)
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        assert!(
+            format!("{err_b:#}").contains("refusing to write over"),
+            "root B must fail on its own blocker: {err_b:#}",
+        );
+        assert!(
+            !format!("{err_b:#}").contains("could not restore"),
+            "root B's restore must succeed (per-root failpoint): {err_b:#}",
+        );
     }
 
     /// R4 pin: a symlinked `.noa` directory is refused by `Journal::new`.
