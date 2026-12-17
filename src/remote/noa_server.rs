@@ -5898,6 +5898,27 @@ mod tests {
         resolve_entry_path(&tok, root, "a/b.txt").unwrap();
     }
 
+    /// R5 pin (restored from #205): `record_plan_rel`'s own shape arms are
+    /// pinned directly - the empty-segment entries (`trailing/`, `a//b.txt`)
+    /// and the duplicate-target refusal live in the planner's guard, not in
+    /// the write-side resolver.
+    #[test]
+    fn record_plan_rel_refuses_empty_segments_and_duplicates() {
+        let tok = Secret(TOKEN.to_string());
+        let bad = ["trailing/", "a//b.txt"];
+        for rel in bad {
+            let mut seen = HashSet::new();
+            let e = record_plan_rel(&tok, rel, &mut seen).unwrap_err();
+            let text = format!("{e:#}");
+            assert!(text.contains("refusing"), "{rel:?} was not refused: {text}",);
+        }
+        // A well-formed path is accepted, and a duplicate is refused.
+        let mut seen = HashSet::new();
+        record_plan_rel(&tok, "a/b.txt", &mut seen).unwrap();
+        let e = record_plan_rel(&tok, "a/b.txt", &mut seen).unwrap_err();
+        assert!(format!("{e:#}").contains("duplicate"), "{e:#}");
+    }
+
     /// R2 pin: an absolute tree-entry name is refused end to end.
     #[tokio::test]
     async fn an_absolute_tree_entry_path_is_refused() {
