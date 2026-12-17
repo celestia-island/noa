@@ -6428,6 +6428,7 @@ mod tests {
                 assert!(!out.contains(token), "{token:?} survived in {out:?}");
             }
         }
+    }
 
     /// R4 pin: the write path applies the same bearer-leaf guard `plan_into` does.
     #[tokio::test]
