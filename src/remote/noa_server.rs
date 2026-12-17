@@ -6487,6 +6487,55 @@ mod tests {
             "j1's backup must survive j2's Journal::new"
         );
     }
+    /// R5 pin (N1/N2): two journals in one root, BOTH holding live
+    /// backups, and each reaching its own `clean_own_spill`/`commit`: j1
+    ///'s cleanup must not delete j2's backup, and a per-pull directory
+    /// name must never collide (a constant name would make j2's dir j1
+    ///'s).
+    #[test]
+    fn two_live_journals_each_keep_the_others_backup_across_clean_and_commit() {
+        let root = tempfile::TempDir::new().unwrap();
+        let tok = Secret(TOKEN.to_string());
+        let a = root.path().join("a.txt");
+        let b = root.path().join("b.txt");
+        // Both leaves exist BEFORE capture, so each journal stashes a real
+        // backup file (capture on a missing file records Remove, not a backup).
+        std::fs::write(&a, b"A-OLD").unwrap();
+        std::fs::write(&b, b"B-OLD").unwrap();
+        let mut j1 = Journal::new(&tok, root.path()).unwrap();
+        let mut j2 = Journal::new(&tok, root.path()).unwrap();
+        j1.capture(&tok, &a).unwrap();
+        j2.capture(&tok, &b).unwrap();
+        let j2_spill = j2.spill_dir.clone();
+        // The backup j2 actually stashed (spill_path() hands out a NEW name
+        // per call, so read the one `capture` recorded on the undo stack).
+        let j2_backup = match &j2.undo[0].restore {
+            Restore::File { backup } => backup.clone(),
+            _ => panic!("j2 must have stashed a backup file"),
+        };
+        assert!(j2_backup.exists(), "j2 must hold a live backup");
+        assert_ne!(
+            j1.spill_dir, j2_spill,
+            "per-pull spill directories must never collide",
+        );
+        // j1 reaches its own cleanup while j2 still holds its backup.
+        clean_own_spill(&j1.spill_dir);
+        assert!(
+            j2_backup.exists(),
+            "j1's clean must not delete j2's live backup",
+        );
+        // j2 commits: only its OWN spill dir (and backup) may go.
+        j2.commit();
+        assert!(!j2_backup.exists(), "j2's commit removes its own backup");
+        assert!(
+            !j2_spill.exists(),
+            "j2's commit removes only its own spill dir",
+        );
+        // j1 drops with an empty undo stack: its own dir goes, nothing else.
+        let j1_spill = j1.spill_dir.clone();
+        drop(j1);
+        assert!(!j1_spill.exists(), "j1's spill dir is cleaned");
+    }
 
     /// R4 pin: a symlinked spill POOL is refused, not followed.
     #[cfg(unix)]
