@@ -687,7 +687,9 @@ impl NoaServerBackend {
             .map_err(|e| self.boundary(e))
     }
 
-    async fn list_refs_at(&self, base: &str) -> Result<Vec<RemoteRef>> {
+    /// Internal: the refs as the server sent them. Selection must run on these so
+    /// a hex-shaped bearer inside a real id is not rewritten before it is looked up.
+    async fn list_refs_raw_at(&self, base: &str) -> Result<Vec<RemoteRef>> {
         let entries: Vec<RefEntry> = self
             .get_json(base, "/api/v1/refs", MAX_JSON_BODY_BYTES)
             .await?;
@@ -699,12 +701,18 @@ impl NoaServerBackend {
                 continue;
             }
             let id = validate_ref_id(&self.token, &e.id)?;
-            let mut remote_ref = RemoteRef {
+            refs.push(RemoteRef {
                 name: e.name,
                 commit_hash: id.to_string(),
-            };
-            redact_ref(&self.token, &mut remote_ref);
-            refs.push(remote_ref);
+            });
+        }
+        Ok(refs)
+    }
+
+    async fn list_refs_at(&self, base: &str) -> Result<Vec<RemoteRef>> {
+        let mut refs = self.list_refs_raw_at(base).await?;
+        for remote_ref in &mut refs {
+            redact_ref(&self.token, remote_ref);
         }
         Ok(refs)
     }
@@ -846,7 +854,7 @@ impl NoaServerBackend {
         repo: &str,
         branch: &str,
     ) -> Result<PullPlan> {
-        let refs = self.refs().await?;
+        let refs = self.list_refs_raw_at(&self.base).await?;
         let selected = select_ref(&refs, repo, branch)?;
         validate_selected_ref_name(&self.token, &selected.name)?;
         let snapshot_id = SnapshotId(selected.commit_hash.clone());
@@ -3422,6 +3430,48 @@ mod tests {
             // The blob must not be in the store either.
             assert!(!store.has_blob(&BlobId(blob)).await.unwrap());
         }
+    }
+
+
+    /// R4 pin: a hex-shaped bearer that is a SUBSTRING of a real snapshot id must
+    /// not break the plan — internal selection uses the raw id, redaction only
+    /// happens at the boundary.
+    #[tokio::test]
+    async fn a_hex_bearer_inside_a_real_snapshot_id_still_yields_a_plan() {
+        // Build the id first so the token can be chosen from it, then serve with
+        // a server that accepts THAT token.
+        let tree_hash = "ab".repeat(32);
+        let id = crate::snapshot::content_addressed_snapshot_id_with_ts(
+            &tree_hash,
+            &[],
+            "default",
+            "test",
+            "seed",
+            1000,
+        );
+        let hex = id.0.strip_prefix("noa_").unwrap();
+        let token = hex[8..24].to_string();
+        let s = spawn_with_token(&token).await;
+        let tree = tree_of(
+            &s.state,
+            TreeEntries(vec![TreeEntry {
+                name: "f.txt".to_string(),
+                kind: EntryKind::Blob,
+                id: blob_of(&s.state, b"x").await,
+            }]),
+        )
+        .await;
+        let id = seed_with_tree_hash(&s.state, &tree, 1000).await;
+        push_ref(&s.state, "hed/master", &id).await;
+        let store = tmp_store();
+        let plan = NoaServerBackend::new(&s.base, &token)
+            .unwrap()
+            .plan_into(&store, "hed", "master")
+            .await
+            .unwrap();
+        assert_eq!(plan.leaves.len(), 1);
+        // The returned snapshot id is redacted at the boundary.
+        assert!(!plan.snapshot.id.0.contains(&token), "id leaked");
     }
 
 }
