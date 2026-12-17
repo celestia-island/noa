@@ -80,6 +80,34 @@ pub const MAX_TOTAL_BLOB_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Vec overhead), so a deep-and-wide tree is not admitted by the byte budget.
 const ANCESTOR_COST: u64 = 64;
 
+/// Test-only: the largest frontier (`pending` length) seen during a walk, keyed
+/// by the walk's root hash so a test reads only its OWN walk (other tests run in
+/// parallel).
+#[cfg(test)]
+static PEAK_FRONTIER: std::sync::Mutex<Option<(String, usize)>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn record_frontier(root: &str, n: usize) {
+    let mut slot = PEAK_FRONTIER.lock().unwrap_or_else(|e| e.into_inner());
+    match slot.as_mut() {
+        Some((key, best)) if key == root => *best = (*best).max(n),
+        _ => *slot = Some((root.to_string(), n)),
+    }
+}
+
+#[cfg(not(test))]
+const fn record_frontier(_root: &str, _n: usize) {}
+
+#[cfg(test)]
+fn peak_frontier_for(root: &str) -> usize {
+    PEAK_FRONTIER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|(key, _)| key == root)
+        .map_or(0, |(_, best)| *best)
+}
+
 /// Bearer token whose `Debug` never shows the secret.
 #[derive(Clone)]
 struct Secret(String);
@@ -94,11 +122,19 @@ impl Secret {
     }
 
     /// Replaces every occurrence of the token in `text`.
+    ///
+    /// The marker is chosen so it cannot itself contain the token (a bearer of
+    /// "redacted" would otherwise survive inside `<redacted>`); an empty marker
+    /// is the last resort.
     fn redact(&self, text: &str) -> String {
         if self.0.is_empty() {
             return text.to_string();
         }
-        text.replace(self.0.as_str(), "<redacted>")
+        let marker = ["<redacted>", "<***>", "<hidden>", ""]
+            .into_iter()
+            .find(|m| !m.contains(self.0.as_str()))
+            .unwrap_or("");
+        text.replace(self.0.as_str(), marker)
     }
 
     /// True when `text` carries the bearer (`false` for an empty token).
@@ -138,14 +174,15 @@ pub struct PullPlan {
     pub leaves: Vec<PlannedLeaf>,
 }
 
-/// Records a leaf's relative path, refusing a duplicate target.
 /// Records a leaf's relative path, refusing a duplicate target and any path
 /// whose SHAPE is not a safe workdir-relative name:
 ///
-/// - absolute paths, empty segments (including a trailing `/`) and `.`/`..`
-///   segments (the raw text is checked, not a normalized form);
-/// - control characters;
-/// - a first component of `.noa` or `.git` (the repository's own directories).
+/// - absolute paths, drive prefixes, empty segments (including a trailing `/`)
+///   and `.`/`..` segments (the raw text is checked, not a normalized form);
+/// - control characters, and a `\` separator (the check must mean the same on
+///   Windows, where `\` splits a path);
+/// - any component that names `.noa` or `.git` after ASCII case folding and
+///   trailing dot/space trimming (`.GIT`, `.noa.`, `.git ` …).
 ///
 /// Resolution against the real root (symlinks, case folding, existing files)
 /// is the materializer's job; this is only the shape the data layer promises.
@@ -167,21 +204,32 @@ fn record_plan_rel(token: &Secret, rel: &str, seen_paths: &mut HashSet<String>) 
             format!("refusing tree-entry path {rel:?}: it contains a control character"),
         ));
     }
-    if rel.starts_with('/') {
+    // A backslash is a separator on Windows and a plain character here: refuse
+    // it so the shape means the same on both targets.
+    if rel.contains('\\') {
         return Err(err(
             token,
-            format!("refusing tree-entry path {rel:?}: it is absolute"),
+            format!("refusing tree-entry path {rel:?}: it contains a backslash"),
         ));
     }
-    let mut components = rel.split('/');
-    if let Some(first) = components.next() {
-        if first == ".noa" || first == ".git" {
-            return Err(err(
-                token,
-                format!(
-                    "refusing tree-entry path {rel:?}: it enters the repository's own {first} directory"
-                ),
-            ));
+    // A drive letter (C:) or an ADS stream is not a workdir-relative name.
+    if rel.contains(':') {
+        return Err(err(
+            token,
+            format!("refusing tree-entry path {rel:?}: it contains a drive prefix or ':'"),
+        ));
+    }
+    // `Path::components` also rejects RootDir / Prefix / CurDir / ParentDir on
+    // the running platform.
+    for component in Path::new(rel).components() {
+        match component {
+            std::path::Component::Normal(_) => {}
+            _ => {
+                return Err(err(
+                    token,
+                    format!("refusing tree-entry path {rel:?}: it is not a plain relative path"),
+                ));
+            }
         }
     }
     for segment in rel.split('/') {
@@ -189,6 +237,16 @@ fn record_plan_rel(token: &Secret, rel: &str, seen_paths: &mut HashSet<String>) 
             return Err(err(
                 token,
                 format!("refusing tree-entry path {rel:?}: it has an empty or . / .. component"),
+            ));
+        }
+        // `.GIT`, `.noa.`, `.git ` all name the repository's own directories.
+        let folded = segment.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+        if folded == ".noa" || folded == ".git" {
+            return Err(err(
+                token,
+                format!(
+                    "refusing tree-entry path {rel:?}: it enters the repository's own {folded} directory"
+                ),
             ));
         }
     }
@@ -199,6 +257,10 @@ fn record_plan_rel(token: &Secret, rel: &str, seen_paths: &mut HashSet<String>) 
 /// module, so a hostile server cannot park the bearer in `author`, `message`,
 /// `workspace` or `parents` (those are printed by `noa log`).
 fn redact_snapshot(token: &Secret, snapshot: &mut Snapshot) {
+    // The id and tree hash are shape-validated upstream, but a hex-shaped bearer
+    // can still be a SUBSTRING of a valid 64-hex id, so they are redacted too.
+    snapshot.id.0 = token.redact(&snapshot.id.0);
+    snapshot.tree_hash = token.redact(&snapshot.tree_hash);
     snapshot.author = token.redact(&snapshot.author);
     snapshot.message = token.redact(&snapshot.message);
     snapshot.workspace = token.redact(&snapshot.workspace);
@@ -275,6 +337,7 @@ fn validate_gitlink_id<'a>(token: &Secret, id: &'a str) -> Result<&'a str> {
     }
 }
 
+/// Validates an object id: exactly 64 lowercase hex characters.
 fn validate_hash_id<'a>(token: &Secret, hash: &'a str) -> Result<&'a str> {
     if is_lower_hex(hash, 64) {
         Ok(hash)
@@ -326,12 +389,11 @@ fn ref_name_is_listable(name: &str) -> bool {
         .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
-/// Stricter check for the ref a pull actually selects: the name is
-/// interpolated into the outcome and printed, so it must also survive a
-/// terminal. Reported as a clean error rather than a redacted surprise.
-/// The strict check for the ref this client actually selects: the same shape
-/// rules the server's own `validate_ref_name` enforces (a leading `.`/`-`, a
-/// trailing `.`, or any `..`/`~`/`^`/`:`), on top of the listable shape.
+/// Stricter check for the ref a pull actually selects: the name is echoed into
+/// the outcome and printed, so it must also survive a terminal. It applies the
+/// server's own `validate_ref_name` rules (a leading `.`/`-`, a trailing `.`,
+/// or any `..`/`~`/`^`/`:`) on top of the listable shape, and reports a clean
+/// error rather than a redacted surprise.
 fn validate_selected_ref_name(token: &Secret, name: &str) -> Result<()> {
     let bad_start = name.starts_with('.') || name.starts_with('-');
     let bad_end = name.ends_with('.');
@@ -579,9 +641,9 @@ impl NoaServerBackend {
                 .location
                 .map(|loc| format!(" (redirect to {loc} is not followed; use that URL directly)"))
                 .unwrap_or_default();
-            // Truncate before redacting: a 64 MiB error body must not become a
             // REDACT FIRST, then truncate: truncating first can cut the bearer
-            // in half and leave most of it in the message.
+            // in half and leave most of it in the message; a 64 MiB error body
+            // must not become a 64 MiB error string either.
             let body = String::from_utf8_lossy(&reply.body);
             let redacted = self.token.redact(&body);
             let preview: String = redacted.chars().take(ERROR_BODY_PREVIEW).collect();
@@ -708,7 +770,7 @@ impl NoaServerBackend {
     }
 
     /// Fetches one tree by hash.
-    pub async fn tree(&self, hash: &str) -> Result<TreeEntries> {
+    pub(crate) async fn tree(&self, hash: &str) -> Result<TreeEntries> {
         let hash = validate_hash_id(&self.token, hash)?;
         self.get_json(
             &self.base,
@@ -719,7 +781,7 @@ impl NoaServerBackend {
     }
 
     /// Fetches one blob by hash.
-    pub async fn blob(&self, hash: &str) -> Result<Vec<u8>> {
+    pub(crate) async fn blob(&self, hash: &str) -> Result<Vec<u8>> {
         let hash = validate_hash_id(&self.token, hash)?;
         let body: BlobBody = self
             .get_json(
@@ -736,10 +798,10 @@ impl NoaServerBackend {
     /// Fetches everything `repo`/`branch` needs into memory and returns a plan.
     ///
     /// Public data boundary: the whole result is redacted on the way out (the
-    /// snapshot metadata is redacted; a leaf path or ref name carrying the
-    /// bearer is refused). No content file is written — `.noa/` is initialised
-    /// and blobs land in `store` (the local object store) so a materializer can
-    /// read them without re-fetching.
+    /// snapshot metadata and the ref name are redacted; a leaf path or gitlink
+    /// id carrying the bearer is refused). No content file is written — `.noa/`
+    /// is initialised and blobs land in `store` (the local object store) so a
+    /// materializer can read them without re-fetching.
     pub async fn plan_into(
         &self,
         store: &RedbObjectStore,
@@ -756,7 +818,6 @@ impl NoaServerBackend {
     /// Boundary for the returned plan: a leaf path or gitlink id carrying the
     /// bearer is REFUSED (the path is echoed into filesystem errors, so redacting
     /// it would change what gets written); the snapshot metadata is redacted.
-    /// The selected ref name is checked BEFORE it is redacted, in `plan_inner`.
     fn sanitise_plan(&self, mut plan: PullPlan) -> Result<PullPlan> {
         if !self.token.is_empty() {
             for leaf in &plan.leaves {
@@ -841,8 +902,8 @@ impl NoaServerBackend {
                     fetched
                 }
             };
-            expanded_bytes += entries.0.iter().map(entry_cost).sum::<u64>();
             for entry in entries.0.iter() {
+                expanded_bytes += entry_cost(entry);
                 let rel = if prefix.is_empty() {
                     entry.name.clone()
                 } else {
@@ -850,18 +911,29 @@ impl NoaServerBackend {
                 };
                 match entry.kind {
                     EntryKind::Tree => {
+                        // Charge and CHECK the child BEFORE cloning its ancestor
+                        // chain or pushing it: the clone is what costs memory, so
+                        // the cap must fire before the frontier grows past it.
+                        expanded_bytes += pending_node_cost_n(ancestors.len() + 1, rel.len());
+                        check_expansion_budget(
+                            &self.token,
+                            plan.len() + pending.len() + 1,
+                            expanded_bytes,
+                        )?;
                         let mut chain = ancestors.clone();
                         chain.push(hash.clone());
-                        // Charge at ENQUEUE time: the chain is cloned into the
-                        // frontier here, so a deep frontier must be charged as it
-                        // grows, not when each node is finally popped.
-                        expanded_bytes += pending_node_cost(&chain, rel.len());
                         pending.push_back((rel, entry.id.clone(), chain));
+                        record_frontier(root_tree, pending.len());
                     }
                     EntryKind::Gitlink => {
                         record_plan_rel(&self.token, &rel, seen_paths)?;
                         validate_gitlink_id(&self.token, &entry.id)?;
                         expanded_bytes += leaf_cost(&rel);
+                        check_expansion_budget(
+                            &self.token,
+                            plan.len() + pending.len() + 1,
+                            expanded_bytes,
+                        )?;
                         plan.push(PlannedLeaf {
                             path: rel.clone(),
                             kind: entry.kind,
@@ -874,6 +946,11 @@ impl NoaServerBackend {
                         // the dedupe set each hold.
                         record_plan_rel(&self.token, &rel, seen_paths)?;
                         expanded_bytes += leaf_cost(&rel);
+                        check_expansion_budget(
+                            &self.token,
+                            plan.len() + pending.len() + 1,
+                            expanded_bytes,
+                        )?;
                         plan.push(PlannedLeaf {
                             path: rel.clone(),
                             kind: entry.kind,
@@ -893,7 +970,6 @@ impl NoaServerBackend {
                     }
                 }
             }
-            check_expansion_budget(&self.token, plan.len() + pending.len(), expanded_bytes)?;
         }
         Ok(())
     }
@@ -1065,11 +1141,18 @@ fn shorten(prefix: &str) -> String {
     out
 }
 
-/// The budget charge for one pending node: the entry bytes plus the ancestor
-/// chain the frontier carries for it. Exposed as a pure function so the
-/// accounting is unit-testable rather than inferred.
+/// The budget charge for one pending node: the ancestor chain the frontier
+/// carries for it plus its prefix length. (The entry's own bytes are charged
+/// separately by `entry_cost`.) Exposed as a pure function so the accounting is
+/// unit-testable rather than inferred.
 fn pending_node_cost(ancestors: &[String], prefix_len: usize) -> u64 {
-    ancestors.len() as u64 * ANCESTOR_COST + prefix_len as u64
+    pending_node_cost_n(ancestors.len(), prefix_len)
+}
+
+/// [`pending_node_cost`] by chain length, so the walk can charge a child
+/// BEFORE cloning its ancestor chain.
+fn pending_node_cost_n(chain_len: usize, prefix_len: usize) -> u64 {
+    chain_len as u64 * ANCESTOR_COST + prefix_len as u64
 }
 fn entry_cost(entry: &TreeEntry) -> u64 {
     (entry.name.len() + entry.id.len() + 64) as u64
@@ -1110,19 +1193,22 @@ fn check_tree_ancestors(
     hash: &str,
     prefix: &str,
 ) -> Result<()> {
+    // Redact BEFORE shortening: cutting first can split the bearer in half and
+    // leave most of it in the message.
+    let shown = shorten(&token.redact(prefix));
     if ancestors.len() >= MAX_TREE_DEPTH {
         return Err(err(
             token,
             format!(
-                "tree nesting exceeds {MAX_TREE_DEPTH} levels below '{}': cyclic tree?",
-                shorten(prefix)
+                "tree nesting reaches the {MAX_TREE_DEPTH}-level cap below '{}' (cyclic tree?)",
+                shown
             ),
         ));
     }
     if ancestors.iter().any(|a| a == hash) {
         return Err(err(
             token,
-            format!("cyclic tree {hash} referenced below '{}'", shorten(prefix)),
+            format!("cyclic tree {hash} referenced below '{}'", shown),
         ));
     }
     Ok(())
@@ -1139,8 +1225,11 @@ pub async fn pull_plan_from_server(
     repo: &str,
     branch: &str,
 ) -> Result<PullPlan> {
-    let repo_dir = open_or_init(&Secret(token.to_string()), root)?;
-    let store = repo_dir.object_store()?;
+    let secret = Secret(token.to_string());
+    let repo_dir = open_or_init(&secret, root)?;
+    let store = repo_dir
+        .object_store()
+        .map_err(|e| err(&secret, format!("opening the object store: {e:#}")))?;
     NoaServerBackend::new(server_base, token)?
         .plan_into(&store, repo, branch)
         .await
@@ -1188,6 +1277,30 @@ mod tests {
         );
         let state = AppState::new(db)
             .with_api_token(TOKEN.to_string())
+            .with_rate_limit(1_000_000, 60);
+        let app = router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Server {
+            _tmp: tmp,
+            base,
+            state,
+        }
+    }
+
+    /// Like `spawn`, but the server accepts `token` as the bearer.
+    async fn spawn_with_token(token: &str) -> Server {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = Arc::new(
+            redb::Database::builder()
+                .create(tmp.path().join("unit.redb"))
+                .unwrap(),
+        );
+        let state = AppState::new(db)
+            .with_api_token(token.to_string())
             .with_rate_limit(1_000_000, 60);
         let app = router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1968,7 +2081,7 @@ mod tests {
         )
         .unwrap_err();
         let err = format!("{err:#}");
-        assert!(err.contains("tree nesting exceeds"), "{err}");
+        assert!(err.contains("tree nesting reaches the"), "{err}");
         assert!(
             err.contains('…'),
             "the long prefix must be shortened: {err}"
@@ -2694,10 +2807,9 @@ mod tests {
     /// R1 pin: leaf paths are charged TWICE (the plan and the dedupe set each
     /// hold the workdir-relative path), and the walk applies that charge.
     ///
-    /// NOTE: an end-to-end fixture cannot isolate this arm — reaching the 256 MiB
-    /// byte cap through leaf paths needs more tree JSON than MAX_JSON_BODY_BYTES
-    /// (64 MiB) allows, so such a fixture is refused at the body cap first. The
-    /// charge is therefore pinned here, at the arithmetic the walk applies.
+    /// The walk-level leaf-path pin is `the_leaf_path_charge_trips_the_byte_cap`
+    /// (a 200-deep chain of 60-byte segments over 20k leaves); this one pins the
+    /// arithmetic the walk applies to each leaf.
     #[test]
     fn leaf_paths_are_charged_twice() {
         let rel = "a".repeat(300);
@@ -2988,6 +3100,16 @@ mod tests {
             "a/b\u{0}.txt",
             ".noa/config.toml",
             ".git/config",
+            // Windows-shaped separators and drive prefixes.
+            "..\\escape.txt",
+            "C:\\evil.txt",
+            "C:/evil.txt",
+            "a\\..\\..\\b",
+            ".noa\\config",
+            // Case-folded / trailing-dot / trailing-space reserved names.
+            ".GIT/config",
+            ".noa./x",
+            ".git /config",
         ];
         for rel in bad {
             let mut seen = HashSet::new();
@@ -3027,7 +3149,10 @@ mod tests {
             .plan_into(&store, "hed", "master")
             .await
             .unwrap_err();
-        assert!(format!("{e:#}").contains("absolute"), "{e:#}");
+        assert!(
+            format!("{e:#}").contains("is not a plain relative path"),
+            "{e:#}"
+        );
     }
 
     /// R2 pin: the ancestor chain is charged WHEN ENQUEUED, not only on pop.
@@ -3127,5 +3252,132 @@ mod tests {
         assert!(!out.snapshot.workspace.contains(TOKEN));
         assert!(!out.snapshot.parents[0].0.contains(TOKEN));
         assert!(!out.ref_name.contains(TOKEN));
+    }
+
+    /// R3 pin: the budget check runs PER ENTRY, before a child's ancestor chain
+    /// is cloned, so a deep-and-wide tree is refused with a bounded frontier.
+    #[tokio::test]
+    async fn the_frontier_is_bounded_by_the_per_entry_budget_check() {
+        let s = spawn().await;
+        let blob = blob_of(&s.state, b"x").await;
+        let leaf = tree_of(
+            &s.state,
+            TreeEntries(vec![TreeEntry {
+                name: "f".to_string(),
+                kind: EntryKind::Blob,
+                id: blob.clone(),
+            }]),
+        )
+        .await;
+        let wide: Vec<TreeEntry> = (0..40_000)
+            .map(|i| TreeEntry {
+                name: format!("t{i}"),
+                kind: EntryKind::Tree,
+                id: leaf.clone(),
+            })
+            .collect();
+        let mut hash = tree_of(&s.state, TreeEntries(wide)).await;
+        for _ in 0..250 {
+            hash = tree_of(
+                &s.state,
+                TreeEntries(vec![TreeEntry {
+                    name: "d".to_string(),
+                    kind: EntryKind::Tree,
+                    id: hash.clone(),
+                }]),
+            )
+            .await;
+        }
+        let id = seed_with_tree_hash(&s.state, &hash, 1000).await;
+        push_ref(&s.state, "hed/master", &id).await;
+        let store = tmp_store();
+        *PEAK_FRONTIER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let e = NoaServerBackend::new(&s.base, TOKEN)
+            .unwrap()
+            .plan_into(&store, "hed", "master")
+            .await
+            .unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains("accounted bytes exceed"), "{text}");
+        let peak = peak_frontier_for(&hash);
+        assert!(
+            peak < 40_000,
+            "the frontier reached {peak}; the check must stop it before the whole tree is enqueued"
+        );
+    }
+
+    /// R3 pin: a HEX-SHAPED bearer embedded in `Snapshot.id` / `tree_hash` is
+    /// redacted by both reads (shape validation alone lets it through).
+    #[tokio::test]
+    async fn a_hex_bearer_in_the_snapshot_id_or_tree_hash_is_redacted() {
+        const HEXTOK: &str = "abcdef0123456789abcdef0123456789"; // 32 hex
+        let hexed = format!("{HEXTOK}{HEXTOK}"); // 64 hex containing the bearer
+        let raw_id = format!("noa_{hexed}");
+        let snaps = serde_json::json!([{
+            "id": format!("noa_{hexed}"),
+            "tree_hash": hexed,
+            "parents": [],
+            "workspace": "w",
+            "author": "a",
+            "timestamp": 42,
+            "message": "m"
+        }]);
+        let route = axum::Router::new().route(
+            "/api/v1/snapshots",
+            axum::routing::get(move || {
+                let body = snaps.clone();
+                async move { axum::Json(body) }
+            }),
+        );
+        let base = spawn_router(route).await;
+        let backend = NoaServerBackend::new(&base, HEXTOK).unwrap();
+        let page = backend.snapshots_page(0).await.unwrap();
+        assert!(
+            !page[0].id.0.contains(HEXTOK),
+            "id leaked: {}",
+            page[0].id.0
+        );
+        assert!(
+            !page[0].tree_hash.contains(HEXTOK),
+            "tree_hash leaked: {}",
+            page[0].tree_hash
+        );
+        let found = backend.find_snapshot(&SnapshotId(raw_id)).await.unwrap();
+        assert!(!found.id.0.contains(HEXTOK), "id leaked: {}", found.id.0);
+        assert!(
+            !found.tree_hash.contains(HEXTOK),
+            "tree_hash leaked: {}",
+            found.tree_hash
+        );
+    }
+
+    /// R3 pin: a gitlink id that is a VALID 40-hex but carries the hex bearer is
+    /// refused by `sanitise_plan`'s leaf-blob guard (it passes `validate_gitlink_id`).
+    #[tokio::test]
+    async fn a_hex_bearer_as_a_gitlink_id_is_refused_by_the_plan_boundary() {
+        const HEXTOK: &str = "abcdef0123456789abcdef0123456789";
+        let commit = format!("{HEXTOK}{HEXTOK}{HEXTOK}{HEXTOK}"); // 128 hex? no: trim
+        let commit = commit.chars().take(40).collect::<String>(); // 40 hex
+        let s = spawn_with_token(HEXTOK).await;
+        let tree = tree_of(
+            &s.state,
+            TreeEntries(vec![TreeEntry {
+                name: "sub".to_string(),
+                kind: EntryKind::Gitlink,
+                id: commit.clone(),
+            }]),
+        )
+        .await;
+        let id = seed_with_tree_hash(&s.state, &tree, 1000).await;
+        push_ref(&s.state, "hed/master", &id).await;
+        let store = tmp_store();
+        let e = NoaServerBackend::new(&s.base, HEXTOK)
+            .unwrap()
+            .plan_into(&store, "hed", "master")
+            .await
+            .unwrap_err();
+        let text = format!("{e:#}");
+        assert!(!text.contains(HEXTOK), "leaked: {text}");
+        assert!(text.contains("blob id carries the bearer"), "{text}");
     }
 }
