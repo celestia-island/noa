@@ -155,8 +155,16 @@ enum WorkspaceSub {
 }
 #[derive(Subcommand)]
 enum RemoteSub {
-    Add { name: String, url: String },
-    Remove { name: String },
+    Add {
+        name: String,
+        url: String,
+        /// Talk to a noa-server through its native read API instead of git.
+        #[arg(long)]
+        noa: bool,
+    },
+    Remove {
+        name: String,
+    },
     List,
 }
 #[derive(Subcommand)]
@@ -407,9 +415,13 @@ async fn main() -> anyhow::Result<()> {
             }
         },
         Some(Commands::Remote { cmd }) => match cmd {
-            RemoteSub::Add { name, url } => {
+            RemoteSub::Add { name, url, noa } => {
                 let mut repo = find_repo()?;
-                cli::remote_cmd::run_add(&mut repo, &name, &url)?;
+                if noa {
+                    cli::remote_cmd::run_add_noa(&mut repo, &name, &url)?;
+                } else {
+                    cli::remote_cmd::run_add(&mut repo, &name, &url)?;
+                }
             }
             RemoteSub::Remove { name } => {
                 let mut repo = find_repo()?;

@@ -4,10 +4,11 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 pub use noa_server::{
-    pull_plan_from_server, select_ref, split_remote_url, NoaServerBackend, PlannedLeaf, PullPlan,
-    CONNECT_TIMEOUT, DEFAULT_MAX_PAGES, DEFAULT_PAGE_SIZE, MAX_BLOB_BODY_BYTES, MAX_EXPANDED_BYTES,
-    MAX_JSON_BODY_BYTES, MAX_PAGE_SIZE, MAX_RETRIES, MAX_RETRY_DELAY, MAX_TOTAL_BLOBS,
-    MAX_TOTAL_BLOB_BYTES, MAX_TOTAL_ENTRIES, MAX_TREE_DEPTH, PROTOCOL, REQUEST_TIMEOUT,
+    pull_from_server, pull_plan_from_server, select_ref, split_remote_url, NoaServerBackend,
+    PlannedLeaf, PullOutcome, PullPlan, CONNECT_TIMEOUT, DEFAULT_MAX_PAGES, DEFAULT_PAGE_SIZE,
+    MAX_BLOB_BODY_BYTES, MAX_EXPANDED_BYTES, MAX_JSON_BODY_BYTES, MAX_PAGE_SIZE, MAX_RETRIES,
+    MAX_RETRY_DELAY, MAX_TOTAL_BLOBS, MAX_TOTAL_BLOB_BYTES, MAX_TOTAL_ENTRIES, MAX_TREE_DEPTH,
+    PROTOCOL, REQUEST_TIMEOUT,
 };
 
 use crate::error::Result;

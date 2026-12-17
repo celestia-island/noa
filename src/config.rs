@@ -11,6 +11,9 @@ pub enum RemoteProtocol {
     #[default]
     Git,
     Svn,
+    /// A noa-server instance spoken to through its native read API
+    /// (`src/remote/noa_server.rs`), not through git.
+    Noa,
 }
 
 impl std::fmt::Display for RemoteProtocol {
@@ -18,6 +21,7 @@ impl std::fmt::Display for RemoteProtocol {
         match self {
             Self::Git => write!(f, "git"),
             Self::Svn => write!(f, "svn"),
+            Self::Noa => write!(f, "noa"),
         }
     }
 }
