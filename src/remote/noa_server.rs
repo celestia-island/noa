@@ -6356,6 +6356,40 @@ mod tests {
         assert!(!text.contains(HEXTOK), "leaked: {text}");
         assert!(text.contains("blob id carries the bearer"), "{text}");
     }
+    /// R5 pin (N4): the WRITE path applies the same hex-bearer gitlink guard
+    /// as the plan lane: a 40-hex gitlink id carrying a hex bearer is refused
+    /// by `pull_into` and nothing is created in the workspace.
+    #[tokio::test]
+    async fn a_pull_lane_gitlink_id_carrying_the_bearer_is_refused() {
+        const HEXTOK: &str = "abcdef0123456789abcdef0123456789";
+        let commit: String = format!("{HEXTOK}{HEXTOK}{HEXTOK}{HEXTOK}").chars().take(40).collect();
+        let s = spawn_with_token(HEXTOK).await;
+        let tree = tree_of(
+            &s.state,
+            TreeEntries(vec![TreeEntry {
+                name: "sub".to_string(),
+                kind: EntryKind::Gitlink,
+                id: commit.clone(),
+            }]),
+        )
+        .await;
+        let id = seed_with_tree_hash(&s.state, &tree, 1000).await;
+        push_ref(&s.state, "hed/master", &id).await;
+        let root = s.tmp.path().join("root");
+        Repository::init(&root).unwrap();
+        let e = NoaServerBackend::new(&s.base, HEXTOK)
+            .unwrap()
+            .pull_into(&root, "hed", "master")
+            .await
+            .unwrap_err();
+        let text = format!("{e:#}");
+        assert!(!text.contains(HEXTOK), "leaked: {text}");
+        assert!(text.contains("gitlink id carries the bearer"), "{text}");
+        assert!(
+            !root.join("sub").exists(),
+            "the refused gitlink must not materialize",
+        );
+    }
 
     /// R4 pin: a leaf blob whose CONTENT carries the bearer is refused (a
     /// Symlink's bytes are its target, so the token would land in the store).
