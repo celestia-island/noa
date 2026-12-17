@@ -44,6 +44,28 @@ noa push origin master
 
 Le push passe par receive-pack et exige une identité authentifiée (le token fait office de mot de passe ; le rôle doit autoriser l'écriture). Notez que `noa push` publie **l'instantané courant de l'espace de travail** (sérialisé côté client en commit git `[noa export]`) — après vos modifications, exécutez d'abord `noa snapshot create` puis poussez ; pousser directement des changements non instantanés publie un instantané périmé.
 
+## La couche de données noa-server
+
+Les dépôts enregistrés sur noa-server avec `origin = manual` n'ont pas de miroir git : leur contenu est
+servi par l'API de lecture du serveur (`/api/v1/refs`, `/snapshots`, `/tree/{hash}`, `/blob/{hash}`).
+Ce changement ajoute la **bibliothèque** qui la consomme, pas une commande CLI ; le CLI de l'espace de
+travail (`remote add --noa`, `fetch`, `pull`) est dans le changement de matérialisation empilé.
+
+`libnoa::remote::pull_plan_from_server(root, server_base, token, repo, branch)` récupère tous les trees et
+blobs d'un instantané dans le magasin d'objets local et renvoie un `PullPlan` en mémoire, **sans écrire
+aucun fichier de contenu d'instantané** (il initialise `.noa/` et peut créer/mettre à jour
+`.gitignore`). Le bearer est fourni explicitement par l'appelant (jamais lu de
+l'environnement ici, jamais persisté).
+
+- `(repo, branch)` sélectionne la ref `<repo>/<branch>`, puis `mirror/<repo>/<branch>`.
+- Les noms sont comparés en entier ; une ref avec des caractères de contrôle, un segment vide/`.`/`..` ou
+  plus de 128 octets est **ignorée avec un avertissement**.
+- Le travail est borné : 256 niveaux, 2^20 entrées vivantes, 256 Mio d'expansion comptée (chaînes d'ancêtres
+  et chemins de feuilles conservés deux fois inclus), 2^18 blobs et 8 Gio d'octets de blobs.
+- Un instantané dont `author`/`message`/`workspace`/`parents` contient le bearer est **refusé** (fail-closed).
+- Toute valeur renvoyée est masquée à la frontière du module ; un plan dont un chemin de feuille contient le
+  bearer est **refusé** plutôt que masqué.
+
 ## verify et le registre
 
 `noa verify` est l'écrivain CLI du registre de vérification : les enregistrements sont ajoutés, selon le schema `verify.run/1`, au journal d'agent de l'espace de travail courant (JSONL, ajout seul). Un enregistrement peut porter une liaison `hardware=<hw-id>` (de pair avec l'audit par registre matériel côté espace de travail).

@@ -57,6 +57,24 @@ noa push origin master
 `noa snapshot create`를 실행하고 푸시하세요; 스냅샷으로 만들지 않은 변경을
 그대로 푸시하면 오래된 스냅샷이 게시됩니다.
 
+## noa-server 데이터 계층
+
+noa-server에 `origin = manual`로 등록된 저장소에는 git 미러가 없어 git 기반 경로로는 접근할 수 없습니다.
+그 내용은 서버 자신의 읽기 API(`/api/v1/refs`, `/snapshots`, `/tree/{hash}`, `/blob/{hash}`)가 제공합니다.
+이 변경은 **라이브러리**만 추가하며 CLI 명령은 추가하지 않습니다. 워크스페이스 CLI(`remote add --noa`,
+`fetch`, `pull`)는 스택된 물질화 변경에 있습니다.
+
+`libnoa::remote::pull_plan_from_server(root, server_base, token, repo, branch)`는 스냅샷 전체의 tree와
+blob을 로컬 오브젝트 스토어로 가져와 메모리상의 `PullPlan`을 반환합니다(**스냅샷 내용 파일은 쓰지 않음**. `.noa/`를 초기화하고 `.gitignore`를 생성/갱신할 수 있음).
+bearer는 호출자가 명시적으로 전달하며(여기서 환경에서 읽지 않고 저장하지도 않습니다).
+
+- `(repo, branch)`는 ref `<repo>/<branch>`를 선택하고 없으면 `mirror/<repo>/<branch>`로 폴백합니다.
+- 이름은 전체 일치로 비교하며, 제어 문자·빈 `.`/`..` 세그먼트·128바이트 초과 ref는 **경고와 함께 건너뜁니다**.
+- 작업량은 유한합니다: 중첩 256단계, 동시 보유 2^20개, 계상된 확장량 256 MiB(조상 체인과 두 번 보관되는
+  리프 경로 포함), blob 2^18개, blob 바이트 8 GiB.
+- 스냅샷 레코드의 `author` / `message` / `workspace` / `parents`에 bearer가 있으면 **거부**합니다.
+- 반환값은 모두 모듈 경계에서 마스킹됩니다. 리프 경로에 bearer가 있는 계획은 **거부**합니다.
+
 ## verify와 장부
 
 `noa verify`는 검증 장부(verification ledger)의 CLI 기록기입니다: 기록은
