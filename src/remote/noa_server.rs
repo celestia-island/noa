@@ -6467,6 +6467,55 @@ mod tests {
         // The returned snapshot id is redacted at the boundary.
         assert!(!plan.snapshot.id.0.contains(&token), "id leaked");
     }
+    /// R5 pins (N6+N7): the pull lane keeps BOTH invariants of the plan
+    /// lane — a hex bearer inside a real snapshot id still yields a pull
+    /// (raw-id selection), and the returned `PullOutcome.snapshot_id` is
+    /// redacted at the boundary.
+    #[tokio::test]
+    async fn a_pull_lane_hex_bearer_snapshot_id_pulls_and_is_redacted() {
+        let tree_hash = "ab".repeat(32);
+        let id = crate::snapshot::content_addressed_snapshot_id_with_ts(
+            &tree_hash,
+            &[],
+            "default",
+            "test",
+            "seed",
+            1000,
+        );
+        let hex = id.0.strip_prefix("noa_").unwrap();
+        let token = hex[8..24].to_string();
+        let s = spawn_with_token(&token).await;
+        let tree = tree_of(
+            &s.state,
+            TreeEntries(vec![TreeEntry {
+                name: "f.txt".to_string(),
+                kind: EntryKind::Blob,
+                id: blob_of(&s.state, b"x").await,
+            }]),
+        )
+        .await;
+        let id = seed_with_tree_hash(&s.state, &tree, 1000).await;
+        push_ref(&s.state, "hed/master", &id).await;
+        let root = s.tmp.path().join("root");
+        let outcome = NoaServerBackend::new(&s.base, &token)
+            .unwrap()
+            .pull_into(&root, "hed", "master")
+            .await
+            .unwrap();
+        assert_eq!(outcome.files_written, 1);
+        // N6: the outcome id is redacted before it leaves the module.
+        assert!(
+            !outcome.snapshot_id.contains(&token),
+            "outcome id leaked",
+        );
+        // N7: the local head carries the REAL id (selection used raw ids).
+        let repo = Repository::open(&root).unwrap();
+        assert_eq!(
+            repo.ref_store().unwrap().get("HEAD").await.unwrap(),
+            Some(id.clone()),
+            "the stored head must be the raw content-addressed id",
+        );
+    }
 
     /// R4 pin: the marker rule is closed — a token that interacts with the
     /// marker (`abc<`, `redacted`, `<`) must not survive in the output.
