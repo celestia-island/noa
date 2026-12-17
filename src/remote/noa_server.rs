@@ -851,7 +851,7 @@ impl NoaServerBackend {
 
     async fn pull_into_inner(&self, root: &Path, repo: &str, branch: &str) -> Result<PullOutcome> {
         // (a) select the server ref
-        let refs = self.refs().await?;
+        let refs = self.list_refs_raw_at(&self.base).await?;
         let selected = select_ref(&refs, repo, branch)?;
         validate_selected_ref_name(&self.token, &selected.name)?;
         let snapshot_id = SnapshotId(selected.commit_hash.clone());
@@ -862,7 +862,7 @@ impl NoaServerBackend {
             let repo_dir = open_or_init(&self.token, root)?;
             advance_head(&self.token, &repo_dir, &snapshot_id).await?;
             return Ok(PullOutcome {
-                snapshot_id: snapshot_id.0,
+                snapshot_id: self.token.redact(&snapshot_id.0),
                 ref_name,
                 files_written: 0,
                 bytes_written: 0,
@@ -955,7 +955,7 @@ impl NoaServerBackend {
         journal.commit();
 
         Ok(PullOutcome {
-            snapshot_id: snapshot.id.0,
+            snapshot_id: self.token.redact(&snapshot.id.0),
             ref_name,
             files_written,
             bytes_written,
@@ -1099,6 +1099,15 @@ impl NoaServerBackend {
                 } else {
                     format!("{prefix}/{}", entry.name)
                 };
+                // The same bearer guard `plan_into`'s boundary applies: a name or
+                // gitlink id carrying the bearer must never reach the workspace
+                // (it would be persisted into ls / git status / backups).
+                if self.token.leaked(&rel) {
+                    return Err(err(
+                        &self.token,
+                        "a tree-entry path carries the bearer token; refusing the pull",
+                    ));
+                }
                 match entry.kind {
                     EntryKind::Tree => {
                         let mut chain = ancestors.clone();
@@ -1113,6 +1122,12 @@ impl NoaServerBackend {
                         let path = resolve_entry_path(&self.token, root_canon, &rel)?;
                         record_plan_path(&self.token, root_canon, path, entry, plan, seen_paths)?;
                         validate_gitlink_id(&self.token, &entry.id)?;
+                        if self.token.leaked(&entry.id) {
+                            return Err(err(
+                                &self.token,
+                                "a gitlink id carries the bearer token; refusing the pull",
+                            ));
+                        }
                         expanded_bytes += leaf_cost(&rel);
                     }
                     _ => {
@@ -1366,11 +1381,12 @@ impl RemoteBackend for NoaServerBackend {
 /// materialization, not a clean checkout). A symlink already on a path is
 /// neither followed nor deleted: the conflicting entry is refused.
 ///
-/// A refused pull writes no **workspace** file: paths are validated as leaves
-/// are produced and a failure part-way restores what this pull touched. It
-/// may already have initialized `.noa/` and stored the objects it fetched.
-/// Nothing is written inside `.noa/` or `.git/` at any depth except this
-/// module's own spill directory (`.noa/pull-tmp/`).
+/// A refused pull writes no **content** file: paths are validated as leaves are
+/// produced and a failure part-way restores what this pull touched. It may
+/// already have initialized the repository — `.noa/` (or `.git/noa`), the
+/// object store, and (outside parasitic mode) a `.gitignore` entry for `.noa/`
+/// — and stored the objects it fetched. Nothing is written inside `.noa/` or
+/// `.git/` at any depth except this module's own spill directory.
 pub async fn pull_from_server(
     root: &Path,
     server_base: &str,
@@ -1935,8 +1951,13 @@ impl Journal {
                 ));
             }
         }
-        let spill_dir = noa_dir.join(SPILL_DIR);
-        sweep_stale_spills(&spill_dir);
+        let pool = noa_dir.join(SPILL_DIR);
+        // Each pull owns a private subdirectory: two concurrent pulls in one
+        // root must never delete each other's backups.
+        sweep_stale_spills(&pool);
+        static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let spill_dir = pool.join(format!("{}-{n}", std::process::id()));
         std::fs::create_dir_all(&spill_dir)
             .map_err(|e| err(token, format!("creating {}: {e}", spill_dir.display())))?;
         Ok(Self {
@@ -2058,19 +2079,10 @@ impl Journal {
                 let _ = std::fs::remove_file(backup);
             }
         }
-        // Remove only this module's own spill files and leave everything else:
-        // a `lost-*` lift holds the only copy of an unresolved backup, and a
-        // foreign entry was never ours to delete.
-        if let Ok(entries) = std::fs::read_dir(&self.spill_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if is_own_spill_name(&name) {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-            }
-        }
-        // Only removes the directory when it is empty.
-        let _ = std::fs::remove_dir(&self.spill_dir);
+        // `self.spill_dir` is THIS pull's private directory, so removing it only
+        // removes this pull's backups. A `lost-*` lift or a foreign entry lives
+        // in the parent pool and is untouched.
+        let _ = std::fs::remove_dir_all(&self.spill_dir);
         // `commit` consumes self, so `Drop` runs when it returns: tell it to
         // leave the directory alone (it may hold a `lost-*` lift or a foreign
         // entry that must survive).
@@ -2097,15 +2109,10 @@ impl Drop for Journal {
 /// directory itself when it is empty. A `lost-*` lift or a foreign entry is
 /// never deleted: those may be the only copy of a user's pre-existing bytes.
 fn clean_own_spill(spill_dir: &Path) {
-    if let Ok(entries) = std::fs::read_dir(spill_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if is_own_spill_name(&name) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
-    let _ = std::fs::remove_dir(spill_dir);
+    // `spill_dir` is THIS journal's own per-pull directory (see `Journal::new`),
+    // so everything inside it belongs to this pull. A `lost-*` lift or a foreign
+    // file lives in the PARENT directory and is never touched here.
+    let _ = std::fs::remove_dir_all(spill_dir);
 }
 
 /// Whether `name` is one of this module's own spill files: `<pid>-<n>.bak` or
@@ -2113,7 +2120,7 @@ fn clean_own_spill(spill_dir: &Path) {
 fn is_own_spill_name(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(stem, ext)| {
         (ext == "bak" || ext == "tmp")
-            && !stem.is_empty()
+            && stem.split('-').count() >= 2
             && stem
                 .split('-')
                 .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
@@ -2133,6 +2140,11 @@ fn sweep_stale_spills(spill_dir: &Path) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
+        // A per-pull subdirectory may belong to a pull running right now: never
+        // touch it from a sweep. Only flat legacy spill files are swept.
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
         if !is_own_spill_name(&name) {
             tracing::warn!("leaving an unexpected entry in the pull spill directory");
             continue;
@@ -2143,7 +2155,7 @@ fn sweep_stale_spills(spill_dir: &Path) {
             // Pick a name that is free: a previous lift may already be there.
             let mut lost = spill_dir.join(format!("lost-{name}"));
             let mut n = 0u32;
-            while lost.exists() {
+            while std::fs::symlink_metadata(&lost).is_ok() {
                 n += 1;
                 lost = spill_dir.join(format!("lost-{name}-{n}"));
             }
@@ -4548,14 +4560,23 @@ mod tests {
     #[tokio::test]
     async fn a_tail_failure_rolls_the_workspace_back() {
         let s = spawn().await;
-        let id = seed_flat(&s.state, &[("kept.txt", b"v", EntryKind::Blob)], 1000).await;
+        let id = seed_flat(
+            &s.state,
+            &[
+                ("kept.txt", b"new", EntryKind::Blob),
+                ("added.txt", b"new", EntryKind::Blob),
+            ],
+            1000,
+        )
+        .await;
         push_ref(&s.state, "hed/master", &id).await;
         let root = s.tmp.path().join("root");
-        // Occupy `.noa` with a regular FILE so the workspace initialisation in
-        // the tail (which runs after the files are written) cannot proceed.
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join(".noa"), b"not a directory").unwrap();
+        let repo = Repository::init(&root).unwrap();
         std::fs::write(root.join("kept.txt"), b"PRE-EXISTING").unwrap();
+        // A corrupt `default` workspace row makes the TAIL (advance_head) fail
+        // AFTER the files were written, so the rollback is genuinely exercised.
+        corrupt_default_workspace(&repo);
+        drop(repo);
         let res = NoaServerBackend::new(&s.base, TOKEN)
             .unwrap()
             .pull_into(&root, "hed", "master")
@@ -4567,6 +4588,7 @@ mod tests {
             std::fs::read(root.join("kept.txt")).unwrap(),
             b"PRE-EXISTING"
         );
+        assert!(!root.join("added.txt").exists());
     }
 
     /// S2-9 pin: a path-refused pull may already have initialised `.noa/`, but
@@ -6004,6 +6026,29 @@ mod tests {
         );
     }
 
+    /// Every `.bak` under the spill pool, including the per-pull subdirectories.
+    fn spill_backups(root: &Path) -> Vec<PathBuf> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if e.file_name().to_string_lossy().ends_with(".bak") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(
+            &root.join(crate::repo::NOA_DIR_NAME).join("pull-tmp"),
+            &mut out,
+        );
+        out
+    }
+
     /// R2 pin: a restore failure is exercised directly through the journal, so
     /// the keep-the-backup branch is actually reached.
     #[test]
@@ -6021,22 +6066,15 @@ mod tests {
         let text = format!("{e:#}");
         assert!(text.contains("could not restore"), "{text}");
         assert!(text.contains("keep.txt"), "{text}");
-        // The backup still exists and holds the original bytes.
-        let spill = root.path().join(crate::repo::NOA_DIR_NAME).join("pull-tmp");
-        let backups: Vec<_> = std::fs::read_dir(&spill)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".bak"))
-            .collect();
+        // The backup still exists and holds the original bytes (in this pull's
+        // own per-pull spill directory).
+        let backups = spill_backups(root.path());
         assert_eq!(backups.len(), 1, "the backup must survive");
-        assert_eq!(std::fs::read(backups[0].path()).unwrap(), b"ORIGINAL");
-        assert!(
-            text.contains(&backups[0].path().display().to_string()),
-            "{text}"
-        );
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), b"ORIGINAL");
+        assert!(text.contains(&backups[0].display().to_string()), "{text}");
         // Dropping the journal must NOT remove the spill dir holding that backup.
         drop(journal);
-        assert!(backups[0].path().exists(), "Drop must keep the spill dir");
+        assert!(backups[0].exists(), "Drop must keep the spill dir");
     }
 
     /// R2 pin: created directories are removed when a pull rolls back.
@@ -6072,10 +6110,12 @@ mod tests {
     #[tokio::test]
     async fn a_blocking_task_panic_is_redacted_by_pull_into() {
         let s = spawn().await;
-        let name = format!("PANICME-{TOKEN}.txt");
-        let id = seed_flat(&s.state, &[(name.as_str(), b"x", EntryKind::Blob)], 1000).await;
+        // The leaf name must NOT carry the bearer (the write path refuses that);
+        // the token lives in the ROOT path, which the panic message quotes.
+        let name = "PANICME.txt";
+        let id = seed_flat(&s.state, &[(name, b"x", EntryKind::Blob)], 1000).await;
         push_ref(&s.state, "hed/master", &id).await;
-        let root = s.tmp.path().join("root");
+        let root = s.tmp.path().join(format!("root-{TOKEN}"));
         let e = NoaServerBackend::new(&s.base, TOKEN)
             .unwrap()
             .pull_into(&root, "hed", "master")
@@ -6101,14 +6141,9 @@ mod tests {
         let mut journal = Journal::new(&tok, root.path()).unwrap();
         journal.capture(&tok, &target).unwrap();
         assert!(!target.exists(), "capture must move the file aside");
-        let spill = root.path().join(crate::repo::NOA_DIR_NAME).join("pull-tmp");
-        let backups: Vec<_> = std::fs::read_dir(&spill)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".bak"))
-            .collect();
+        let backups = spill_backups(root.path());
         assert_eq!(backups.len(), 1, "a .bak must exist in the spill");
-        assert_eq!(std::fs::read(backups[0].path()).unwrap(), body);
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), body);
     }
 
     /// R3 pin: the budget check runs PER ENTRY, before a child's ancestor chain
@@ -6330,5 +6365,109 @@ mod tests {
                 assert!(!out.contains(token), "{token:?} survived in {out:?}");
             }
         }
+
+    /// R4 pin: the write path applies the same bearer-leaf guard `plan_into` does.
+    #[tokio::test]
+    async fn pull_refuses_a_leaf_path_carrying_the_bearer() {
+        let s = spawn().await;
+        let id = seed_flat(&s.state, &[(TOKEN, b"x", EntryKind::Blob)], 1000).await;
+        push_ref(&s.state, "hed/master", &id).await;
+        let root = s.tmp.path().join("root");
+        let e = NoaServerBackend::new(&s.base, TOKEN)
+            .unwrap()
+            .pull_into(&root, "hed", "master")
+            .await
+            .unwrap_err();
+        assert!(!format!("{e:#}").contains(TOKEN), "{e:#}");
+        assert!(
+            !root.join(TOKEN).exists(),
+            "the bearer file must not be created"
+        );
+    }
+
+    /// R4 pin: two journals in one root do not destroy each other's backups.
+    #[test]
+    fn concurrent_journals_do_not_delete_each_others_backups() {
+        let root = tempfile::TempDir::new().unwrap();
+        let tok = Secret(TOKEN.to_string());
+        let a = root.path().join("a.txt");
+        std::fs::write(&a, b"A").unwrap();
+        let mut j1 = Journal::new(&tok, root.path()).unwrap();
+        j1.capture(&tok, &a).unwrap();
+        let _j2 = Journal::new(&tok, root.path()).unwrap();
+        let backups = spill_backups(root.path());
+        assert_eq!(
+            backups.len(),
+            1,
+            "j1's backup must survive j2's Journal::new"
+        );
+    }
+
+    /// R4 pin: a symlinked spill POOL is refused, not followed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_spill_pool_is_replaced() {
+        let s = spawn().await;
+        let id = seed_flat(&s.state, &[("a.txt", b"x", EntryKind::Blob)], 1000).await;
+        push_ref(&s.state, "hed/master", &id).await;
+        let root = s.tmp.path().join("root");
+        Repository::init(&root).unwrap();
+        let outside = s.tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("123-0.tmp"), b"decoy").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(".noa").join("pull-tmp")).unwrap();
+        NoaServerBackend::new(&s.base, TOKEN)
+            .unwrap()
+            .pull_into(&root, "hed", "master")
+            .await
+            .unwrap();
+        assert!(
+            outside.join("123-0.tmp").exists(),
+            "the outside file must be untouched"
+        );
+    }
+
+    /// R4 pin: the spill lives in `.git/noa` when the root is parasitic.
+    #[tokio::test]
+    async fn the_spill_follows_the_resolved_noa_dir() {
+        let s = spawn().await;
+        let id = seed_flat(&s.state, &[("a.txt", b"x", EntryKind::Blob)], 1000).await;
+        push_ref(&s.state, "hed/master", &id).await;
+        let root = s.tmp.path().join("root");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        NoaServerBackend::new(&s.base, TOKEN)
+            .unwrap()
+            .pull_into(&root, "hed", "master")
+            .await
+            .unwrap();
+        assert!(
+            !root.join(".noa").exists(),
+            "no stray .noa in parasitic mode"
+        );
+        assert!(root.join(".git").join("noa").is_dir());
+    }
+
+    /// R4 pin: a second lift picks a unique name instead of replacing the first.
+    #[tokio::test]
+    async fn a_lost_lift_never_overwrites_an_existing_lost_file() {
+        let s = spawn().await;
+        let id = seed_flat(&s.state, &[("a.txt", b"x", EntryKind::Blob)], 1000).await;
+        push_ref(&s.state, "hed/master", &id).await;
+        let root = s.tmp.path().join("root");
+        Repository::init(&root).unwrap();
+        let spill = root.join(".noa").join("pull-tmp");
+        std::fs::create_dir_all(&spill).unwrap();
+        std::fs::write(spill.join("lost-999-0.bak"), b"OLDER").unwrap();
+        std::fs::write(spill.join("999-0.bak"), b"NEWER").unwrap();
+        NoaServerBackend::new(&s.base, TOKEN)
+            .unwrap()
+            .pull_into(&root, "hed", "master")
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(spill.join("lost-999-0.bak")).unwrap(),
+            b"OLDER"
+        );
+        assert!(spill.join("lost-999-0.bak-1").exists());
     }
 }
