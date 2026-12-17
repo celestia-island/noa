@@ -53,7 +53,8 @@ travail (`remote add --noa`, `fetch`, `pull`) est dans le changement de matéria
 
 `libnoa::remote::pull_plan_from_server(root, server_base, token, repo, branch)` récupère tous les trees et
 blobs d'un instantané dans le magasin d'objets local et renvoie un `PullPlan` en mémoire, **sans écrire
-aucun fichier de l'espace de travail**. Le bearer est fourni explicitement par l'appelant (jamais lu de
+aucun fichier de contenu d'instantané** (il initialise `.noa/` et peut créer/mettre à jour
+`.gitignore`). Le bearer est fourni explicitement par l'appelant (jamais lu de
 l'environnement ici, jamais persisté).
 
 - `(repo, branch)` sélectionne la ref `<repo>/<branch>`, puis `mirror/<repo>/<branch>`.

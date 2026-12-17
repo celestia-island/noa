@@ -57,12 +57,12 @@ noa push origin master
 **库**，不新增 CLI 命令；工作区 CLI（`remote add --noa`、`fetch`、`pull`）在堆叠的物化变更中。
 
 `libnoa::remote::pull_plan_from_server(root, server_base, token, repo, branch)` 把整个快照的 tree 与
-blob 拉进本地对象库，返回内存中的 `PullPlan`，**不写任何工作区文件**；由物化器消费该计划。bearer 由
+blob 拉进本地对象库，返回内存中的 `PullPlan`，**不写任何快照内容文件**（会初始化 `.noa/`，并可能创建/更新 `.gitignore`）；由物化器消费该计划。bearer 由
 调用方显式传入（此处不从环境读取，也绝不持久化）。
 
 - `(repo, branch)` 选择 ref `<repo>/<branch>`，不存在时回退 `mirror/<repo>/<branch>`；分支可含 `/`。
 - 引用名整名匹配；含控制字符、空/`.`/`..` 分量或超过 128 字节的 ref 会被**跳过并告警**。
-- 工作量有界：树嵌套 ≤256 层（`tree nesting exceeds …`）、活跃条目 ≤2^20（`live entries exceed …`）、
+- 工作量有界：树嵌套 ≤256 层（`tree nesting reaches the 256-level cap below …`）、活跃条目 ≤2^20（`live entries exceed …`）、
   计入扩展量 ≤256 MiB（含祖先链与被持有两次的叶子路径，`accounted bytes exceed …`）、单次计划
   ≤2^18 个 blob 与 8 GiB blob 字节。
 - 若快照记录的 `author` / `message` / `workspace` / `parents` 含 bearer，则**拒绝**并指出字段（fail-closed）。

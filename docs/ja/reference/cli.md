@@ -53,7 +53,7 @@ noa-server に `origin = manual` で登録されたリポジトリには git ミ
 
 `libnoa::remote::pull_plan_from_server(root, server_base, token, repo, branch)` はスナップショット全体の
 tree と blob をローカルオブジェクトストアへ取り込み、メモリ上の `PullPlan` を返します
-（**ワークスペースのファイルは書きません**）。bearer は呼び出し側が明示的に渡します（ここで環境から
+（**スナップショットの内容ファイルは書きません**。`.noa/` を初期化し、`.gitignore` を作成/更新することがあります）。bearer は呼び出し側が明示的に渡します（ここで環境から
 読むことはなく、保存もしません）。
 
 - `(repo, branch)` は ref `<repo>/<branch>` を選び、無ければ `mirror/<repo>/<branch>` にフォールバックします。

@@ -65,7 +65,7 @@ noa-server에 `origin = manual`로 등록된 저장소에는 git 미러가 없�
 `fetch`, `pull`)는 스택된 물질화 변경에 있습니다.
 
 `libnoa::remote::pull_plan_from_server(root, server_base, token, repo, branch)`는 스냅샷 전체의 tree와
-blob을 로컬 오브젝트 스토어로 가져와 메모리상의 `PullPlan`을 반환합니다(**워크스페이스 파일은 쓰지 않음**).
+blob을 로컬 오브젝트 스토어로 가져와 메모리상의 `PullPlan`을 반환합니다(**스냅샷 내용 파일은 쓰지 않음**. `.noa/`를 초기화하고 `.gitignore`를 생성/갱신할 수 있음).
 bearer는 호출자가 명시적으로 전달하며(여기서 환경에서 읽지 않고 저장하지도 않습니다).
 
 - `(repo, branch)`는 ref `<repo>/<branch>`를 선택하고 없으면 `mirror/<repo>/<branch>`로 폴백합니다.

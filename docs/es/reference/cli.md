@@ -53,7 +53,8 @@ cambio añade la **biblioteca** que la consume, no un comando CLI; el CLI del es
 
 `libnoa::remote::pull_plan_from_server(root, server_base, token, repo, branch)` descarga todos los trees y
 blobs de una instantánea al almacén de objetos local y devuelve un `PullPlan` en memoria, **sin escribir
-ningún archivo del espacio de trabajo**. El bearer lo pasa explícitamente quien llama (aquí nunca se lee
+ningún archivo de contenido de la instantánea** (inicializa `.noa/` y puede crear/actualizar
+`.gitignore`). El bearer lo pasa explícitamente quien llama (aquí nunca se lee
 del entorno ni se persiste).
 
 - `(repo, branch)` selecciona la ref `<repo>/<branch>`, y si no existe `mirror/<repo>/<branch>`.

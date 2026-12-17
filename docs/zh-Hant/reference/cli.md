@@ -57,7 +57,7 @@ noa push origin master
 **函式庫**，不新增 CLI 命令；工作區 CLI（`remote add --noa`、`fetch`、`pull`）在堆疊的物化變更中。
 
 `libnoa::remote::pull_plan_from_server(root, server_base, token, repo, branch)` 把整個快照的 tree 與
-blob 拉進本機物件庫，回傳記憶體中的 `PullPlan`，**不寫任何工作區檔案**；由物化器消費該計畫。bearer 由
+blob 拉進本機物件庫，回傳記憶體中的 `PullPlan`，**不寫任何快照內容檔案**（會初始化 `.noa/`，並可能建立/更新 `.gitignore`）；由物化器消費該計畫。bearer 由
 呼叫方顯式傳入（此處不從環境讀取，也絕不持久化）。
 
 - `(repo, branch)` 選擇 ref `<repo>/<branch>`，不存在時回退 `mirror/<repo>/<branch>`；分支可含 `/`。

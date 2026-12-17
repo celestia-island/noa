@@ -51,7 +51,7 @@ noa push origin master
 أوامر مساحة العمل (`remote add --noa`، `fetch`، `pull`) في تغيير التجسيد المتراكم.
 
 `libnoa::remote::pull_plan_from_server(root, server_base, token, repo, branch)` يجلب كل tree وblob للقطة إلى
-مخزن الكائنات المحلي ويعيد `PullPlan` في الذاكرة **دون كتابة أي ملف في مساحة العمل**. يمرّر المستدعي الرمز
+مخزن الكائنات المحلي ويعيد `PullPlan` في الذاكرة **دون كتابة أي ملف محتوى للقطة** (يُهيّئ `.noa/` وقد ينشئ/يحدّث `.gitignore`). يمرّر المستدعي الرمز
 صراحةً (لا يُقرأ من البيئة هنا ولا يُحفظ).
 
 - يختار `(repo, branch)` المرجع `<repo>/<branch>` وإلا `mirror/<repo>/<branch>`.

@@ -62,7 +62,8 @@ that consumes it — it does not add a CLI command. The workspace CLI (`remote a
 
 `libnoa::remote::pull_plan_from_server(root, server_base, token, repo, branch)` fetches a whole
 snapshot's trees and blobs into the local object store and returns an in-memory `PullPlan`
-**without writing any workspace file**; a materializer consumes the plan. The bearer is passed
+**without writing any snapshot content file** (it initialises `.noa/` and may create/update
+`.gitignore`); a materializer consumes the plan. The bearer is passed
 explicitly by the caller (never read from the environment here, never persisted).
 
 - The `(repo, branch)` pair selects the ref `<repo>/<branch>`, falling back to
@@ -70,7 +71,7 @@ explicitly by the caller (never read from the environment here, never persisted)
 - Ref names are matched whole. A ref whose name has control characters, an empty/`.`/`..`
   segment, or is longer than 128 bytes is **skipped with a warning**, so one unusual ref cannot
   break the list for every repository.
-- Work is bounded: at most 256 levels of tree nesting (`tree nesting exceeds …`), 2^20 live
+- Work is bounded: at most 256 levels of tree nesting (`tree nesting reaches the 256-level cap below …`), 2^20 live
   entries (`live entries exceed … entry cap`), a 256 MiB accounted expansion including the
   ancestor chains the frontier carries and the leaf paths held twice
   (`accounted bytes exceed … byte cap`), 2^18 distinct blobs, and 8 GiB of blob bytes per plan.
