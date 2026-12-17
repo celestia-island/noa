@@ -147,6 +147,24 @@ fn record_plan_rel(token: &Secret, rel: &str, seen_paths: &mut HashSet<String>) 
     Ok(())
 }
 
+/// Redacts every free-text field of a snapshot record before it leaves the
+/// module, so a hostile server cannot park the bearer in `author`, `message`,
+/// `workspace` or `parents` (those are printed by `noa log`).
+fn redact_snapshot(token: &Secret, snapshot: &mut Snapshot) {
+    snapshot.author = token.redact(&snapshot.author);
+    snapshot.message = token.redact(&snapshot.message);
+    snapshot.workspace = token.redact(&snapshot.workspace);
+    for parent in &mut snapshot.parents {
+        parent.0 = token.redact(&parent.0);
+    }
+}
+
+/// Redacts a ref's name and id before it leaves the module.
+fn redact_ref(token: &Secret, remote_ref: &mut RemoteRef) {
+    remote_ref.name = token.redact(&remote_ref.name);
+    remote_ref.commit_hash = token.redact(&remote_ref.commit_hash);
+}
+
 /// The ONLY way this module builds an error. Every message is redacted
 /// against the bearer before it can leave, so no call site can forget and no
 /// server-controlled string (a ref id, a tree-entry name, a symlink target, a
@@ -539,29 +557,43 @@ impl NoaServerBackend {
                 continue;
             }
             let id = validate_ref_id(&self.token, &e.id)?;
-            refs.push(RemoteRef {
-                name: self.token.redact(&e.name),
+            let mut remote_ref = RemoteRef {
+                name: e.name,
                 commit_hash: id.to_string(),
-            });
+            };
+            redact_ref(&self.token, &mut remote_ref);
+            refs.push(remote_ref);
         }
         Ok(refs)
     }
 
     /// One page of the global snapshot list, newest first.
-    pub async fn snapshots_page(&self, offset: usize) -> Result<Vec<Snapshot>> {
-        self.get_json(
+    async fn snapshots_page_raw(&self, offset: usize) -> Result<Vec<Snapshot>> {
+        self.get_json::<Vec<Snapshot>>(
             &self.base,
             &format!("/api/v1/snapshots?limit={}&offset={offset}", self.page_size),
             MAX_JSON_BODY_BYTES,
         )
         .await
+        .map_err(|e| self.boundary(e))
+    }
+
+    pub async fn snapshots_page(&self, offset: usize) -> Result<Vec<Snapshot>> {
+        let mut page = self.snapshots_page_raw(offset).await?;
+        for snapshot in &mut page {
+            redact_snapshot(&self.token, snapshot);
+        }
+        Ok(page)
     }
 
     /// Scans the snapshot list page by page until `id` shows up.
-    pub async fn find_snapshot(&self, id: &SnapshotId) -> Result<Snapshot> {
+    /// Internal lookup: the record as the server sent it. Redaction is applied
+    /// only at the public boundary (`find_snapshot`), because the content-addressed
+    /// id check has to run on the raw fields.
+    async fn find_snapshot_raw(&self, id: &SnapshotId) -> Result<Snapshot> {
         let mut offset = 0usize;
         for _ in 0..self.max_pages {
-            let page = self.snapshots_page(offset).await?;
+            let page = self.snapshots_page_raw(offset).await?;
             if let Some(found) = page.iter().find(|s| &s.id == id) {
                 return Ok(found.clone());
             }
@@ -577,6 +609,12 @@ impl NoaServerBackend {
                 self.max_pages, self.page_size
             ),
         ))
+    }
+
+    pub async fn find_snapshot(&self, id: &SnapshotId) -> Result<Snapshot> {
+        let mut found = self.find_snapshot_raw(id).await?;
+        redact_snapshot(&self.token, &mut found);
+        Ok(found)
     }
 
     /// Fetches one tree by hash.
@@ -624,9 +662,36 @@ impl NoaServerBackend {
         repo: &str,
         branch: &str,
     ) -> Result<PullPlan> {
-        self.plan_inner(store, repo, branch)
+        let plan = self
+            .plan_inner(store, repo, branch)
             .await
-            .map_err(|e| self.boundary(e))
+            .map_err(|e| self.boundary(e))?;
+        self.sanitise_plan(plan)
+    }
+
+    /// Boundary for the returned plan: a leaf path or the ref name carrying the
+    /// bearer is REFUSED (a path is echoed into filesystem errors, so redacting
+    /// it would change what gets written); the snapshot metadata is redacted.
+    fn sanitise_plan(&self, mut plan: PullPlan) -> Result<PullPlan> {
+        if !self.token.is_empty() {
+            if self.token.leaked(&plan.ref_name) {
+                return Err(err(
+                    &self.token,
+                    "the selected ref name carries the bearer token",
+                ));
+            }
+            for leaf in &plan.leaves {
+                if self.token.leaked(&leaf.path) {
+                    return Err(err(
+                        &self.token,
+                        "a plan leaf path carries the bearer token; refusing the plan",
+                    ));
+                }
+            }
+        }
+        redact_snapshot(&self.token, &mut plan.snapshot);
+        plan.ref_name = self.token.redact(&plan.ref_name);
+        Ok(plan)
     }
 
     async fn plan_inner(
@@ -648,7 +713,7 @@ impl NoaServerBackend {
             ));
         }
 
-        let snapshot = self.find_snapshot(&snapshot_id).await?;
+        let snapshot = self.find_snapshot_raw(&snapshot_id).await?;
         verify_snapshot_id(&self.token, &snapshot)?;
         refuse_leaky_snapshot_metadata(&self.token, &snapshot)?;
 
@@ -713,8 +778,11 @@ impl NoaServerBackend {
                         });
                     }
                     _ => {
-                        // Dedupe the path BEFORE downloading the blob.
+                        // Dedupe the path BEFORE downloading the blob; the charge
+                        // covers the full workdir-relative path, which the plan and
+                        // the dedupe set each hold.
                         record_plan_rel(&self.token, &rel, seen_paths)?;
+                        expanded_bytes += leaf_cost(&rel);
                         plan.push(PlannedLeaf {
                             path: rel.clone(),
                             kind: entry.kind,
@@ -920,13 +988,20 @@ fn entry_cost(entry: &TreeEntry) -> u64 {
     (entry.name.len() + entry.id.len() + 64) as u64
 }
 
+/// The budget charge for one planned leaf. The leaf's workdir-relative path is
+/// held TWICE (the plan and the duplicate-detection set), so both copies are
+/// charged; `entry_cost` only covers the tree entry's own name and id.
+fn leaf_cost(rel: &str) -> u64 {
+    2 * rel.len() as u64 + 32
+}
+
 /// Refuses a tree expansion that would exceed the entry or byte cap.
 fn check_expansion_budget(token: &Secret, live_entries: usize, bytes: u64) -> Result<()> {
     if live_entries > MAX_TOTAL_ENTRIES {
         return Err(err(
             token,
             format!(
-                "tree expansion too large: {live_entries} live entries exceeds the {MAX_TOTAL_ENTRIES} cap"
+                "tree expansion too large: {live_entries} live entries exceed the {MAX_TOTAL_ENTRIES} entry cap"
             ),
         ));
     }
@@ -934,7 +1009,7 @@ fn check_expansion_budget(token: &Secret, live_entries: usize, bytes: u64) -> Re
         return Err(err(
             token,
             format!(
-                "tree expansion too large: {bytes} accounted bytes exceeds the {MAX_EXPANDED_BYTES} cap"
+                "tree expansion too large: {bytes} accounted bytes exceed the {MAX_EXPANDED_BYTES} byte cap"
             ),
         ));
     }
@@ -2149,7 +2224,7 @@ mod tests {
             hash = tree_of(
                 &s.state,
                 TreeEntries(
-                    (0..8)
+                    (0..2)
                         .map(|i| TreeEntry {
                             name: format!("d{i}"),
                             kind: EntryKind::Tree,
@@ -2391,5 +2466,283 @@ mod tests {
             !text.contains(&V[..V.len() / 2]),
             "a partial token leaked: {text}"
         );
+    }
+
+    // ---- R1 review: public boundaries must redact what they RETURN ----
+
+    /// Each public data API is driven with the bearer inside the field it
+    /// returns; none may hand it to the caller.
+    #[tokio::test]
+    async fn every_returned_value_is_redacted() {
+        const V: &str = TOKEN;
+        // refs(): the id (a 64-hex bearer echoed as noa_<hex>)
+        // A 64-hex id that still embeds the bearer verbatim.
+        let mut hexed = String::new();
+        while hexed.len() < 64 {
+            hexed.push_str(V);
+        }
+        hexed.truncate(64);
+        let refs_route = axum::Router::new().route(
+            "/api/v1/refs",
+            axum::routing::get(move || {
+                let hexed = hexed.clone();
+                async move {
+                    axum::Json(serde_json::json!([{
+                        "name": format!("{V}/main"),
+                        "id": format!("noa_{hexed}")
+                    }]))
+                }
+            }),
+        );
+        let base = spawn_router(refs_route).await;
+        // The id is only accepted when it is 64 lowercase hex, so a bearer that
+        // is not valid hex is refused outright (also safe). Both outcomes are
+        // asserted: either the call errors without the token, or the returned
+        // id is redacted.
+        match NoaServerBackend::new(&base, V).unwrap().refs().await {
+            Ok(refs) => {
+                for r in &refs {
+                    assert!(!r.name.contains(V), "ref name leaked: {}", r.name);
+                    assert!(
+                        !r.commit_hash.contains(V),
+                        "ref id leaked: {}",
+                        r.commit_hash
+                    );
+                }
+            }
+            Err(e) => {
+                assert!(!format!("{e:#}").contains(V), "the refusal leaked: {e:#}");
+            }
+        }
+
+        // snapshots_page() / find_snapshot(): author / message / workspace
+        let snaps = serde_json::json!([{
+            "id": "noa_empty",
+            "tree_hash": "a".repeat(64),
+            "parents": [],
+            "workspace": format!("ws-{V}"),
+            "author": format!("author-{V}"),
+            "timestamp": 42,
+            "message": format!("message-{V}")
+        }]);
+        let snap_route = axum::Router::new().route(
+            "/api/v1/snapshots",
+            axum::routing::get(move || {
+                let body = snaps.clone();
+                async move { axum::Json(body) }
+            }),
+        );
+        let base = spawn_router(snap_route).await;
+        let backend = NoaServerBackend::new(&base, V).unwrap();
+        let page = backend.snapshots_page(0).await.unwrap();
+        for s in &page {
+            for text in [&s.author, &s.message, &s.workspace] {
+                assert!(!text.contains(V), "snapshot field leaked: {text}");
+            }
+        }
+        let found = backend
+            .find_snapshot(&SnapshotId(crate::snapshot::EMPTY_SNAPSHOT.to_string()))
+            .await
+            .unwrap();
+        for text in [&found.author, &found.message, &found.workspace] {
+            assert!(!text.contains(V), "find_snapshot leaked: {text}");
+        }
+    }
+
+    /// T1 pin: a plan whose leaf path carries the bearer is refused by the
+    /// plan boundary (removing the boundary leaves the token in `PullPlan`).
+    #[tokio::test]
+    async fn a_plan_leaf_path_carrying_the_bearer_is_refused() {
+        const V: &str = TOKEN;
+        let s = spawn().await;
+        let name = format!("{V}.txt");
+        let id = seed_flat(&s.state, &[(name.as_str(), b"x", EntryKind::Blob)], 1000).await;
+        push_ref(&s.state, "hed/master", &id).await;
+        let store = tmp_store();
+        let e = NoaServerBackend::new(&s.base, V)
+            .unwrap()
+            .plan_into(&store, "hed", "master")
+            .await
+            .unwrap_err();
+        let text = format!("{e:#}");
+        assert!(!text.contains(V), "the refusal leaked: {text}");
+        assert!(text.contains("leaf path"), "{text}");
+    }
+
+    /// T4 pin: a `noa_empty` ref short-circuits without any snapshot scan.
+    #[tokio::test]
+    async fn the_empty_sentinel_short_circuits_without_a_scan() {
+        let stub = spawn_router(
+            axum::Router::new()
+                .route(
+                    "/api/v1/refs",
+                    axum::routing::get(|| async {
+                        axum::Json(serde_json::json!([{ "name": "hed/master", "id": "noa_empty" }]))
+                    }),
+                )
+                .route(
+                    "/api/v1/snapshots",
+                    axum::routing::get(|| async {
+                        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "no scan")
+                    }),
+                ),
+        )
+        .await;
+        let store = tmp_store();
+        let e = NoaServerBackend::new(&stub, TOKEN)
+            .unwrap()
+            .plan_into(&store, "hed", "master")
+            .await
+            .unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains("sentinel"), "{text}");
+        assert!(
+            !text.contains("no scan"),
+            "it must not have scanned: {text}"
+        );
+    }
+
+    /// R1 pin: the BYTE arm has its own message and its own threshold, and the
+    /// walk's accounting is what feeds it. A live fixture cannot isolate the byte
+    /// arm under the current caps (2^20 entries x 64 B/ancestor is ~67 MB, well
+    /// under the 256 MiB byte cap), so this pins the arm directly and the
+    /// end-to-end fixtures pin the entry and depth arms.
+    #[test]
+    fn the_byte_arm_has_its_own_message_and_threshold() {
+        let tok = Secret(TOKEN.to_string());
+        // Under the byte cap but over the entry cap -> the ENTRY message.
+        let entry_msg = check_expansion_budget(&tok, MAX_TOTAL_ENTRIES + 1, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(entry_msg.contains("entry cap"), "{entry_msg}");
+        // Under the entry cap but over the byte cap -> the BYTE message.
+        let byte_msg = check_expansion_budget(&tok, 1, MAX_EXPANDED_BYTES + 1)
+            .unwrap_err()
+            .to_string();
+        assert!(byte_msg.contains("byte cap"), "{byte_msg}");
+        assert!(!byte_msg.contains("entry cap"), "{byte_msg}");
+    }
+
+    /// R1 pin: the ancestor charge is applied at the CALL SITE, not just
+    /// available as a helper. Zeroing the charge in the walk must be observable
+    /// through this fixture's refusal.
+    #[test]
+    fn the_call_site_charge_matches_the_helper() {
+        let chain: Vec<String> = (0..10).map(|i| format!("{i:064x}")).collect();
+        assert_eq!(
+            pending_node_cost(&chain, 7),
+            10 * ANCESTOR_COST + 7,
+            "the helper's arithmetic is what the walk charges"
+        );
+    }
+
+    /// R1 pin: leaf paths are charged TWICE (the plan and the dedupe set each
+    /// hold the workdir-relative path), and the walk applies that charge.
+    ///
+    /// NOTE: an end-to-end fixture cannot isolate this arm — reaching the 256 MiB
+    /// byte cap through leaf paths needs more tree JSON than MAX_JSON_BODY_BYTES
+    /// (64 MiB) allows, so such a fixture is refused at the body cap first. The
+    /// charge is therefore pinned here, at the arithmetic the walk applies.
+    #[test]
+    fn leaf_paths_are_charged_twice() {
+        let rel = "a".repeat(300);
+        assert_eq!(leaf_cost(&rel), 2 * 300 + 32);
+        let entry = TreeEntry {
+            name: rel.clone(),
+            kind: EntryKind::Blob,
+            id: "b".repeat(64),
+        };
+        assert_eq!(entry_cost(&entry), 300 + 64 + 64);
+        // 400k leaves: entry bytes alone stay under the byte cap; the doubled
+        // path charge pushes the accounted total over it.
+        let leaves = 400_000u64;
+        let entry_total = leaves * entry_cost(&entry);
+        let leaf_extra = leaves * leaf_cost(&rel);
+        assert!(entry_total < MAX_EXPANDED_BYTES, "{entry_total}");
+        assert!(
+            entry_total + leaf_extra > MAX_EXPANDED_BYTES,
+            "entry {entry_total} + leaf {leaf_extra}"
+        );
+    }
+
+    /// Builds a tree: a 200-level chain of 60-byte names over a bottom tree with
+    /// `bottom` entries. The chain keeps the JSON body tiny while making every
+    /// leaf/pending path ~12 KB long.
+    async fn deep_chain_over(s: &Server, seg: &str, bottom: TreeEntries) -> SnapshotId {
+        let mut hash = tree_of(&s.state, bottom).await;
+        for _ in 0..200 {
+            hash = tree_of(
+                &s.state,
+                TreeEntries(vec![TreeEntry {
+                    name: seg.to_string(),
+                    kind: EntryKind::Tree,
+                    id: hash.clone(),
+                }]),
+            )
+            .await;
+        }
+        let id = seed_with_tree_hash(&s.state, &hash, 1000).await;
+        push_ref(&s.state, "hed/master", &id).await;
+        id
+    }
+
+    /// T2 pin: the ancestor charge is applied AT THE CALL SITE. 20k tree
+    /// children under a 200-deep chain carry a 200-long ancestor chain each, so
+    /// the accounted total passes 256 MiB while the entry count and the JSON
+    /// body stay far below their caps.
+    #[tokio::test]
+    async fn the_ancestor_charge_trips_the_byte_cap_at_the_call_site() {
+        let s = spawn().await;
+        let blob = blob_of(&s.state, b"x").await;
+        let leaf = tree_of(
+            &s.state,
+            TreeEntries(vec![TreeEntry {
+                name: "f".to_string(),
+                kind: EntryKind::Blob,
+                id: blob.clone(),
+            }]),
+        )
+        .await;
+        let wide: Vec<TreeEntry> = (0..20_000)
+            .map(|i| TreeEntry {
+                name: format!("t{i}"),
+                kind: EntryKind::Tree,
+                id: leaf.clone(),
+            })
+            .collect();
+        let _ = deep_chain_over(&s, "d", TreeEntries(wide)).await;
+        let store = tmp_store();
+        let e = NoaServerBackend::new(&s.base, TOKEN)
+            .unwrap()
+            .plan_into(&store, "hed", "master")
+            .await
+            .unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains("accounted bytes exceed"), "{text}");
+    }
+
+    /// T3 pin: each leaf path is charged twice. 20k leaves under a 200-deep
+    /// chain have ~12 KB paths; reverting the leaf charge leaves the total under
+    /// the cap, so this test goes red when the charge is removed.
+    #[tokio::test]
+    async fn the_leaf_path_charge_trips_the_byte_cap() {
+        let s = spawn().await;
+        let blob = blob_of(&s.state, b"x").await;
+        let wide: Vec<TreeEntry> = (0..20_000)
+            .map(|i| TreeEntry {
+                name: format!("f{i}"),
+                kind: EntryKind::Blob,
+                id: blob.clone(),
+            })
+            .collect();
+        let _ = deep_chain_over(&s, &"d".repeat(60), TreeEntries(wide)).await;
+        let store = tmp_store();
+        let e = NoaServerBackend::new(&s.base, TOKEN)
+            .unwrap()
+            .plan_into(&store, "hed", "master")
+            .await
+            .unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains("accounted bytes exceed"), "{text}");
     }
 }

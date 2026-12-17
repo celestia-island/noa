@@ -44,34 +44,25 @@ noa push origin master
 
 push は receive-pack を通り、認証済みのアイデンティティを必要とします（トークンがパスワードを兼ねます。ロールは書き込み可能でなければなりません）。`noa push` が公開するのは**現在のワークスペースのスナップショット**である点に注意してください（クライアント側で `[noa export]` git コミットへシリアライズされます）——編集したらまず `noa snapshot create` を実行してから push してください。スナップショット化していない変更をそのまま push すると、古いスナップショットが公開されます。
 
-## noa-server 上のネイティブリモート
+## noa-server のデータ層
 
-noa-server に `origin = manual` で登録されたリポジトリには git ミラーがないため、git ベースの
-`clone` / `pull` / `push` では到達できません。`--noa` を付けて追加したリモートは、代わりに
-サーバー自身の読み取り API（`/api/v1/refs`、`/snapshots`、`/tree/{hash}`、`/blob/{hash}`）を
-使います：
+noa-server に `origin = manual` で登録されたリポジトリには git ミラーがないため、git ベースの経路では
+到達できません。その内容はサーバー自身の読み取り API（`/api/v1/refs`、`/snapshots`、`/tree/{hash}`、
+`/blob/{hash}`）が提供します。この変更は**ライブラリ**を追加するもので、CLI コマンドは追加しません。
+ワークスペース CLI（`remote add --noa`、`fetch`、`pull`）はスタックされた物化変更にあります。
 
-```bash
-noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
-NOA_SERVER_TOKEN=<bearer> noa fetch -r rsoc   # サーバーが知るすべての ref を一覧表示
-```
+`libnoa::remote::pull_plan_from_server(root, server_base, token, repo, branch)` はスナップショット全体の
+tree と blob をローカルオブジェクトストアへ取り込み、メモリ上の `PullPlan` を返します
+（**ワークスペースのファイルは書きません**）。bearer は呼び出し側が明示的に渡します（ここで環境から
+読むことはなく、保存もしません）。
 
-どちらのコマンドも bearer が必要で、`NOA_SERVER_TOKEN`（フォールバックは `NOA_API_TOKEN`）から
-読み取ります。`.noa/config` には決して書き込まれません。
-
-- URL は `<server base>/<repo>/<branch>` です。最初のパスセグメントがリポジトリ、残りがブランチです。
-- `fetch` はサーバーの ref を id を短縮して一覧表示します。名前は完全一致で照合し、制御文字・
-  空の `.`/`..` セグメント・128 バイト超の ref は**警告つきでスキップ**されるため、1 つの異常な ref が
-  一覧全体を壊すことはありません。
-- データ層は `libnoa::remote::pull_plan_from_server` も公開します。スナップショット全体の tree と blob を
-  ローカルオブジェクトストアへ取り込み、メモリ上の `PullPlan` を返します（**ワークスペースのファイルは
-  一切書きません**）。
-- 作業量には上限があります: ツリーのネスト 256 階層、同時保持エントリ 2^20 件、計上される展開量
-  256 MiB、1 回のプランで 2^18 個の blob と 8 GiB の blob バイト数。超過時は即座に失敗します。
-- スナップショット記録の `author` / `message` / `workspace` / `parents` に bearer が含まれる場合は
-  **拒否**します（fail-closed）。
-- この経路は現在 `noa fetch` に対応しています。ワークスペースへの物化（`noa pull -r`）はスタックされた
-  物化変更にあります。
+- `(repo, branch)` は ref `<repo>/<branch>` を選び、無ければ `mirror/<repo>/<branch>` にフォールバックします。
+- 名前は完全一致で照合し、制御文字・空の `.`/`..` セグメント・128 バイト超の ref は**警告つきでスキップ**します。
+- 作業量は有界です: ネスト 256 階層、同時保持 2^20 件、計上される展開量 256 MiB（祖先チェーンと二重に
+  保持されるリーフパスを含む）、2^18 個の blob、8 GiB の blob バイト数。
+- スナップショット記録の `author` / `message` / `workspace` / `parents` に bearer があれば**拒否**します。
+- 返す値はすべてモジュール境界でマスクされます。リーフパスに bearer を含む計画は（パスがエラーに
+  現れるため）マスクせず**拒否**します。
 
 ## verify と台帳
 

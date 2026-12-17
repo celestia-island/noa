@@ -44,34 +44,26 @@ noa push origin master
 
 El push va por receive-pack y requiere una identidad autenticada (el token hace de contraseña; el rol debe permitir escribir). Ten en cuenta que `noa push` publica **la instantánea actual del espacio de trabajo** (serializada en el cliente como commit git `[noa export]`) — tras editar, ejecuta primero `noa snapshot create` y luego haz push; hacer push directamente con cambios sin instantánea publica una instantánea obsoleta.
 
-## Remotos nativos en un noa-server
+## La capa de datos de noa-server
 
-Los repositorios registrados en noa-server con `origin = manual` no tienen espejo git, así que las
-vías `clone` / `pull` / `push` basadas en git no pueden alcanzarlos. Un remoto añadido con `--noa`
-habla con la API de lectura del servidor (`/api/v1/refs`, `/snapshots`, `/tree/{hash}`,
-`/blob/{hash}`):
+Los repositorios registrados en noa-server con `origin = manual` no tienen espejo git; su contenido lo
+sirve la API de lectura del servidor (`/api/v1/refs`, `/snapshots`, `/tree/{hash}`, `/blob/{hash}`). Este
+cambio añade la **biblioteca** que la consume, no un comando CLI; el CLI del espacio de trabajo
+(`remote add --noa`, `fetch`, `pull`) está en el cambio de materialización apilado.
 
-```bash
-noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
-NOA_SERVER_TOKEN=<bearer> noa fetch -r rsoc   # lista todas las refs que conoce el servidor
-```
+`libnoa::remote::pull_plan_from_server(root, server_base, token, repo, branch)` descarga todos los trees y
+blobs de una instantánea al almacén de objetos local y devuelve un `PullPlan` en memoria, **sin escribir
+ningún archivo del espacio de trabajo**. El bearer lo pasa explícitamente quien llama (aquí nunca se lee
+del entorno ni se persiste).
 
-Ambos comandos necesitan el bearer, leído de `NOA_SERVER_TOKEN` (alternativa `NOA_API_TOKEN`); nunca
-se persiste en `.noa/config`.
-
-- La URL es `<server base>/<repo>/<branch>`: el primer segmento es el repositorio y el resto la rama.
-- `fetch` lista las refs del servidor con su id abreviado. Los nombres se comparan completos; una ref
-  con caracteres de control, un segmento vacío/`.`/`..` o más de 128 bytes se **omite con un aviso**,
-  de modo que una sola ref inusual no rompa la lista.
-- La capa de datos también expone `libnoa::remote::pull_plan_from_server`, que descarga todos los trees
-  y blobs de una instantánea al almacén de objetos local y devuelve un `PullPlan` en memoria, **sin
-  escribir ningún archivo del espacio de trabajo**.
-- El trabajo está acotado: 256 niveles de anidamiento, 2^20 entradas vivas, 256 MiB de expansión
-  contada, 2^18 blobs y 8 GiB de bytes de blob por plan. Al superarlo falla de inmediato.
-- Un registro de instantánea cuyo `author`, `message`, `workspace` o `parents` contenga el bearer se
-  **rechaza** (fail-closed).
-- Esta vía admite `noa fetch` hoy; la materialización (`noa pull -r`) vive en el cambio de
-  materialización apilado.
+- `(repo, branch)` selecciona la ref `<repo>/<branch>`, y si no existe `mirror/<repo>/<branch>`.
+- Los nombres se comparan completos; una ref con caracteres de control, un segmento vacío/`.`/`..` o más de
+  128 bytes se **omite con un aviso**.
+- El trabajo está acotado: 256 niveles, 2^20 entradas vivas, 256 MiB de expansión contada (cadenas de
+  ancestros y rutas de hoja conservadas dos veces incluidas), 2^18 blobs y 8 GiB de bytes de blob.
+- Un registro cuya `author`/`message`/`workspace`/`parents` contenga el bearer se **rechaza** (fail-closed).
+- Todo valor devuelto se enmascara en la frontera del módulo; un plan cuya ruta de hoja contenga el bearer
+  se **rechaza** en lugar de enmascararse.
 
 ## verify y el registro
 
