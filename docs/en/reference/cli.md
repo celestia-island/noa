@@ -52,13 +52,12 @@ noa push origin master
 Pushes go through receive-pack and require an authenticated identity (the token doubles as the
 password; the role must have write).
 
-## The noa-server data layer
+## Native remotes on a noa-server
 
 Repositories registered on noa-server with `origin = manual` have no git mirror, so the
-git-backed lanes cannot reach them; their content is served by the server's own read API
-(`/api/v1/refs`, `/snapshots`, `/tree/{hash}`, `/blob/{hash}`). This change adds the library
-that consumes it — it does not add a CLI command. The workspace CLI (`remote add --noa`,
-`fetch`, `pull`) ships in the stacked materialization change.
+git-backed `clone` / `pull` / `push` lanes cannot reach them. A remote added with `--noa`
+talks to the server's own read API instead (`/api/v1/refs`, `/snapshots`, `/tree/{hash}`,
+`/blob/{hash}`):
 
 `libnoa::remote::pull_plan_from_server(root, server_base, token, repo, branch)` fetches a whole
 snapshot's trees and blobs into the local object store and returns an in-memory `PullPlan`
@@ -80,6 +79,31 @@ explicitly by the caller (never read from the environment here, never persisted)
 - Every returned value is redacted at the module boundary: snapshot free-text, ref names and
   ref ids. A plan whose leaf path carries the bearer is refused rather than redacted, because a
   path is echoed into filesystem errors.
+```bash
+noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
+NOA_SERVER_TOKEN=<bearer> noa fetch -r rsoc   # lists every ref the server knows
+```
+
+`fetch` and `pull` need the bearer, read from `NOA_SERVER_TOKEN` (fallback `NOA_API_TOKEN`); it is
+never persisted into `.noa/config`.
+
+- The URL is `<server base>/<repo>/<branch>`: the first path segment is the repository and the
+  rest is the branch (branches may contain `/`).
+- `fetch` lists the server's refs with each id abbreviated. Ref names are matched whole; a ref
+  whose name has control characters, an empty/`.`/`..` segment, or is longer than 128 bytes is
+  **skipped with a warning**, so one unusual ref cannot break the list for every repository.
+- The data layer also exposes `libnoa::remote::pull_plan_from_server`, which fetches a whole
+  snapshot's trees and blobs into the local object store and returns an in-memory `PullPlan`
+  **without writing any snapshot content file** (it initialises `.noa/` and may create/update
+  `.gitignore`).
+- Work is bounded: at most 256 levels of tree nesting, 2^20 live entries, a 256 MiB accounted
+  expansion (entry bytes plus the ancestor chains the frontier carries), 2^18 distinct blobs and
+  8 GiB of blob bytes per plan. A tree that would exceed these fails fast with `tree expansion
+  too large`.
+- A snapshot record whose `author`, `message`, `workspace` or `parents` contain the bearer is
+  **refused** (fail-closed): it would otherwise be stored locally and printed by `noa log`.
+- `noa fetch -r <remote>` lists the server's refs; `noa pull -r <remote>` materializes a
+  snapshot into the workspace (journal, path safety, head advance).
 
 ## verify and the ledger
 

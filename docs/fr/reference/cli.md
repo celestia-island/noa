@@ -44,27 +44,39 @@ noa push origin master
 
 Le push passe par receive-pack et exige une identité authentifiée (le token fait office de mot de passe ; le rôle doit autoriser l'écriture). Notez que `noa push` publie **l'instantané courant de l'espace de travail** (sérialisé côté client en commit git `[noa export]`) — après vos modifications, exécutez d'abord `noa snapshot create` puis poussez ; pousser directement des changements non instantanés publie un instantané périmé.
 
-## La couche de données noa-server
+## Distants natifs sur un noa-server
 
-Les dépôts enregistrés sur noa-server avec `origin = manual` n'ont pas de miroir git : leur contenu est
-servi par l'API de lecture du serveur (`/api/v1/refs`, `/snapshots`, `/tree/{hash}`, `/blob/{hash}`).
-Ce changement ajoute la **bibliothèque** qui la consomme, pas une commande CLI ; le CLI de l'espace de
-travail (`remote add --noa`, `fetch`, `pull`) est dans le changement de matérialisation empilé.
+Les dépôts enregistrés sur noa-server avec `origin = manual` n'ont pas de miroir git : les voies
+`clone` / `pull` / `push` basées sur git ne peuvent pas les atteindre. Un distant ajouté avec
+`--noa` s'adresse à l'API de lecture du serveur (`/api/v1/refs`, `/snapshots`, `/tree/{hash}`,
+`/blob/{hash}`) :
 
 `libnoa::remote::pull_plan_from_server(root, server_base, token, repo, branch)` récupère tous les trees et
 blobs d'un instantané dans le magasin d'objets local et renvoie un `PullPlan` en mémoire, **sans écrire
 aucun fichier de contenu d'instantané** (il initialise `.noa/` et peut créer/mettre à jour
 `.gitignore`). Le bearer est fourni explicitement par l'appelant (jamais lu de
 l'environnement ici, jamais persisté).
+```bash
+noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
+NOA_SERVER_TOKEN=<bearer> noa fetch -r rsoc   # liste toutes les refs connues du serveur
+```
 
-- `(repo, branch)` sélectionne la ref `<repo>/<branch>`, puis `mirror/<repo>/<branch>`.
-- Les noms sont comparés en entier ; une ref avec des caractères de contrôle, un segment vide/`.`/`..` ou
-  plus de 128 octets est **ignorée avec un avertissement**.
-- Le travail est borné : 256 niveaux, 2^20 entrées vivantes, 256 Mio d'expansion comptée (chaînes d'ancêtres
-  et chemins de feuilles conservés deux fois inclus), 2^18 blobs et 8 Gio d'octets de blobs.
-- Un instantané dont `author`/`message`/`workspace`/`parents` contient le bearer est **refusé** (fail-closed).
-- Toute valeur renvoyée est masquée à la frontière du module ; un plan dont un chemin de feuille contient le
-  bearer est **refusé** plutôt que masqué.
+`fetch` et `pull` exigent le bearer, lu depuis `NOA_SERVER_TOKEN` (repli `NOA_API_TOKEN`) ; il n'est
+jamais persisté dans `.noa/config`.
+
+- L'URL est `<server base>/<repo>/<branch>` : le premier segment est le dépôt, le reste la branche.
+- `fetch` liste les refs du serveur avec leur id abrégé. Les noms sont comparés en entier ; une ref
+  avec des caractères de contrôle, un segment vide/`.`/`..` ou plus de 128 octets est **ignorée avec un
+  avertissement**, afin qu'une seule ref inhabituelle ne casse pas la liste.
+- La couche de données expose aussi `libnoa::remote::pull_plan_from_server`, qui récupère tous les
+  trees et blobs d'un instantané dans le magasin d'objets local et renvoie un `PullPlan` en mémoire,
+  **sans écrire aucun fichier de contenu d'instantané** (il initialise `.noa/` et peut créer/mettre à jour
+`.gitignore`).
+- Le travail est borné : 256 niveaux d'imbrication, 2^20 entrées vivantes, 256 Mio d'expansion comptée,
+  2^18 blobs et 8 Gio d'octets de blobs par plan. Au-delà, échec immédiat.
+- Un enregistrement d'instantané dont `author`, `message`, `workspace` ou `parents` contient le bearer
+  est **refusé** (fail-closed).
+- `noa fetch -r <remote>` liste les refs du serveur ; `noa pull -r <remote>` matérialise un instantané dans l'espace de travail (journal, sécurité des chemins, avance de head).
 
 ## verify et le registre
 
