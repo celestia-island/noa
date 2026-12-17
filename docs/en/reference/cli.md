@@ -52,6 +52,35 @@ noa push origin master
 Pushes go through receive-pack and require an authenticated identity (the token doubles as the
 password; the role must have write).
 
+## The noa-server data layer
+
+Repositories registered on noa-server with `origin = manual` have no git mirror, so the
+git-backed lanes cannot reach them; their content is served by the server's own read API
+(`/api/v1/refs`, `/snapshots`, `/tree/{hash}`, `/blob/{hash}`). This change adds the library
+that consumes it — it does not add a CLI command. The workspace CLI (`remote add --noa`,
+`fetch`, `pull`) ships in the stacked materialization change.
+
+`libnoa::remote::pull_plan_from_server(root, server_base, token, repo, branch)` fetches a whole
+snapshot's trees and blobs into the local object store and returns an in-memory `PullPlan`
+**without writing any snapshot content file** (it initialises `.noa/` and may create/update
+`.gitignore`); a materializer consumes the plan. The bearer is passed
+explicitly by the caller (never read from the environment here, never persisted).
+
+- The `(repo, branch)` pair selects the ref `<repo>/<branch>`, falling back to
+  `mirror/<repo>/<branch>`; branches may contain `/`.
+- Ref names are matched whole. A ref whose name has control characters, an empty/`.`/`..`
+  segment, or is longer than 128 bytes is **skipped with a warning**, so one unusual ref cannot
+  break the list for every repository.
+- Work is bounded: at most 256 levels of tree nesting (`tree nesting reaches the 256-level cap below …`), 2^20 live
+  entries (`live entries exceed … entry cap`), a 256 MiB accounted expansion including the
+  ancestor chains the frontier carries and the leaf paths held twice
+  (`accounted bytes exceed … byte cap`), 2^18 distinct blobs, and 8 GiB of blob bytes per plan.
+- A snapshot record whose `author`, `message`, `workspace` or `parents` contains the bearer is
+  **refused** (fail-closed), naming the offending field.
+- Every returned value is redacted at the module boundary: snapshot free-text, ref names and
+  ref ids. A plan whose leaf path carries the bearer is refused rather than redacted, because a
+  path is echoed into filesystem errors.
+
 ## verify and the ledger
 
 `noa verify` is the CLI writer for the verification ledger: records are appended to the current

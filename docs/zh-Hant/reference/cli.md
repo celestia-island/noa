@@ -50,6 +50,23 @@ noa push origin master
 **目前工作區快照**（用戶端側序列化為 `[noa export]` git 提交）——編輯後先 `noa snapshot create`
 再 push；直接 push 未快照的改動會發布舊快照。
 
+## noa-server 資料層
+
+在 noa-server 上以 `origin = manual` 註冊的倉庫沒有 git 鏡像，基於 git 的通道無法存取它們；其內容由
+伺服器自己的讀取 API（`/api/v1/refs`、`/snapshots`、`/tree/{hash}`、`/blob/{hash}`）提供。本變更只新增
+**函式庫**，不新增 CLI 命令；工作區 CLI（`remote add --noa`、`fetch`、`pull`）在堆疊的物化變更中。
+
+`libnoa::remote::pull_plan_from_server(root, server_base, token, repo, branch)` 把整個快照的 tree 與
+blob 拉進本機物件庫，回傳記憶體中的 `PullPlan`，**不寫任何快照內容檔案**（會初始化 `.noa/`，並可能建立/更新 `.gitignore`）；由物化器消費該計畫。bearer 由
+呼叫方顯式傳入（此處不從環境讀取，也絕不持久化）。
+
+- `(repo, branch)` 選擇 ref `<repo>/<branch>`，不存在時回退 `mirror/<repo>/<branch>`；分支可含 `/`。
+- 引用名整名匹配；含控制字元、空/`.`/`..` 分量或超過 128 位元組的 ref 會被**跳過並告警**。
+- 工作量有界：樹巢狀 ≤256 層、活躍條目 ≤2^20、計入擴展量 ≤256 MiB（含祖先鏈與被持有兩次的葉子路徑）、
+  單次計畫 ≤2^18 個 blob 與 8 GiB blob 位元組。
+- 若快照記錄的 `author` / `message` / `workspace` / `parents` 含 bearer，則**拒絕**並指出欄位。
+- 所有回傳值都在模組邊界被脫敏；若計畫的葉子路徑含 bearer 則**拒絕**該計畫。
+
 ## verify 與帳本
 
 `noa verify` 是驗證帳本的 CLI 寫入者：紀錄以 `verify.run/1` schema 附加到目前工作區的

@@ -50,6 +50,25 @@ noa push origin master
 **当前工作区快照**（客户端侧序列化为 `[noa export]` git 提交）——编辑后先 `noa snapshot create`
 再 push；直接 push 未快照的改动会发布旧快照。
 
+## noa-server 数据层
+
+在 noa-server 上以 `origin = manual` 注册的仓库没有 git 镜像，基于 git 的通道无法访问它们；其内容由
+服务端自己的读 API（`/api/v1/refs`、`/snapshots`、`/tree/{hash}`、`/blob/{hash}`）提供。本变更只新增
+**库**，不新增 CLI 命令；工作区 CLI（`remote add --noa`、`fetch`、`pull`）在堆叠的物化变更中。
+
+`libnoa::remote::pull_plan_from_server(root, server_base, token, repo, branch)` 把整个快照的 tree 与
+blob 拉进本地对象库，返回内存中的 `PullPlan`，**不写任何快照内容文件**（会初始化 `.noa/`，并可能创建/更新 `.gitignore`）；由物化器消费该计划。bearer 由
+调用方显式传入（此处不从环境读取，也绝不持久化）。
+
+- `(repo, branch)` 选择 ref `<repo>/<branch>`，不存在时回退 `mirror/<repo>/<branch>`；分支可含 `/`。
+- 引用名整名匹配；含控制字符、空/`.`/`..` 分量或超过 128 字节的 ref 会被**跳过并告警**。
+- 工作量有界：树嵌套 ≤256 层（`tree nesting reaches the 256-level cap below …`）、活跃条目 ≤2^20（`live entries exceed …`）、
+  计入扩展量 ≤256 MiB（含祖先链与被持有两次的叶子路径，`accounted bytes exceed …`）、单次计划
+  ≤2^18 个 blob 与 8 GiB blob 字节。
+- 若快照记录的 `author` / `message` / `workspace` / `parents` 含 bearer，则**拒绝**并指出字段（fail-closed）。
+- 所有返回值都在模块边界被脱敏：快照自由文本、ref 名与 ref id。若计划的叶子路径含 bearer 则**拒绝**
+  该计划（路径会被回显进文件系统错误，故不脱敏）。
+
 ## verify 与账本
 
 `noa verify` 是验证账本的 CLI 写者：记录以 `verify.run/1` schema 追加到当前工作区的
