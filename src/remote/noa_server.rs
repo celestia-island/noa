@@ -130,11 +130,22 @@ impl Secret {
         if self.0.is_empty() {
             return text.to_string();
         }
+        let token = self.0.as_str();
         let marker = ["<redacted>", "<***>", "<hidden>", ""]
             .into_iter()
-            .find(|m| !m.contains(self.0.as_str()))
+            .find(|m| !m.contains(token) && !token.contains(m))
             .unwrap_or("");
-        text.replace(self.0.as_str(), marker)
+        let mut out = text.replace(token, marker);
+        // Loop to a fixed point: a marker/token interplay could re-introduce the
+        // token after one pass.
+        while out.contains(token) {
+            let next = out.replace(token, marker);
+            if next == out {
+                break;
+            }
+            out = next;
+        }
+        out
     }
 
     /// True when `text` carries the bearer (`false` for an empty token).
@@ -3472,6 +3483,24 @@ mod tests {
         assert_eq!(plan.leaves.len(), 1);
         // The returned snapshot id is redacted at the boundary.
         assert!(!plan.snapshot.id.0.contains(&token), "id leaked");
+    }
+
+
+    /// R4 pin: the marker rule is closed — a token that interacts with the
+    /// marker (`abc<`, `redacted`, `<`) must not survive in the output.
+    #[test]
+    fn the_redaction_marker_cannot_concatenate_with_the_token() {
+        for token in ["abc<", "redacted", "<", "x<", "a<", "<redacted>"] {
+            let s = Secret(token.to_string());
+            for text in [
+                format!("pre {token} post"),
+                format!("{token}{token}"),
+                format!("a{token}b{token}c"),
+            ] {
+                let out = s.redact(&text);
+                assert!(!out.contains(token), "{token:?} survived in {out:?}");
+            }
+        }
     }
 
 }
