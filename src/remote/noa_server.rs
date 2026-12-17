@@ -4,8 +4,9 @@
 //! mirror, so the only way to their content is the server read API:
 //! `GET /api/v1/refs`, `GET /api/v1/snapshots` (paginated, newest first),
 //! `GET /api/v1/tree/{hash}` and `GET /api/v1/blob/{hash}`. This module
-//! implements [`RemoteBackend`] over that API plus the [`pull_from_server`]
-//! workspace materializer built on it.
+//! implements [`RemoteBackend`] over that API plus [`pull_plan_from_server`],
+//! which fetches a snapshot into an in-memory [`PullPlan`] (a materializer
+//! consumes it; nothing in this module writes a workspace).
 //!
 //! Ref names on the server are global: `<repo>/<branch>` for manual repos
 //! and `mirror/<repo>/<branch>` for mirrors. The ref list is therefore read
@@ -15,7 +16,8 @@
 //!
 //! Every error this module builds goes through [`err`], which owns the
 //! [`Secret`]; the public entry points ([`NoaServerBackend::refs`],
-//! [`NoaServerBackend::pull_into`], [`pull_from_server`]) redact their
+//! [`NoaServerBackend::snapshots_page`], [`NoaServerBackend::find_snapshot`],
+//! [`NoaServerBackend::plan_into`], [`pull_plan_from_server`]) redact their
 //! whole result again on the way out, so a future call site cannot bypass
 //! it. Nothing this module prints or returns can carry the bearer.
 
@@ -119,7 +121,9 @@ pub struct PlannedLeaf {
     pub path: String,
     /// Entry kind: `Blob`, `Executable` or `Symlink`.
     pub kind: EntryKind,
-    /// Blob id holding the bytes (or the symlink target).
+    /// For `Blob`/`Executable`/`Symlink`: the blob id holding the bytes (or the
+    /// link target). For `Gitlink`: the git commit id (40/64 hex), which is never
+    /// fetched and has no object in the store.
     pub blob: String,
 }
 
@@ -135,6 +139,16 @@ pub struct PullPlan {
 }
 
 /// Records a leaf's relative path, refusing a duplicate target.
+/// Records a leaf's relative path, refusing a duplicate target and any path
+/// whose SHAPE is not a safe workdir-relative name:
+///
+/// - absolute paths, empty segments (including a trailing `/`) and `.`/`..`
+///   segments (the raw text is checked, not a normalized form);
+/// - control characters;
+/// - a first component of `.noa` or `.git` (the repository's own directories).
+///
+/// Resolution against the real root (symlinks, case folding, existing files)
+/// is the materializer's job; this is only the shape the data layer promises.
 fn record_plan_rel(token: &Secret, rel: &str, seen_paths: &mut HashSet<String>) -> Result<()> {
     if !seen_paths.insert(rel.to_string()) {
         return Err(err(
@@ -143,6 +157,40 @@ fn record_plan_rel(token: &Secret, rel: &str, seen_paths: &mut HashSet<String>) 
                 "duplicate target path {rel:?}: the tree names the same file twice (hybrid tree/flat entries)"
             ),
         ));
+    }
+    if rel.is_empty() {
+        return Err(err(token, "refusing an empty tree-entry path"));
+    }
+    if rel.chars().any(char::is_control) {
+        return Err(err(
+            token,
+            format!("refusing tree-entry path {rel:?}: it contains a control character"),
+        ));
+    }
+    if rel.starts_with('/') {
+        return Err(err(
+            token,
+            format!("refusing tree-entry path {rel:?}: it is absolute"),
+        ));
+    }
+    let mut components = rel.split('/');
+    if let Some(first) = components.next() {
+        if first == ".noa" || first == ".git" {
+            return Err(err(
+                token,
+                format!(
+                    "refusing tree-entry path {rel:?}: it enters the repository's own {first} directory"
+                ),
+            ));
+        }
+    }
+    for segment in rel.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(err(
+                token,
+                format!("refusing tree-entry path {rel:?}: it has an empty or . / .. component"),
+            ));
+        }
     }
     Ok(())
 }
@@ -214,6 +262,19 @@ fn normalize_base_url(token: &Secret, base: &str) -> Result<String> {
 }
 
 /// Accepts exactly the object id shape the server routes on (64 lowercase hex).
+/// Validates a gitlink target id: a git commit oid, 40 (SHA-1) or 64 (SHA-256)
+/// lowercase hex. It is never fetched or hashed by this module.
+fn validate_gitlink_id<'a>(token: &Secret, id: &'a str) -> Result<&'a str> {
+    if is_lower_hex(id, 40) || is_lower_hex(id, 64) {
+        Ok(id)
+    } else {
+        Err(err(
+            token,
+            format!("invalid gitlink id {id:?}: expected 40 or 64 lowercase hex characters"),
+        ))
+    }
+}
+
 fn validate_hash_id<'a>(token: &Secret, hash: &'a str) -> Result<&'a str> {
     if is_lower_hex(hash, 64) {
         Ok(hash)
@@ -249,8 +310,11 @@ fn validate_ref_id<'a>(token: &Secret, id: &'a str) -> Result<&'a str> {
 
 /// Whether a server ref name is safe to carry through the client: non-empty,
 /// at most 128 bytes, no control characters, and no empty / `.` / `..` segment.
-/// This mirrors the server's own `validate_ref_name` shape but stays permissive
-/// about printable characters, because an unusual ref must not poison the list.
+///
+/// This is a **permissive subset** of the server's `validate_ref_name`: it does
+/// not enforce the leading `.`/`-`, trailing `.`, or `..`/`~`/`^`/`:` rules, so
+/// an unusual ref is skipped with a warning instead of poisoning the whole list.
+/// The strict check for the ref this client selects is `validate_selected_ref_name`.
 fn ref_name_is_listable(name: &str) -> bool {
     if name.is_empty() || name.len() > 128 {
         return false;
@@ -265,11 +329,20 @@ fn ref_name_is_listable(name: &str) -> bool {
 /// Stricter check for the ref a pull actually selects: the name is
 /// interpolated into the outcome and printed, so it must also survive a
 /// terminal. Reported as a clean error rather than a redacted surprise.
+/// The strict check for the ref this client actually selects: the same shape
+/// rules the server's own `validate_ref_name` enforces (a leading `.`/`-`, a
+/// trailing `.`, or any `..`/`~`/`^`/`:`), on top of the listable shape.
 fn validate_selected_ref_name(token: &Secret, name: &str) -> Result<()> {
-    if !ref_name_is_listable(name) {
+    let bad_start = name.starts_with('.') || name.starts_with('-');
+    let bad_end = name.ends_with('.');
+    let bad_chars =
+        name.contains("..") || name.contains('~') || name.contains('^') || name.contains(':');
+    if !ref_name_is_listable(name) || bad_start || bad_end || bad_chars {
         return Err(err(
             token,
-            format!("refusing server ref name {name:?}: empty, too long, control characters, or an empty/. / .. segment"),
+            format!(
+                "refusing server ref name {name:?}: empty, too long, control characters, a leading '.'/'-', a trailing '.', '..', '~', '^' or ':'"
+            ),
         ));
     }
     Ok(())
@@ -300,6 +373,13 @@ pub fn select_ref(refs: &[RemoteRef], repo: &str, branch: &str) -> Result<Remote
 }
 
 /// Splits a noa remote URL into `(server base, repo, branch)`.
+///
+/// The base is the URL origin only: a noa-server behind a reverse-proxy path
+/// prefix (e.g. `https://host/noa/...`) is NOT addressable this way, because
+/// the path segments are the repo/branch. `pull_plan_from_server` passes its
+/// `server_base` to `normalize_base_url`, which DOES keep a path prefix — the
+/// two agree only for a host-root base, which is the documented shape of a noa
+/// remote.
 pub fn split_remote_url(url: &str) -> Result<(String, String, String)> {
     let token = Secret(String::new());
     let parsed = parse_server_url(&token, url, "noa remote URL")?;
@@ -569,13 +649,23 @@ impl NoaServerBackend {
 
     /// One page of the global snapshot list, newest first.
     async fn snapshots_page_raw(&self, offset: usize) -> Result<Vec<Snapshot>> {
-        self.get_json::<Vec<Snapshot>>(
-            &self.base,
-            &format!("/api/v1/snapshots?limit={}&offset={offset}", self.page_size),
-            MAX_JSON_BODY_BYTES,
-        )
-        .await
-        .map_err(|e| self.boundary(e))
+        let page: Vec<Snapshot> = self
+            .get_json(
+                &self.base,
+                &format!("/api/v1/snapshots?limit={}&offset={offset}", self.page_size),
+                MAX_JSON_BODY_BYTES,
+            )
+            .await
+            .map_err(|e| self.boundary(e))?;
+        // The record's id and tree hash are echoed by `noa log` / `snapshot list`,
+        // so a malformed one is a clean parse error rather than something to
+        // redact: a valid id is `noa_<64 hex>`/`noa_empty` and a valid tree hash
+        // is 64 hex.
+        for snapshot in &page {
+            validate_ref_id(&self.token, &snapshot.id.0)?;
+            validate_hash_id(&self.token, &snapshot.tree_hash)?;
+        }
+        Ok(page)
     }
 
     pub async fn snapshots_page(&self, offset: usize) -> Result<Vec<Snapshot>> {
@@ -643,19 +733,13 @@ impl NoaServerBackend {
             .map_err(|e| err(&self.token, format!("blob {hash}: invalid base64: {e}")))
     }
 
-    /// Materializes `repo`/`branch` into the workspace rooted at `root`.
-    ///
-    /// Public boundary (the scepter PR-② contract): the whole result is
-    /// redacted once more here, so an inner path cannot leak the bearer even
-    /// if it forgets [`err`].
-    /// Walks the tree DAG, validating each leaf path as it is produced and
-    /// fetching a blob only once its path is known to be acceptable.
-    #[allow(clippy::too_many_arguments)]
     /// Fetches everything `repo`/`branch` needs into memory and returns a plan.
     ///
-    /// Public data boundary: the whole result is redacted on the way out. No
-    /// workspace file is written; blobs land in `store` (the local object
-    /// store) so a materializer can read them without re-fetching.
+    /// Public data boundary: the whole result is redacted on the way out (the
+    /// snapshot metadata is redacted; a leaf path or ref name carrying the
+    /// bearer is refused). No content file is written — `.noa/` is initialised
+    /// and blobs land in `store` (the local object store) so a materializer can
+    /// read them without re-fetching.
     pub async fn plan_into(
         &self,
         store: &RedbObjectStore,
@@ -669,22 +753,23 @@ impl NoaServerBackend {
         self.sanitise_plan(plan)
     }
 
-    /// Boundary for the returned plan: a leaf path or the ref name carrying the
-    /// bearer is REFUSED (a path is echoed into filesystem errors, so redacting
+    /// Boundary for the returned plan: a leaf path or gitlink id carrying the
+    /// bearer is REFUSED (the path is echoed into filesystem errors, so redacting
     /// it would change what gets written); the snapshot metadata is redacted.
+    /// The selected ref name is checked BEFORE it is redacted, in `plan_inner`.
     fn sanitise_plan(&self, mut plan: PullPlan) -> Result<PullPlan> {
         if !self.token.is_empty() {
-            if self.token.leaked(&plan.ref_name) {
-                return Err(err(
-                    &self.token,
-                    "the selected ref name carries the bearer token",
-                ));
-            }
             for leaf in &plan.leaves {
                 if self.token.leaked(&leaf.path) {
                     return Err(err(
                         &self.token,
                         "a plan leaf path carries the bearer token; refusing the plan",
+                    ));
+                }
+                if self.token.leaked(&leaf.blob) {
+                    return Err(err(
+                        &self.token,
+                        "a plan leaf blob id carries the bearer token; refusing the plan",
                     ));
                 }
             }
@@ -767,10 +852,16 @@ impl NoaServerBackend {
                     EntryKind::Tree => {
                         let mut chain = ancestors.clone();
                         chain.push(hash.clone());
+                        // Charge at ENQUEUE time: the chain is cloned into the
+                        // frontier here, so a deep frontier must be charged as it
+                        // grows, not when each node is finally popped.
+                        expanded_bytes += pending_node_cost(&chain, rel.len());
                         pending.push_back((rel, entry.id.clone(), chain));
                     }
                     EntryKind::Gitlink => {
                         record_plan_rel(&self.token, &rel, seen_paths)?;
+                        validate_gitlink_id(&self.token, &entry.id)?;
+                        expanded_bytes += leaf_cost(&rel);
                         plan.push(PlannedLeaf {
                             path: rel.clone(),
                             kind: entry.kind,
@@ -931,9 +1022,6 @@ fn verify_snapshot_id(token: &Secret, snapshot: &Snapshot) -> Result<()> {
 /// stored locally and printed by `noa log` / `snapshot list`, so a hostile
 /// server must not be able to park the token there. Fail-closed: nothing is
 /// stored.
-/// Refuses a snapshot record whose metadata carries the bearer. The record is
-/// stored locally and printed by `noa log` / `snapshot list`, so a hostile
-/// server must not be able to park the token there.
 ///
 /// This is deliberately **fail-closed and blunt**: the policy refuses any record
 /// whose `author`, `message`, `workspace` or `parents` contain the exact bearer
@@ -977,7 +1065,6 @@ fn shorten(prefix: &str) -> String {
     out
 }
 
-/// Rough in-memory cost of one expanded tree entry.
 /// The budget charge for one pending node: the entry bytes plus the ancestor
 /// chain the frontier carries for it. Exposed as a pure function so the
 /// accounting is unit-testable rather than inferred.
@@ -1041,10 +1128,10 @@ fn check_tree_ancestors(
     Ok(())
 }
 
-/// Opens the noa repository at `root`, initializing one when absent.
 /// Fetches everything `repo`/`branch` needs from the noa-server at
 /// `server_base` into the local object store and returns the plan. **No
-/// workspace file is written** — a materializer consumes the plan.
+/// content file is written** — `.noa/` is initialised and a materializer
+/// consumes the plan.
 pub async fn pull_plan_from_server(
     root: &Path,
     server_base: &str,
@@ -2256,20 +2343,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ancestor_chains_are_charged_to_the_budget() {
-        // One entry with a 100-long ancestor chain must cost more than the
-        // entry alone: the charge is what stops a deep-and-wide tree.
-        let entry = TreeEntry {
-            name: "a".to_string(),
-            kind: EntryKind::Blob,
-            id: "b".repeat(64),
-        };
-        let bare = entry_cost(&entry);
-        let charged = bare + 100 * ANCESTOR_COST;
-        assert!(charged > bare);
-    }
-
     // ---- R4 S1-8: an unusual ref must not poison the list ----
 
     /// T9 pin: a genuinely unusable ref (control characters) is SKIPPED, not an
@@ -2495,7 +2568,7 @@ mod tests {
         let snaps = serde_json::json!([{
             "id": "noa_empty",
             "tree_hash": "a".repeat(64),
-            "parents": [],
+            "parents": [format!("noa_{V}_parent")],
             "workspace": format!("ws-{V}"),
             "author": format!("author-{V}"),
             "timestamp": 42,
@@ -2515,6 +2588,9 @@ mod tests {
             for text in [&s.author, &s.message, &s.workspace] {
                 assert!(!text.contains(V), "snapshot field leaked: {text}");
             }
+            for p in &s.parents {
+                assert!(!p.0.contains(V), "snapshot parent leaked: {}", p.0);
+            }
         }
         let found = backend
             .find_snapshot(&SnapshotId(crate::snapshot::EMPTY_SNAPSHOT.to_string()))
@@ -2522,6 +2598,9 @@ mod tests {
             .unwrap();
         for text in [&found.author, &found.message, &found.workspace] {
             assert!(!text.contains(V), "find_snapshot leaked: {text}");
+        }
+        for p in &found.parents {
+            assert!(!p.0.contains(V), "find_snapshot parent leaked: {}", p.0);
         }
     }
 
@@ -2720,5 +2799,333 @@ mod tests {
             .unwrap_err();
         let text = format!("{e:#}");
         assert!(text.contains("accounted bytes exceed"), "{text}");
+    }
+
+    // ---- R2 review: the boundary claim is 'nothing returned carries the bearer' ----
+
+    /// R2 pin: a gitlink id is validated as a commit oid (40/64 hex), so a
+    /// gitlink whose id is a bearer-shaped string is refused instead of being
+    /// echoed into `PullPlan.leaves[].blob`.
+    #[tokio::test]
+    async fn a_gitlink_id_carrying_the_bearer_is_refused() {
+        let s = spawn().await;
+        let tree = tree_of(
+            &s.state,
+            TreeEntries(vec![TreeEntry {
+                name: "sub".to_string(),
+                kind: EntryKind::Gitlink,
+                id: format!("{TOKEN}-gitlink"),
+            }]),
+        )
+        .await;
+        let id = seed_with_tree_hash(&s.state, &tree, 1000).await;
+        push_ref(&s.state, "hed/master", &id).await;
+        let store = tmp_store();
+        let e = NoaServerBackend::new(&s.base, TOKEN)
+            .unwrap()
+            .plan_into(&store, "hed", "master")
+            .await
+            .unwrap_err();
+        let text = format!("{e:#}");
+        assert!(!text.contains(TOKEN), "leaked: {text}");
+        assert!(text.contains("gitlink id"), "{text}");
+    }
+
+    /// R2 pin: a VALID gitlink id is accepted and its commit id reaches the plan.
+    #[tokio::test]
+    async fn a_valid_gitlink_id_reaches_the_plan() {
+        let s = spawn().await;
+        let commit = "ab".repeat(20); // 40 hex
+        let tree = tree_of(
+            &s.state,
+            TreeEntries(vec![TreeEntry {
+                name: "sub".to_string(),
+                kind: EntryKind::Gitlink,
+                id: commit.clone(),
+            }]),
+        )
+        .await;
+        let id = seed_with_tree_hash(&s.state, &tree, 1000).await;
+        push_ref(&s.state, "hed/master", &id).await;
+        let store = tmp_store();
+        let plan = NoaServerBackend::new(&s.base, TOKEN)
+            .unwrap()
+            .plan_into(&store, "hed", "master")
+            .await
+            .unwrap();
+        assert_eq!(plan.leaves.len(), 1);
+        assert_eq!(plan.leaves[0].kind, EntryKind::Gitlink);
+        assert_eq!(plan.leaves[0].blob, commit);
+    }
+
+    /// R2 pin: a snapshot `id` or `tree_hash` carrying the bearer is a clean
+    /// parse error (both are printed by `noa log`), and the error redacts it.
+    #[tokio::test]
+    async fn a_snapshot_id_or_tree_hash_is_validated_at_parse() {
+        for bad in ["id", "tree_hash"] {
+            let mut snap = serde_json::json!({
+                "id": "noa_empty",
+                "tree_hash": "a".repeat(64),
+                "parents": [],
+                "workspace": "w",
+                "author": "a",
+                "timestamp": 42,
+                "message": "m"
+            });
+            if bad == "id" {
+                snap["id"] = serde_json::Value::String(format!("noa_{TOKEN}_x"));
+            } else {
+                snap["tree_hash"] = serde_json::Value::String(format!("{TOKEN}-tree"));
+            }
+            let body = serde_json::json!([snap]);
+            let route = axum::Router::new().route(
+                "/api/v1/snapshots",
+                axum::routing::get(move || {
+                    let body = body.clone();
+                    async move { axum::Json(body) }
+                }),
+            );
+            let base = spawn_router(route).await;
+            let e = NoaServerBackend::new(&base, TOKEN)
+                .unwrap()
+                .snapshots_page(0)
+                .await
+                .unwrap_err();
+            let text = format!("{e:#}");
+            assert!(!text.contains(TOKEN), "{bad} leaked: {text}");
+            assert!(
+                text.contains("malformed ref id") || text.contains("invalid object id"),
+                "{bad}: {text}"
+            );
+        }
+    }
+
+    /// R2 pin: `refs()` redacts the commit id even when it is VALID hex (the
+    /// earlier fixture built a non-hex id, so `refs()` errored before the Ok arm).
+    #[tokio::test]
+    async fn refs_redacts_a_valid_hex_commit_id() {
+        const HEX: &str = "abcdef0123456789abcdef0123456789";
+        let mut idhex = String::new();
+        while idhex.len() < 64 {
+            idhex.push_str(HEX);
+        }
+        idhex.truncate(64);
+        let route = axum::Router::new().route(
+            "/api/v1/refs",
+            axum::routing::get(move || {
+                let idhex = idhex.clone();
+                async move {
+                    axum::Json(serde_json::json!([{
+                        "name": "hed/master",
+                        "id": format!("noa_{idhex}")
+                    }]))
+                }
+            }),
+        );
+        let base = spawn_router(route).await;
+        let refs = NoaServerBackend::new(&base, HEX)
+            .unwrap()
+            .refs()
+            .await
+            .unwrap();
+        assert_eq!(refs.len(), 1, "the Ok arm must be reached");
+        assert!(
+            !refs[0].commit_hash.contains(HEX),
+            "commit id leaked: {}",
+            refs[0].commit_hash
+        );
+    }
+
+    /// R2 pin: parents are redacted by BOTH reads (the loop was unpinned).
+    #[tokio::test]
+    async fn snapshot_parents_are_redacted_by_both_reads() {
+        let parent = format!("noa_{TOKEN}_parent");
+        let snaps = serde_json::json!([{
+            "id": "noa_empty",
+            "tree_hash": "a".repeat(64),
+            "parents": [parent],
+            "workspace": "w",
+            "author": "a",
+            "timestamp": 42,
+            "message": "m"
+        }]);
+        let route = axum::Router::new().route(
+            "/api/v1/snapshots",
+            axum::routing::get(move || {
+                let body = snaps.clone();
+                async move { axum::Json(body) }
+            }),
+        );
+        let base = spawn_router(route).await;
+        let backend = NoaServerBackend::new(&base, TOKEN).unwrap();
+        let page = backend.snapshots_page(0).await.unwrap();
+        for p in &page[0].parents {
+            assert!(!p.0.contains(TOKEN), "page parent leaked: {}", p.0);
+        }
+        let found = backend
+            .find_snapshot(&SnapshotId(crate::snapshot::EMPTY_SNAPSHOT.to_string()))
+            .await
+            .unwrap();
+        for p in &found.parents {
+            assert!(!p.0.contains(TOKEN), "found parent leaked: {}", p.0);
+        }
+    }
+
+    /// R2 pin: a leaf path must have a safe workdir-relative SHAPE. Each of these
+    /// is refused before any blob is fetched.
+    #[test]
+    fn plan_paths_must_be_workdir_relative_shapes() {
+        let tok = Secret(TOKEN.to_string());
+        let bad = [
+            "",
+            "/etc/passwd",
+            "../escape.txt",
+            "a/../../escape.txt",
+            "./a.txt",
+            "a/./b.txt",
+            "trailing/",
+            "a//b.txt",
+            "a/b\u{0}.txt",
+            ".noa/config.toml",
+            ".git/config",
+        ];
+        for rel in bad {
+            let mut seen = HashSet::new();
+            let e = record_plan_rel(&tok, rel, &mut seen).unwrap_err();
+            let text = format!("{e:#}");
+            assert!(
+                text.contains("refusing") || text.contains("control character"),
+                "{rel:?} was not refused: {text}"
+            );
+        }
+        // A well-formed path is accepted, and a duplicate is refused.
+        let mut seen = HashSet::new();
+        record_plan_rel(&tok, "a/b.txt", &mut seen).unwrap();
+        let e = record_plan_rel(&tok, "a/b.txt", &mut seen).unwrap_err();
+        assert!(format!("{e:#}").contains("duplicate"), "{e:#}");
+    }
+
+    /// R2 pin: an absolute tree-entry name is refused end to end.
+    #[tokio::test]
+    async fn an_absolute_tree_entry_path_is_refused() {
+        let s = spawn().await;
+        let blob = blob_of(&s.state, b"x").await;
+        let tree = tree_of(
+            &s.state,
+            TreeEntries(vec![TreeEntry {
+                name: "/etc/passwd".to_string(),
+                kind: EntryKind::Blob,
+                id: blob.clone(),
+            }]),
+        )
+        .await;
+        let id = seed_with_tree_hash(&s.state, &tree, 1000).await;
+        push_ref(&s.state, "hed/master", &id).await;
+        let store = tmp_store();
+        let e = NoaServerBackend::new(&s.base, TOKEN)
+            .unwrap()
+            .plan_into(&store, "hed", "master")
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("absolute"), "{e:#}");
+    }
+
+    /// R2 pin: the ancestor chain is charged WHEN ENQUEUED, not only on pop.
+    /// With enqueue+pop charging a 100-deep chain over 20k tree children trips
+    /// the byte cap; with pop-only charging the same fixture fits.
+    #[tokio::test]
+    async fn the_ancestor_chain_is_charged_when_enqueued() {
+        let s = spawn().await;
+        let blob = blob_of(&s.state, b"x").await;
+        let leaf = tree_of(
+            &s.state,
+            TreeEntries(vec![TreeEntry {
+                name: "f".to_string(),
+                kind: EntryKind::Blob,
+                id: blob.clone(),
+            }]),
+        )
+        .await;
+        let wide: Vec<TreeEntry> = (0..20_000)
+            .map(|i| TreeEntry {
+                name: format!("t{i}"),
+                kind: EntryKind::Tree,
+                id: leaf.clone(),
+            })
+            .collect();
+        let mut hash = tree_of(&s.state, TreeEntries(wide)).await;
+        for _ in 0..100 {
+            hash = tree_of(
+                &s.state,
+                TreeEntries(vec![TreeEntry {
+                    name: "d".to_string(),
+                    kind: EntryKind::Tree,
+                    id: hash.clone(),
+                }]),
+            )
+            .await;
+        }
+        let id = seed_with_tree_hash(&s.state, &hash, 1000).await;
+        push_ref(&s.state, "hed/master", &id).await;
+        let store = tmp_store();
+        let e = NoaServerBackend::new(&s.base, TOKEN)
+            .unwrap()
+            .plan_into(&store, "hed", "master")
+            .await
+            .unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains("accounted bytes exceed"), "{text}");
+    }
+
+    /// R2 pin: `validate_selected_ref_name` is genuinely stricter than the
+    /// listing filter, so the call in `plan_inner` is reachable: a name with `~`
+    /// passes `ref_name_is_listable` but is refused when selected.
+    #[tokio::test]
+    async fn a_selected_ref_name_outside_the_server_shape_is_refused() {
+        let route = axum::Router::new().route(
+            "/api/v1/refs",
+            axum::routing::get(move || async move {
+                axum::Json(serde_json::json!([{
+                    "name": "hed/master~1",
+                    "id": "noa_empty"
+                }]))
+            }),
+        );
+        let base = spawn_router(route).await;
+        let store = tmp_store();
+        let e = NoaServerBackend::new(&base, TOKEN)
+            .unwrap()
+            .plan_into(&store, "hed", "master~1")
+            .await
+            .unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains("refusing server ref name"), "{text}");
+    }
+
+    /// R2 pin: `sanitise_plan` redacts the snapshot it returns, independently of
+    /// the upstream `refuse_leaky_snapshot_metadata` refusal (which cannot be
+    /// reached from a forged `PullPlan`).
+    #[test]
+    fn sanitise_plan_redacts_a_forged_snapshot() {
+        let backend = NoaServerBackend::new("http://127.0.0.1:1", TOKEN).unwrap();
+        let plan = PullPlan {
+            snapshot: Snapshot {
+                id: SnapshotId(crate::snapshot::EMPTY_SNAPSHOT.to_string()),
+                tree_hash: "a".repeat(64),
+                parents: vec![SnapshotId(format!("noa_{TOKEN}_p"))],
+                workspace: format!("ws-{TOKEN}"),
+                author: format!("author-{TOKEN}"),
+                timestamp: 1,
+                message: format!("message-{TOKEN}"),
+            },
+            ref_name: format!("hed/{TOKEN}"),
+            leaves: Vec::new(),
+        };
+        let out = backend.sanitise_plan(plan).unwrap();
+        assert!(!out.snapshot.author.contains(TOKEN));
+        assert!(!out.snapshot.message.contains(TOKEN));
+        assert!(!out.snapshot.workspace.contains(TOKEN));
+        assert!(!out.snapshot.parents[0].0.contains(TOKEN));
+        assert!(!out.ref_name.contains(TOKEN));
     }
 }
