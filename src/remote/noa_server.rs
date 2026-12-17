@@ -6731,6 +6731,57 @@ mod tests {
             "the restore error leaked the bearer: {text}"
         );
     }
+    /// R5 pin (N8): the restore-failure failpoint stays PER-ROOT. Root A is
+    /// armed; root B - the same leaf name, a different root - must pull
+    /// cleanly while A's restore fails. A global failpoint would fail B's
+    /// restore too and this pin would die.
+    #[tokio::test]
+    async fn the_restore_failpoint_is_per_root_not_global() {
+        let s = spawn().await;
+        let name = "aaaaaaaa-keep.txt".to_string();
+        let id = seed_flat(
+            &s.state,
+            &[
+                (name.as_str(), b"new", EntryKind::Blob),
+                ("zzz", b"blocked", EntryKind::Blob),
+            ],
+            1000,
+        )
+        .await;
+        push_ref(&s.state, "hed/master", &id).await;
+        let root_a = s.tmp.path().join("root-a");
+        let root_b = s.tmp.path().join("root-b");
+        for root in [&root_a, &root_b] {
+            Repository::init(root).unwrap();
+            std::fs::write(root.join(&name), b"OLD").unwrap();
+        }
+        // Only root A carries the blocker that fails its write and forces
+        // the (armed) restore; root B pulls cleanly by design.
+        std::fs::create_dir(root_a.join("zzz")).unwrap();
+        std::sync::Mutex::lock(&FAIL_RESTORE_FOR)
+            .unwrap_or_else(|e| e.into_inner())
+            .push(root_a.join(&name));
+        let err_a = NoaServerBackend::new(&s.base, TOKEN)
+            .unwrap()
+            .pull_into(&root_a, "hed", "master")
+            .await
+            .unwrap_err();
+        std::sync::Mutex::lock(&FAIL_RESTORE_FOR)
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        assert!(
+            format!("{err_a:#}").contains("could not restore"),
+            "the armed root must fail its restore: {err_a:#}",
+        );
+        // Root B, never armed, must pull CLEANLY (a global failpoint would
+        // fail B's restore and make this unwrap die).
+        let outcome_b = NoaServerBackend::new(&s.base, TOKEN)
+            .unwrap()
+            .pull_into(&root_b, "hed", "master")
+            .await
+            .unwrap();
+        assert_eq!(outcome_b.files_written, 2);
+    }
 
     /// R4 pin: a symlinked `.noa` directory is refused by `Journal::new`.
     #[cfg(unix)]
