@@ -55,6 +55,11 @@ pub async fn run_push(remote_name: &str) -> Result<()> {
         .get_remote(remote_name)
         .ok_or_else(|| anyhow::anyhow!("remote '{remote_name}' not found"))?
         .clone();
+    if remote.protocol == crate::config::RemoteProtocol::Noa {
+        anyhow::bail!(
+            "remote '{remote_name}' is a noa-server remote: push over the native protocol is not implemented; use a git remote"
+        );
+    }
     let db = Arc::clone(&repo.db);
     let remote_url = remote.url.clone();
     let remote_name_owned = remote_name.to_string();
@@ -88,6 +93,12 @@ pub async fn run_pull(remote_name: &str) -> Result<()> {
         .get_remote(remote_name)
         .ok_or_else(|| anyhow::anyhow!("remote '{remote_name}' not found"))?
         .clone();
+    if remote.protocol == crate::config::RemoteProtocol::Noa {
+        // The native lane reopens the repository (redb allows one opener),
+        // so release this handle before handing over.
+        drop(repo);
+        return run_pull_noa(&root, &remote).await;
+    }
     crate::git::export::validate_git_url(&remote.url)?;
     let root_pull = root.clone();
     let url_for_pull = inject_git_creds(&remote.url);
@@ -130,6 +141,30 @@ pub async fn run_pull(remote_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Prints the ref list. Names and ids are server-controlled, so both pass
+/// through the bearer redaction before reaching stdout: `noa` prints the
+/// error chain verbatim and nothing outside the remote module redacts.
+fn print_remote_refs(label: &str, refs: &[crate::remote::RemoteRef], token: &str) {
+    if refs.is_empty() {
+        println!("No remote refs found.");
+        return;
+    }
+    let redact = |text: &str| -> String {
+        if token.is_empty() {
+            text.to_string()
+        } else {
+            text.replace(token, "<redacted>")
+        }
+    };
+    println!("Remote refs from {label}:");
+    for r in refs {
+        // Abbreviate on a char boundary: the id is server-controlled, and a
+        // byte slice could split a multi-byte character and panic.
+        let short: String = r.commit_hash.chars().take(12).collect();
+        println!("  {} -> {}", redact(&r.name), redact(&short));
+    }
+}
+
 pub async fn run_fetch(target_name: &str) -> Result<()> {
     let root = Repository::find(std::path::Path::new("."))?;
     let repo = Repository::open(&root)?;
@@ -140,6 +175,18 @@ pub async fn run_fetch(target_name: &str) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("remote '{target_name}' not found"))?
         .clone();
 
+    if remote.protocol == crate::config::RemoteProtocol::Noa {
+        let (base, _, _) = crate::remote::split_remote_url(&remote.url)?;
+        let token = server_token_from_env().ok_or_else(|| {
+            anyhow::anyhow!(
+                "noa remote '{target_name}' needs a bearer token: set NOA_SERVER_TOKEN (or NOA_API_TOKEN)"
+            )
+        })?;
+        let backend = crate::remote::NoaServerBackend::new(&base, &token)?;
+        let refs = crate::remote::RemoteBackend::list_refs(&backend, "").await?;
+        print_remote_refs(target_name, &refs, &token);
+        return Ok(());
+    }
     let backend = crate::git::GitBackend::new();
     let refs = crate::remote::RemoteBackend::list_refs(&backend, &remote.url).await?;
 
@@ -272,6 +319,48 @@ pub async fn run_clone_svn(url: &str, path: &str) -> Result<()> {
         target.display()
     );
     println!("Note: This is a one-time import. Use 'svn export' + 'noa snapshot create' for incremental sync.");
+    Ok(())
+}
+
+/// Bearer token for a noa-server remote: `NOA_SERVER_TOKEN`, falling back to
+/// `NOA_API_TOKEN` (the server-side name, convenient on a host that already
+/// runs one). Transport-only: never written into the repo config.
+pub(crate) fn server_token_from_env() -> Option<String> {
+    pick_server_token(
+        std::env::var("NOA_SERVER_TOKEN").ok(),
+        std::env::var("NOA_API_TOKEN").ok(),
+    )
+}
+
+fn pick_server_token(server: Option<String>, api: Option<String>) -> Option<String> {
+    server
+        .into_iter()
+        .chain(api)
+        .map(|v| v.trim().to_string())
+        .find(|v| !v.is_empty())
+}
+
+/// Native pull through a noa-server read API (the `remote add --noa` kind).
+///
+/// The remote URL carries the target: `<server base>/<repo>/<branch>`. The
+/// bearer token comes from the environment only and is never persisted.
+async fn run_pull_noa(root: &std::path::Path, remote: &crate::config::RemoteConfig) -> Result<()> {
+    let (base, repo_name, branch) = crate::remote::split_remote_url(&remote.url)?;
+    let token = server_token_from_env().ok_or_else(|| {
+        anyhow::anyhow!(
+            "noa remote '{}' needs a bearer token: set NOA_SERVER_TOKEN (or NOA_API_TOKEN)",
+            remote.name
+        )
+    })?;
+    let outcome = crate::remote::pull_from_server(root, &base, &token, &repo_name, &branch).await?;
+    println!(
+        "Pulled from {}: {} -> snapshot {} ({} files, {} bytes)",
+        remote.name,
+        outcome.ref_name,
+        outcome.snapshot_id,
+        outcome.files_written,
+        outcome.bytes_written
+    );
     Ok(())
 }
 

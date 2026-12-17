@@ -147,7 +147,7 @@ async fn remove_symlink_obstacles(repo_root: &Path, rel: &str) {
 
 /// Create `link_path` as a symlink whose target is `target_bytes` (git
 /// stores the target verbatim, without a trailing newline).
-fn create_symlink(target_bytes: &[u8], link_path: &Path) -> std::io::Result<()> {
+pub(crate) fn create_symlink(target_bytes: &[u8], link_path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;

@@ -50,11 +50,11 @@ noa push origin master
 **当前工作区快照**（客户端侧序列化为 `[noa export]` git 提交）——编辑后先 `noa snapshot create`
 再 push；直接 push 未快照的改动会发布旧快照。
 
-## noa-server 数据层
+## noa-server 上的原生远端
 
-在 noa-server 上以 `origin = manual` 注册的仓库没有 git 镜像，基于 git 的通道无法访问它们；其内容由
-服务端自己的读 API（`/api/v1/refs`、`/snapshots`、`/tree/{hash}`、`/blob/{hash}`）提供。本变更只新增
-**库**，不新增 CLI 命令；工作区 CLI（`remote add --noa`、`fetch`、`pull`）在堆叠的物化变更中。
+在 noa-server 上以 `origin = manual` 注册的仓库没有 git 镜像，因此基于 git 的 `clone` / `pull` /
+`push` 通道无法访问它们。用 `--noa` 添加的远端改为访问服务端自己的读 API
+（`/api/v1/refs`、`/snapshots`、`/tree/{hash}`、`/blob/{hash}`）：
 
 `libnoa::remote::pull_plan_from_server(root, server_base, token, repo, branch)` 把整个快照的 tree 与
 blob 拉进本地对象库，返回内存中的 `PullPlan`，**不写任何快照内容文件**（会初始化 `.noa/`，并可能创建/更新 `.gitignore`）；由物化器消费该计划。bearer 由
@@ -68,6 +68,22 @@ blob 拉进本地对象库，返回内存中的 `PullPlan`，**不写任何快�
 - 若快照记录的 `author` / `message` / `workspace` / `parents` 含 bearer，则**拒绝**并指出字段（fail-closed）。
 - 所有返回值都在模块边界被脱敏：快照自由文本、ref 名与 ref id。若计划的叶子路径含 bearer 则**拒绝**
   该计划（路径会被回显进文件系统错误，故不脱敏）。
+```bash
+noa remote add rsoc http://noa.example.com:3016/hed-rsoc-platform/master --noa
+NOA_SERVER_TOKEN=<bearer> noa fetch -r rsoc   # 列出服务端知道的全部 ref
+```
+
+两条命令都需要 bearer，从 `NOA_SERVER_TOKEN`（回退 `NOA_API_TOKEN`）读取；它绝不写入 `.noa/config`。
+
+- URL 形式为 `<server base>/<repo>/<branch>`：第一段路径是仓库，其后是分支（分支可含 `/`）。
+- `fetch` 列出服务端的 ref 并缩写其 id。引用名整名匹配；含控制字符、空/`.`/`..` 分量或超过
+  128 字节的 ref 会被**跳过并告警**，因此单个异常 ref 不会破坏整份列表。
+- 数据层还提供 `libnoa::remote::pull_plan_from_server`：把整个快照的 tree 与 blob 拉进本地对象库，
+  返回内存中的 `PullPlan`，**不写任何快照内容文件**（会初始化 `.noa/`，并可能创建/更新 `.gitignore`）。
+- 工作量有界：树嵌套 ≤256 层、活跃条目 ≤2^20、计入扩展量 ≤256 MiB（条目字节 + 待处理节点携带的
+  祖先链）、单次计划 ≤2^18 个 blob 与 8 GiB blob 字节；超限快速失败。
+- 若快照记录的 `author` / `message` / `workspace` / `parents` 含 bearer，则**拒绝**该记录（fail-closed）。
+- `noa fetch -r <remote>` 列出服务端 ref；`noa pull -r <remote>` 把快照物化进工作区（journal、路径安全、推进 head）。
 
 ## verify 与账本
 
