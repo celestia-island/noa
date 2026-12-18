@@ -20,6 +20,7 @@ use libnoa::{
 const TOKEN: &str = "test-bearer-integration";
 const REPO: &str = "hed-rsoc-platform";
 const BRANCH: &str = "master";
+const EMPTY_REPO: &str = "hed-empty-repo";
 const README: &[u8] = b"hello from the server\n";
 const MAIN: &[u8] = b"fn main() {}\n";
 
@@ -45,6 +46,25 @@ async fn post(client: &reqwest::Client, base: &str, path: &str, body: Value) -> 
     let text = resp.text().await.unwrap_or_default();
     assert!(status.is_success(), "POST {path} -> {status}: {text}");
     serde_json::from_str(&text).unwrap_or(Value::Null)
+}
+
+/// Serves the repo router on a loopback port with no seed data: the
+/// create-empty endpoint itself is the seed.
+async fn empty_server(dir: &Path) -> String {
+    let db = Arc::new(
+        redb::Database::builder()
+            .create(dir.join("server.redb"))
+            .unwrap(),
+    );
+    let state = AppState::new(db)
+        .with_api_token(TOKEN.to_string())
+        .with_rate_limit(1_000_000, 60);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        axum::serve(listener, router(state)).await.unwrap();
+    });
+    base
 }
 
 /// Serves the repo router on a loopback port and seeds one small tree
@@ -447,4 +467,79 @@ fn remote_contract_is_reachable_from_an_external_consumer() {
         bytes_written: 0,
     };
     assert_eq!(outcome.files_written, 0);
+}
+/// End to end over the real server: create-empty stages the repo row and
+/// the `noa_empty` ref in one transaction, the native read path pulls that
+/// ref into a fresh root, initialises the repository, writes zero files
+/// and sets both local heads to the sentinel.
+#[tokio::test]
+async fn pull_of_a_created_empty_repo_initialises_the_workspace() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let base = empty_server(tmp.path()).await;
+
+    // The create-empty call itself (HTTP): 201, then both surfaces visible.
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/api/v1/repos"))
+        .bearer_auth(TOKEN)
+        .json(&json!({
+            "name": EMPTY_REPO,
+            "description": "staged from the picker",
+            "initialize_empty": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    assert_eq!(status, 201, "create-empty -> {status}: {text}");
+    let created: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(created["name"], EMPTY_REPO);
+    assert_eq!(created["default_branch"], "master");
+    let refs: Value = client
+        .get(format!("{base}/api/v1/refs"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entries = refs.as_array().unwrap();
+    assert_eq!(entries.len(), 1, "exactly the initial ref: {refs}");
+    assert_eq!(entries[0]["name"], format!("{EMPTY_REPO}/{BRANCH}"));
+    assert_eq!(entries[0]["id"], "noa_empty");
+
+    // The native read path: pull the empty ref into a fresh root.
+    let root = tmp.path().join("workspace");
+    assert!(!root.exists());
+    let outcome = pull_from_server(&root, &base, TOKEN, EMPTY_REPO, BRANCH)
+        .await
+        .unwrap();
+    assert_eq!(outcome.snapshot_id, "noa_empty");
+    assert_eq!(outcome.ref_name, format!("{EMPTY_REPO}/{BRANCH}"));
+    assert_eq!(outcome.files_written, 0);
+    assert_eq!(outcome.bytes_written, 0);
+    let repo = Repository::open(&root).unwrap();
+    assert_eq!(
+        repo.ref_store()
+            .unwrap()
+            .get("HEAD")
+            .await
+            .unwrap()
+            .unwrap()
+            .0,
+        "noa_empty"
+    );
+    assert_eq!(
+        repo.workspace_manager()
+            .unwrap()
+            .get("default")
+            .await
+            .unwrap()
+            .unwrap()
+            .head
+            .0,
+        "noa_empty"
+    );
 }

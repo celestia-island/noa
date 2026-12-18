@@ -195,58 +195,12 @@ fn validate_object_hash_id(id: &str) -> Result<(), (StatusCode, Json<ApiError>)>
     Ok(())
 }
 
+// The single ref-name validator lives in server::ref_rules; both write
+// paths (push_refs here and repo create-empty) call it, so a ref one path
+// accepts can never be refused by the other.
 fn validate_ref_name(name: &str) -> Result<(), (StatusCode, Json<ApiError>)> {
-    if name.is_empty() || name.len() > 128 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ApiError {
-                error: "ref name must be 1-128 characters".to_string(),
-            }),
-        ));
-    }
-    if name.contains('\0') || name.contains('\n') || name.contains('\r') {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ApiError {
-                error: "ref name contains control characters".to_string(),
-            }),
-        ));
-    }
-    if name.starts_with('.') || name.starts_with('-') || name.ends_with('.') {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ApiError {
-                error: "ref name has invalid start/end character".to_string(),
-            }),
-        ));
-    }
-    if name.contains("..") || name.contains('~') || name.contains('^') || name.contains(':') {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ApiError {
-                error: "ref name contains forbidden sequences".to_string(),
-            }),
-        ));
-    }
-    for component in name.split('/') {
-        if component.is_empty() {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ApiError {
-                    error: "ref name contains empty component".to_string(),
-                }),
-            ));
-        }
-        if component == "." || component == ".." {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ApiError {
-                    error: "ref name contains '.' or '..' component".to_string(),
-                }),
-            ));
-        }
-    }
-    Ok(())
+    crate::server::ref_rules::validate_ref_name(name)
+        .map_err(|reason| (StatusCode::BAD_REQUEST, Json(ApiError { error: reason })))
 }
 
 pub async fn list_refs(

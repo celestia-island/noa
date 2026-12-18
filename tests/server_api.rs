@@ -8,6 +8,7 @@ use axum::{
 use tower::ServiceExt;
 
 use libnoa::server::{router, AppState};
+use serde_json::Value;
 
 const TEST_API_TOKEN: &str = "test-token-for-ci";
 
@@ -360,4 +361,258 @@ async fn test_rate_limit_per_ip_independent_buckets() {
     let req = make_request_with_connect_info(Method::GET, "/api/v1/refs", addr_b, None);
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+}
+
+// ---- create-empty (initialize_empty on POST /api/v1/repos) ----
+
+async fn body_json(resp: axum::response::Response) -> Value {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+}
+
+/// The create-empty mode: 201 with the repo metadata, and the initial ref
+/// `<name>/<branch>` = `noa_empty` is immediately listed by GET /api/v1/refs.
+#[tokio::test]
+async fn test_create_empty_returns_201_and_lists_the_noa_empty_ref() {
+    let (_tmp, app) = make_app().await;
+    let req = make_request(
+        Method::POST,
+        "/api/v1/repos",
+        Some(r#"{"name":"empty-repo","initialize_empty":true}"#.to_string()),
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let body = body_json(resp).await;
+    assert_eq!(body["name"], "empty-repo");
+    assert_eq!(body["default_branch"], "master");
+
+    let req = make_request(Method::GET, "/api/v1/refs", None);
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let refs = body_json(resp).await;
+    let entries = refs.as_array().unwrap();
+    assert_eq!(entries.len(), 1, "exactly the initial ref: {refs}");
+    assert_eq!(entries[0]["name"], "empty-repo/master");
+    assert_eq!(entries[0]["id"], "noa_empty");
+}
+
+/// Create-only: creating empty over an existing repo row is a conflict and
+/// the row metadata is untouched.
+#[tokio::test]
+async fn test_create_empty_conflicts_with_existing_repo_row() {
+    let (_tmp, app) = make_app().await;
+    // Legacy registration first (no flag).
+    let req = make_request(
+        Method::POST,
+        "/api/v1/repos",
+        Some(r#"{"name":"dup-row","description":"legacy"}"#.to_string()),
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let req = make_request(
+        Method::POST,
+        "/api/v1/repos",
+        Some(
+            r#"{"name":"dup-row","description":"should not land","initialize_empty":true}"#
+                .to_string(),
+        ),
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+    // The row is unchanged and no ref appeared.
+    let req = make_request(Method::GET, "/api/v1/repos/dup-row", None);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let body = body_json(resp).await;
+    assert_eq!(body["description"], "legacy");
+    let req = make_request(Method::GET, "/api/v1/refs", None);
+    let resp = app.oneshot(req).await.unwrap();
+    let refs = body_json(resp).await;
+    assert!(refs.as_array().unwrap().is_empty(), "no ref: {refs}");
+}
+
+/// Create-only: an existing initial ref (whatever its value) makes the
+/// create-empty call a conflict and the ref value survives byte-identical.
+#[tokio::test]
+async fn test_create_empty_conflicts_with_existing_ref() {
+    let (_tmp, app) = make_app().await;
+    let req = make_request(
+        Method::POST,
+        "/api/v1/refs",
+        Some(r#"{"name":"dup-ref/master","id":"noa_empty"}"#.to_string()),
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let req = make_request(
+        Method::POST,
+        "/api/v1/repos",
+        Some(r#"{"name":"dup-ref","initialize_empty":true}"#.to_string()),
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+    let req = make_request(Method::GET, "/api/v1/repos/dup-ref", None);
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+/// Legacy path: without the flag nothing creates or touches refs (the old
+/// metadata-only upsert is byte-compatible).
+#[tokio::test]
+async fn test_legacy_registration_does_not_create_refs() {
+    let (_tmp, app) = make_app().await;
+    let req = make_request(
+        Method::POST,
+        "/api/v1/repos",
+        Some(r#"{"name":"legacy-repo","default_branch":"trunk"}"#.to_string()),
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let req = make_request(Method::GET, "/api/v1/refs", None);
+    let resp = app.oneshot(req).await.unwrap();
+    let refs = body_json(resp).await;
+    assert!(
+        refs.as_array().unwrap().is_empty(),
+        "legacy registration must not create refs: {refs}"
+    );
+}
+
+/// Re-registering an empty-created repo WITHOUT the flag updates metadata
+/// only: the initial ref stays exactly as created.
+#[tokio::test]
+async fn test_legacy_upsert_keeps_the_created_empty_ref() {
+    let (_tmp, app) = make_app().await;
+    let req = make_request(
+        Method::POST,
+        "/api/v1/repos",
+        Some(r#"{"name":"kept","initialize_empty":true}"#.to_string()),
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let req = make_request(
+        Method::POST,
+        "/api/v1/repos",
+        Some(r#"{"name":"kept","description":"relabeled"}"#.to_string()),
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let req = make_request(Method::GET, "/api/v1/refs", None);
+    let resp = app.oneshot(req).await.unwrap();
+    let refs = body_json(resp).await;
+    let entries = refs.as_array().unwrap();
+    assert_eq!(entries.len(), 1, "the initial ref survives: {refs}");
+    assert_eq!(entries[0]["id"], "noa_empty");
+}
+
+/// Invalid payloads answer 400 and leave neither row nor ref.
+#[tokio::test]
+async fn test_create_empty_rejects_invalid_payloads() {
+    for body in [
+        r#"{"name":"Bad_Name","initialize_empty":true}"#,
+        r#"{"name":"ok-name","default_branch":"-lead","initialize_empty":true}"#,
+        r#"{"name":"ok-name","default_branch":"a~b","initialize_empty":true}"#,
+        r#"{"name":"ok-name","default_branch":"trail.","initialize_empty":true}"#,
+    ] {
+        let (_tmp, app) = make_app().await;
+        let req = make_request(Method::POST, "/api/v1/repos", Some(body.to_string()));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body: {body}");
+        let req = make_request(Method::GET, "/api/v1/refs", None);
+        let resp = app.oneshot(req).await.unwrap();
+        let refs = body_json(resp).await;
+        assert!(refs.as_array().unwrap().is_empty(), "no ref: {refs}");
+    }
+}
+/// Pin S1 (adv+seam) over HTTP: a branch whose composed ref name breaks
+/// the shared ref rules answers 400 and leaves neither row nor ref.
+#[tokio::test]
+async fn test_create_empty_rejects_invalid_composed_ref() {
+    for body in [
+        r#"{"name":"ok-name","default_branch":"a~b","initialize_empty":true}"#,
+        r#"{"name":"ok-name","default_branch":"a^b","initialize_empty":true}"#,
+        r#"{"name":"ok-name","default_branch":"a:b","initialize_empty":true}"#,
+        r#"{"name":".hidden","initialize_empty":true}"#,
+        r#"{"name":"ok-name","default_branch":"a//b","initialize_empty":true}"#,
+    ] {
+        let (_tmp, app) = make_app().await;
+        let req = make_request(Method::POST, "/api/v1/repos", Some(body.to_string()));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body: {body}");
+        let req = make_request(Method::GET, "/api/v1/refs", None);
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let refs = body_json(resp).await;
+        assert!(refs.as_array().unwrap().is_empty(), "no ref: {refs}");
+    }
+}
+
+/// Pin S2 (seam) over HTTP: deleting the repo removes its refs (verified
+/// through the storage surface the server itself reads), a prefix
+/// neighbour survives, and recreate-empty answers 201.
+#[tokio::test]
+async fn test_delete_repo_clears_refs_and_allows_recreate() {
+    let (tmp, app) = make_app().await;
+    // Create two empty repos: the victim and a prefix neighbour.
+    for name in ["repo", "repo-long"] {
+        let body = format!(r#"{{"name":"{name}","initialize_empty":true}}"#);
+        let req = make_request(Method::POST, "/api/v1/repos", Some(body));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED, "{name}");
+    }
+
+    // The delete-then-recreate lifecycle.
+    let req = make_request(Method::DELETE, "/api/v1/repos/repo", None);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let req = make_request(Method::GET, "/api/v1/refs", None);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let refs = body_json(resp).await;
+    let names: Vec<&str> = refs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["repo-long/master"],
+        "only the prefix neighbour remains: {names:?}"
+    );
+
+    // Recreate succeeds — the orphan-ref conflict is gone.
+    let req = make_request(
+        Method::POST,
+        "/api/v1/repos",
+        Some(r#"{"name":"repo","initialize_empty":true}"#.to_string()),
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // Sanity: the neighbour row is still resolvable.
+    let req = make_request(Method::GET, "/api/v1/repos/repo-long", None);
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = tmp;
+}
+
+/// Reserving the replica namespace is a client error on BOTH public repo
+/// registration modes, never a storage 500 and never a persisted row.
+#[tokio::test]
+async fn test_reserved_mirror_repo_is_400_on_both_registration_paths() {
+    let (_tmp, app) = make_app().await;
+    for body in [
+        r#"{"name":"mirror"}"#,
+        r#"{"name":"mirror","initialize_empty":true}"#,
+    ] {
+        let req = make_request(Method::POST, "/api/v1/repos", Some(body.to_string()));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body: {body}");
+    }
+    let req = make_request(Method::GET, "/api/v1/repos/mirror", None);
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }

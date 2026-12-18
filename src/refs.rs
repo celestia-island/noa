@@ -19,7 +19,7 @@ pub struct RedbRefStore {
     db: Arc<redb::Database>,
 }
 
-const REFS: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("refs");
+pub(crate) const REFS: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("refs");
 
 impl RedbRefStore {
     pub fn new(db: Arc<redb::Database>) -> Result<Self> {
