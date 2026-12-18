@@ -139,11 +139,16 @@ impl RepoRegistry {
         {
             anyhow::bail!("repo name must match ^[a-z0-9][a-z0-9-]{{0,63}}$");
         }
-        // `mirror/<job>/<branch>` is the replica store's reserved namespace.
-        // A manual repo with this name would make its delete prefix collide
-        // with every replica ref. Reject new rows at BOTH registration paths.
-        if name == "mirror" {
-            anyhow::bail!("repo name 'mirror' is reserved for mirror-job refs");
+        Ok(())
+    }
+
+    /// `mirror/<job>/<branch>` is the replica store's reserved namespace.
+    /// Manual repos cannot occupy it, but a mirror job named `mirror` MUST be
+    /// able to register its own metadata row with origin=`mirror`; rejecting
+    /// that origin after the job transaction commits would strand a ghost job.
+    fn validate_namespace(name: &str, origin: &str) -> Result<()> {
+        if name == "mirror" && origin != "mirror" {
+            anyhow::bail!("invalid repo name 'mirror': reserved for mirror-job refs");
         }
         Ok(())
     }
@@ -205,6 +210,7 @@ impl RepoRegistry {
         origin: &str,
     ) -> Result<RepoEntry> {
         Self::validate(name)?;
+        Self::validate_namespace(name, origin)?;
         Self::validate_description(description.as_deref())?;
         if let Some(b) = default_branch {
             // validate_payload re-checks the description (cheap) and the
@@ -328,7 +334,9 @@ impl RepoRegistry {
         // Owned so it can cross into spawn_blocking (the &str borrow
         // cannot outlive the method).
         let branch = default_branch.unwrap_or(DEFAULT_BRANCH).to_string();
-        if let Err(e) = Self::validate_payload(name, description.as_deref(), &branch) {
+        if let Err(e) = Self::validate_payload(name, description.as_deref(), &branch)
+            .and_then(|_| Self::validate_namespace(name, "manual"))
+        {
             return Err(CreateEmptyError::Invalid(e));
         }
         // The COMPOSED ref name must satisfy the same rules `push_refs`
@@ -1260,6 +1268,12 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+
+        // A mirror job with the same name remains valid: origin=mirror is the
+        // namespace owner, not a manual occupant. Job creation therefore does
+        // not commit a job and then fail its metadata registration.
+        let mirrored = reg.register("mirror", None, None, "mirror").await.unwrap();
+        assert_eq!(mirrored.name, "mirror");
     }
 
     /// Deleting a repo that never existed still answers false; the row was

@@ -598,3 +598,21 @@ async fn test_delete_repo_clears_refs_and_allows_recreate() {
     assert_eq!(resp.status(), StatusCode::OK);
     let _ = tmp;
 }
+
+/// Reserving the replica namespace is a client error on BOTH public repo
+/// registration modes, never a storage 500 and never a persisted row.
+#[tokio::test]
+async fn test_reserved_mirror_repo_is_400_on_both_registration_paths() {
+    let (_tmp, app) = make_app().await;
+    for body in [
+        r#"{"name":"mirror"}"#,
+        r#"{"name":"mirror","initialize_empty":true}"#,
+    ] {
+        let req = make_request(Method::POST, "/api/v1/repos", Some(body.to_string()));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body: {body}");
+    }
+    let req = make_request(Method::GET, "/api/v1/repos/mirror", None);
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
