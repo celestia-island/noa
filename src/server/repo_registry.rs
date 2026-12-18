@@ -23,8 +23,8 @@ use serde_json::json;
 
 use crate::error::Result;
 use crate::refs::REFS;
-use crate::server::ref_rules;
 use crate::server::handlers::AppState;
+use crate::server::ref_rules;
 use crate::snapshot::EMPTY_SNAPSHOT;
 
 const REPOS: TableDefinition<&str, &[u8]> = TableDefinition::new("repos");
@@ -1000,7 +1000,10 @@ mod tests {
             ("ok-name", "a..b"),
             ("ok-name", "a/b/"),
         ] {
-            let err = reg.create_empty(name, None, Some(branch)).await.unwrap_err();
+            let err = reg
+                .create_empty(name, None, Some(branch))
+                .await
+                .unwrap_err();
             assert!(
                 matches!(err, CreateEmptyError::Invalid(_)),
                 "expected Invalid for ({name:?}, {branch:?}), got {err}"
@@ -1041,7 +1044,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(entry.default_branch.len(), 120);
-        assert!(reg.get_ref(&format!("ok-name/{branch}")).await.unwrap().is_some());
+        assert!(reg
+            .get_ref(&format!("ok-name/{branch}"))
+            .await
+            .unwrap()
+            .is_some());
     }
 
     /// Pin S2 (seam): deleting a repo removes its row and ALL refs under
@@ -1063,7 +1070,10 @@ mod tests {
         assert!(ref_store.cas("repo/team/fix", None, &extra).await.unwrap());
         // Prefix neighbour that must NOT be touched.
         reg.create_empty("repo-long", None, None).await.unwrap();
-        assert!(ref_store.cas("unrelated/master", None, &extra).await.unwrap());
+        assert!(ref_store
+            .cas("unrelated/master", None, &extra)
+            .await
+            .unwrap());
 
         assert!(reg.delete("repo").await.unwrap());
 
@@ -1078,7 +1088,11 @@ mod tests {
             names.contains(&"repo-long/master") && names.contains(&"unrelated/master"),
             "prefix neighbours survive: {names:?}"
         );
-        assert_eq!(names.len(), 2, "exactly repo-long/master + unrelated/master");
+        assert_eq!(
+            names.len(),
+            2,
+            "exactly repo-long/master + unrelated/master"
+        );
 
         // Recreate succeeds: no orphan ref can conflict anymore.
         let again = reg.create_empty("repo", None, None).await.unwrap();
@@ -1093,7 +1107,7 @@ mod tests {
     /// never there, but the prefix sweep still reaps any orphaned refs the
     /// row-less state may carry (crash-recovery hygiene, same transaction).
     #[tokio::test]
-    async fn test_delete_of_missing_repo_touches_no_refs() {
+    async fn test_delete_of_missing_repo_reaps_orphan_refs() {
         let (_d, reg) = registry().await;
         let ref_store = crate::refs::RedbRefStore::new(Arc::clone(&reg.db)).unwrap();
         let extra = crate::snapshot::SnapshotId(
