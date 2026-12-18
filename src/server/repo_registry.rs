@@ -139,6 +139,12 @@ impl RepoRegistry {
         {
             anyhow::bail!("repo name must match ^[a-z0-9][a-z0-9-]{{0,63}}$");
         }
+        // `mirror/<job>/<branch>` is the replica store's reserved namespace.
+        // A manual repo with this name would make its delete prefix collide
+        // with every replica ref. Reject new rows at BOTH registration paths.
+        if name == "mirror" {
+            anyhow::bail!("repo name 'mirror' is reserved for mirror-job refs");
+        }
         Ok(())
     }
 
@@ -470,6 +476,9 @@ impl RepoRegistry {
     /// `<name>/` — with the separator — so `repo` never touches `repo-long`
     /// refs; unrelated refs are not iterated beyond the range scan and no
     /// failure path removes the row without the refs or vice versa.
+    /// `mirror` is reserved at registration; if a legacy row already exists,
+    /// its delete is deliberately ROW-ONLY because `mirror/<job>/<branch>`
+    /// belongs to the replica store and must never be swept here.
     /// Compatibility note: this changes legacy delete semantics (the old
     /// row-only delete left refs behind); orphan refs were not a supported
     /// operator path, so this is a lifecycle fix, not a data option.
@@ -491,8 +500,11 @@ impl RepoRegistry {
                 x
             };
             // Same transaction: the refs born with this repo die with it.
+            // The reserved legacy `mirror` row is the sole exception: its
+            // prefix is the replica namespace, not an owned manual-ref space.
             let prefix = format!("{name}/");
-            {
+            let mut staged_refs = 0usize;
+            if name != "mirror" {
                 let mut refs = txn.open_table(REFS)?;
                 let doomed: Vec<String> = refs
                     .range(prefix.as_str()..)?
@@ -502,6 +514,7 @@ impl RepoRegistry {
                     .into_iter()
                     .take_while(|key| key.starts_with(&prefix))
                     .collect();
+                staged_refs = doomed.len();
                 for key in &doomed {
                     refs.remove(key.as_str())?;
                 }
@@ -510,7 +523,7 @@ impl RepoRegistry {
                 // The transaction is dropped without commit: the row and all
                 // of its refs must remain visible together.
                 return Err(anyhow::anyhow!(
-                    "injected delete commit failure (test failpoint)"
+                    "injected delete commit failure (test failpoint): removed={removed}, refs={staged_refs}"
                 ));
             }
             txn.commit()?;
@@ -1157,7 +1170,9 @@ mod tests {
             .push("delete-ghost".to_string());
         let _disarm = DeleteDisarmOnDrop("delete-ghost".to_string());
         let err = reg.delete("delete-ghost").await.unwrap_err();
-        assert!(err.to_string().contains("injected delete commit failure"));
+        assert!(err
+            .to_string()
+            .contains("injected delete commit failure (test failpoint): removed=true, refs=2"));
         assert!(
             reg.get("delete-ghost").await.unwrap().is_some(),
             "the row must survive a failed delete commit"
@@ -1182,6 +1197,69 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    /// Arming one repo's delete failpoint must not abort another repo's
+    /// delete. A global-failpoint mutation fails at the survivor's unwrap.
+    #[tokio::test]
+    async fn test_delete_failpoint_arming_is_per_repo_not_global() {
+        let (_d, reg) = registry().await;
+        reg.create_empty("delete-survivor", None, None)
+            .await
+            .unwrap();
+        reg.create_empty("delete-armed", None, None).await.unwrap();
+        FAIL_DELETE_FOR
+            .lock()
+            .expect("delete failpoint mutex poisoned")
+            .push("delete-armed".to_string());
+        let _disarm = DeleteDisarmOnDrop("delete-armed".to_string());
+
+        assert!(reg.delete("delete-survivor").await.unwrap());
+        let err = reg.delete("delete-armed").await.unwrap_err();
+        assert!(err.to_string().contains("removed=true, refs=1"));
+        drop(_disarm);
+        assert!(reg.delete("delete-armed").await.unwrap());
+    }
+
+    /// The replica namespace cannot be registered as a manual repo. A legacy
+    /// row is removable, but its delete never sweeps replica (or ambiguous
+    /// legacy manual) refs. This is the fail-closed namespace collision pin.
+    #[tokio::test]
+    async fn test_mirror_namespace_is_reserved_and_legacy_delete_never_sweeps_refs() {
+        let (_d, reg) = registry().await;
+        assert!(reg.create_empty("mirror", None, None).await.is_err());
+        assert!(reg.register("mirror", None, None, "manual").await.is_err());
+
+        let legacy = RepoEntry {
+            name: "mirror".to_string(),
+            description: None,
+            default_branch: "master".to_string(),
+            origin: "manual".to_string(),
+            created_us: 1,
+        };
+        let bytes = rmp_serde::to_vec_named(&legacy).unwrap();
+        let txn = reg.db.begin_write().unwrap();
+        txn.open_table(REPOS)
+            .unwrap()
+            .insert("mirror", bytes.as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+        let ref_store = crate::refs::RedbRefStore::new(Arc::clone(&reg.db)).unwrap();
+        let id = crate::snapshot::SnapshotId("noa_empty".to_string());
+        assert!(ref_store.cas("mirror/master", None, &id).await.unwrap());
+        assert!(ref_store
+            .cas("mirror/job-a/master", None, &id)
+            .await
+            .unwrap());
+
+        assert!(reg.delete("mirror").await.unwrap());
+        assert!(reg.get("mirror").await.unwrap().is_none());
+        assert!(ref_store.get("mirror/master").await.unwrap().is_some());
+        assert!(ref_store
+            .get("mirror/job-a/master")
+            .await
+            .unwrap()
+            .is_some());
     }
 
     /// Deleting a repo that never existed still answers false; the row was
