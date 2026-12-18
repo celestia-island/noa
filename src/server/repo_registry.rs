@@ -23,6 +23,7 @@ use serde_json::json;
 
 use crate::error::Result;
 use crate::refs::REFS;
+use crate::server::ref_rules;
 use crate::server::handlers::AppState;
 use crate::snapshot::EMPTY_SNAPSHOT;
 
@@ -68,9 +69,12 @@ fn default_origin() -> String {
 pub(crate) enum CreateEmptyError {
     /// Payload failed validation (repo name or default branch).
     Invalid(anyhow::Error),
-    /// Create-only contract violated: the repo row OR the initial ref
-    /// already exists. Nothing was written.
-    Conflict,
+    /// Create-only contract violated: the repo row already exists.
+    /// Nothing was written.
+    ConflictRow,
+    /// Create-only contract violated: the initial ref already exists.
+    /// Nothing was written.
+    ConflictRef,
     /// redb / storage failure. The row+ref transaction was not committed,
     /// so neither the row nor the ref exists.
     Storage(anyhow::Error),
@@ -80,8 +84,11 @@ impl std::fmt::Display for CreateEmptyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CreateEmptyError::Invalid(e) => write!(f, "{e}"),
-            CreateEmptyError::Conflict => {
-                write!(f, "conflict: the repo or its initial ref already exists")
+            CreateEmptyError::ConflictRow => {
+                write!(f, "conflict: the repo already exists")
+            }
+            CreateEmptyError::ConflictRef => {
+                write!(f, "conflict: the initial ref already exists")
             }
             CreateEmptyError::Storage(e) => write!(f, "{e:#}"),
         }
@@ -312,7 +319,14 @@ impl RepoRegistry {
         if let Err(e) = Self::validate_payload(name, description.as_deref(), &branch) {
             return Err(CreateEmptyError::Invalid(e));
         }
+        // The COMPOSED ref name must satisfy the same rules `push_refs`
+        // enforces (the shared server::ref_rules validator): a ref the
+        // server stores but the native read path refuses, or that a later
+        // push would 400 on, is a dead end for the client.
         let ref_name = format!("{name}/{branch}");
+        if let Err(reason) = ref_rules::validate_ref_name(&ref_name) {
+            return Err(CreateEmptyError::Invalid(anyhow::anyhow!(reason)));
+        }
         let db = Arc::clone(&self.db);
         let name = name.to_string();
         let description = description.clone();
@@ -340,16 +354,21 @@ impl RepoRegistry {
                 let mut refs = txn
                     .open_table(REFS)
                     .map_err(|e| CreateEmptyError::Storage(e.into()))?;
-                let conflict = repos
+                let row_exists = repos
                     .get(name.as_str())
                     .map_err(|e| CreateEmptyError::Storage(e.into()))?
-                    .is_some()
-                    || refs
-                        .get(ref_name.as_str())
-                        .map_err(|e| CreateEmptyError::Storage(e.into()))?
-                        .is_some();
+                    .is_some();
+                let ref_exists = refs
+                    .get(ref_name.as_str())
+                    .map_err(|e| CreateEmptyError::Storage(e.into()))?
+                    .is_some();
+                let conflict = row_exists || ref_exists;
                 if conflict {
-                    return Err(CreateEmptyError::Conflict);
+                    return Err(if row_exists {
+                        CreateEmptyError::ConflictRow
+                    } else {
+                        CreateEmptyError::ConflictRef
+                    });
                 }
                 let created_us = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -437,6 +456,17 @@ impl RepoRegistry {
         .await?
     }
 
+    /// Deletes the catalog row AND every ref under the exact `<name>/`
+    /// prefix in ONE redb write transaction (S2 closeout: a row-only
+    /// delete used to leave `<name>/<branch>` refs orphaned, which made a
+    /// recreate via create-empty conflict forever, and there is no HTTP
+    /// ref-delete an operator could use to clean up). The prefix is
+    /// `<name>/` — with the separator — so `repo` never touches `repo-long`
+    /// refs; unrelated refs are not iterated beyond the range scan and no
+    /// failure path removes the row without the refs or vice versa.
+    /// Compatibility note: this changes legacy delete semantics (the old
+    /// row-only delete left refs behind); orphan refs were not a supported
+    /// operator path, so this is a lifecycle fix, not a data option.
     pub async fn delete(&self, name: &str) -> Result<bool> {
         let db = Arc::clone(&self.db);
         let name = name.to_string();
@@ -447,6 +477,22 @@ impl RepoRegistry {
                 let x = table.remove(name.as_str())?.is_some();
                 x
             };
+            // Same transaction: the refs born with this repo die with it.
+            let prefix = format!("{name}/");
+            {
+                let mut refs = txn.open_table(REFS)?;
+                let doomed: Vec<String> = refs
+                    .range(prefix.as_str()..)?
+                    .map(|entry| entry.map(|(k, _)| k.value().to_string()))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let doomed: Vec<String> = doomed
+                    .into_iter()
+                    .take_while(|key| key.starts_with(&prefix))
+                    .collect();
+                for key in &doomed {
+                    refs.remove(key.as_str())?;
+                }
+            }
             txn.commit()?;
             Ok(removed)
         })
@@ -563,7 +609,9 @@ pub async fn register_repo(
 fn map_create_empty_error(e: CreateEmptyError) -> Response {
     match &e {
         CreateEmptyError::Invalid(_) => json_err(StatusCode::BAD_REQUEST, &e.to_string()),
-        CreateEmptyError::Conflict => json_err(StatusCode::CONFLICT, &e.to_string()),
+        CreateEmptyError::ConflictRow | CreateEmptyError::ConflictRef => {
+            json_err(StatusCode::CONFLICT, &e.to_string())
+        }
         CreateEmptyError::Storage(_) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
@@ -762,7 +810,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, CreateEmptyError::Conflict),
+            matches!(err, CreateEmptyError::ConflictRow),
             "expected Conflict, got {err}"
         );
         let after = reg.get("dup").await.unwrap().unwrap();
@@ -791,7 +839,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, CreateEmptyError::Conflict),
+            matches!(err, CreateEmptyError::ConflictRef),
             "expected Conflict, got {err}"
         );
         assert_eq!(ref_store.get("dup/master").await.unwrap().unwrap(), real);
@@ -820,7 +868,10 @@ mod tests {
             (Err(e1), Err(e2)) => panic!("both create-empty calls failed: {e1} / {e2}"),
         };
         assert!(
-            matches!(err, CreateEmptyError::Conflict),
+            matches!(
+                err,
+                CreateEmptyError::ConflictRow | CreateEmptyError::ConflictRef
+            ),
             "expected Conflict, got {err}"
         );
         let row = reg.get("race").await.unwrap().unwrap();
@@ -857,19 +908,22 @@ mod tests {
         FAIL_CREATE_EMPTY_FOR
             .lock()
             .expect("failpoint mutex poisoned")
-            .push("ghost".to_string());
-        let _disarm = DisarmOnDrop("ghost".to_string());
-        let err = reg.create_empty("ghost", None, None).await.unwrap_err();
+            .push("ghost-pin5".to_string());
+        let _disarm = DisarmOnDrop("ghost-pin5".to_string());
+        let err = reg
+            .create_empty("ghost-pin5", None, None)
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, CreateEmptyError::Storage(_)),
             "expected Storage, got {err}"
         );
         assert!(
-            reg.get("ghost").await.unwrap().is_none(),
+            reg.get("ghost-pin5").await.unwrap().is_none(),
             "no repo row may survive a failed commit"
         );
         assert!(
-            reg.get_ref("ghost/master").await.unwrap().is_none(),
+            reg.get_ref("ghost-pin5/master").await.unwrap().is_none(),
             "no ref may survive a failed commit"
         );
     }
@@ -883,8 +937,8 @@ mod tests {
         FAIL_CREATE_EMPTY_FOR
             .lock()
             .expect("failpoint mutex poisoned")
-            .push("ghost".to_string());
-        drop(DisarmOnDrop("ghost".to_string()));
+            .push("ghost-disarm".to_string());
+        drop(DisarmOnDrop("ghost-disarm".to_string()));
         let entry = reg.create_empty("ghost", None, None).await.unwrap();
         assert_eq!(entry.name, "ghost");
         assert!(reg.get("ghost").await.unwrap().is_some());
@@ -902,6 +956,11 @@ mod tests {
             ("ok-name", "-lead"),
             ("ok-name", "a..b"),
             ("ok-name", "has space"),
+            ("ok-name", "a~b"),
+            ("ok-name", "a^b"),
+            ("ok-name", "a:b"),
+            ("ok-name", "trail."),
+            ("ok-name", "a//b"),
         ] {
             let err = reg
                 .create_empty(name, None, Some(branch))
@@ -923,5 +982,179 @@ mod tests {
                 "no row may be left for {name:?}"
             );
         }
+    }
+    /// Pin S1 (adv+seam): a branch whose COMPOSED ref name breaks the
+    /// shared ref rules is refused before any storage is touched — a ref
+    /// the server would store but the native read path refuses (`~`) or a
+    /// later push_refs would 400 is a dead end for the client.
+    #[tokio::test]
+    async fn test_create_empty_refuses_invalid_composed_ref_names() {
+        let (_d, reg) = registry().await;
+        for (name, branch) in [
+            ("ok-name", "a~b"),
+            ("ok-name", "a^b"),
+            ("ok-name", "a:b"),
+            (".hidden", "master"),
+            ("ok-name", "a//b"),
+            ("ok-name", "a."),
+            ("ok-name", "a..b"),
+            ("ok-name", "a/b/"),
+        ] {
+            let err = reg.create_empty(name, None, Some(branch)).await.unwrap_err();
+            assert!(
+                matches!(err, CreateEmptyError::Invalid(_)),
+                "expected Invalid for ({name:?}, {branch:?}), got {err}"
+            );
+        }
+        // A 121-byte branch composed with the repo prefix (7 + 1 + 121 =
+        // 129) exceeds the 128-byte ref limit only as a whole — the branch
+        // alone never trips the registry rules.
+        let long_branch = "b".repeat(121);
+        assert_eq!(long_branch.len(), 121);
+        assert_eq!("ok-name".len() + 1 + long_branch.len(), 129);
+        let err = reg
+            .create_empty("ok-name", None, Some(&long_branch))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CreateEmptyError::Invalid(_)),
+            "7 + 1 + 121 = 129 exceeds the 128-byte ref cap: got {err}"
+        );
+        let ref_store = crate::refs::RedbRefStore::new(Arc::clone(&reg.db)).unwrap();
+        assert!(
+            ref_store.list().await.unwrap().is_empty(),
+            "no ref may be left by any refused create"
+        );
+        assert!(reg.get("ok-name").await.unwrap().is_none());
+    }
+
+    /// The mirror of the S1 pin: a long branch that stays within the
+    /// composed 128-byte limit is accepted (the 128 rule applies to the
+    /// whole ref, not to the branch alone).
+    #[tokio::test]
+    async fn test_create_empty_accepts_composed_ref_at_the_limit() {
+        let (_d, reg) = registry().await;
+        // repo(7) + / (1) + branch(120) = 128 exactly.
+        let branch = "b".repeat(120);
+        let entry = reg
+            .create_empty("ok-name", None, Some(&branch))
+            .await
+            .unwrap();
+        assert_eq!(entry.default_branch.len(), 120);
+        assert!(reg.get_ref(&format!("ok-name/{branch}")).await.unwrap().is_some());
+    }
+
+    /// Pin S2 (seam): deleting a repo removes its row and ALL refs under
+    /// the exact `<name>/` prefix in one transaction; unrelated repos and
+    /// prefix-neighbours (`repo` vs `repo-long`) are untouched, and a
+    /// recreate via create-empty succeeds afterwards.
+    #[tokio::test]
+    async fn test_delete_removes_repo_refs_and_allows_recreate() {
+        let (_d, reg) = registry().await;
+        let ref_store = crate::refs::RedbRefStore::new(Arc::clone(&reg.db)).unwrap();
+
+        reg.create_empty("repo", None, None).await.unwrap();
+        // Additional refs under the same repo prefix (not created by
+        // create-empty; written directly like push_refs would).
+        let extra = crate::snapshot::SnapshotId(
+            "noa_deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string(),
+        );
+        assert!(ref_store.cas("repo/feature", None, &extra).await.unwrap());
+        assert!(ref_store.cas("repo/team/fix", None, &extra).await.unwrap());
+        // Prefix neighbour that must NOT be touched.
+        reg.create_empty("repo-long", None, None).await.unwrap();
+        assert!(ref_store.cas("unrelated/master", None, &extra).await.unwrap());
+
+        assert!(reg.delete("repo").await.unwrap());
+
+        assert!(reg.get("repo").await.unwrap().is_none());
+        let left = ref_store.list().await.unwrap();
+        let names: Vec<&str> = left.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(
+            !names.iter().any(|n| n.starts_with("repo/")),
+            "repo refs must be gone, left: {names:?}"
+        );
+        assert!(
+            names.contains(&"repo-long/master") && names.contains(&"unrelated/master"),
+            "prefix neighbours survive: {names:?}"
+        );
+        assert_eq!(names.len(), 2, "exactly repo-long/master + unrelated/master");
+
+        // Recreate succeeds: no orphan ref can conflict anymore.
+        let again = reg.create_empty("repo", None, None).await.unwrap();
+        assert_eq!(again.name, "repo");
+        assert_eq!(
+            reg.get_ref("repo/master").await.unwrap().unwrap().0,
+            crate::snapshot::EMPTY_SNAPSHOT
+        );
+    }
+
+    /// Deleting a repo that never existed still answers false; the row was
+    /// never there, but the prefix sweep still reaps any orphaned refs the
+    /// row-less state may carry (crash-recovery hygiene, same transaction).
+    #[tokio::test]
+    async fn test_delete_of_missing_repo_touches_no_refs() {
+        let (_d, reg) = registry().await;
+        let ref_store = crate::refs::RedbRefStore::new(Arc::clone(&reg.db)).unwrap();
+        let extra = crate::snapshot::SnapshotId(
+            "noa_deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string(),
+        );
+        assert!(ref_store.cas("repo/master", None, &extra).await.unwrap());
+        assert!(!reg.delete("repo").await.unwrap());
+        // No row existed, so nothing was "deleted", but the orphaned ref is
+        // reaped anyway — recreate via create-empty then succeeds.
+        assert!(ref_store.get("repo/master").await.unwrap().is_none());
+        let entry = reg.create_empty("repo", None, None).await.unwrap();
+        assert_eq!(entry.name, "repo");
+    }
+    /// Negative control for the pin-5 failpoint (MUT10): arming the
+    /// failpoint for `other-repo` must NOT affect `ghost` — under a global
+    /// (non-keyed) failpoint mutation this test fails because ghost would
+    /// also be aborted. Per-key arming is what makes the pin-5 redness
+    /// attributable to the exact repo under test.
+    #[tokio::test]
+    async fn test_failpoint_arming_is_per_repo_not_global() {
+        let (_d, reg) = registry().await;
+        FAIL_CREATE_EMPTY_FOR
+            .lock()
+            .expect("failpoint mutex poisoned")
+            .push("other-repo".to_string());
+        let _disarm = DisarmOnDrop("other-repo".to_string());
+        // A different repo sails through.
+        let entry = reg.create_empty("ghost", None, None).await.unwrap();
+        assert_eq!(entry.name, "ghost");
+        assert!(reg.get("ghost").await.unwrap().is_some());
+        assert!(reg.get_ref("ghost/master").await.unwrap().is_some());
+        // The armed repo itself still fails (the arming is real).
+        let err = reg
+            .create_empty("other-repo", None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CreateEmptyError::Storage(_)),
+            "the armed key must still fail: got {err}"
+        );
+    }
+
+    /// Negative control for the concurrent create: an armed (failing)
+    /// other-repo does not disturb a concurrent create of an unarmed repo.
+    #[tokio::test]
+    async fn test_failpoint_arming_leaves_concurrent_creates_unaffected() {
+        let (_d, reg) = registry().await;
+        FAIL_CREATE_EMPTY_FOR
+            .lock()
+            .expect("failpoint mutex poisoned")
+            .push("doomed".to_string());
+        let _disarm = DisarmOnDrop("doomed".to_string());
+        let (r1, r2) = tokio::join!(
+            reg.create_empty("survivor", None, None),
+            reg.create_empty("doomed", None, None),
+        );
+        let entry = r1.expect("unarmed repo must succeed");
+        assert_eq!(entry.name, "survivor");
+        assert!(
+            matches!(r2, Err(CreateEmptyError::Storage(_))),
+            "the armed repo must fail",
+        );
     }
 }

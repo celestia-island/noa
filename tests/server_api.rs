@@ -514,6 +514,8 @@ async fn test_create_empty_rejects_invalid_payloads() {
     for body in [
         r#"{"name":"Bad_Name","initialize_empty":true}"#,
         r#"{"name":"ok-name","default_branch":"-lead","initialize_empty":true}"#,
+        r#"{"name":"ok-name","default_branch":"a~b","initialize_empty":true}"#,
+        r#"{"name":"ok-name","default_branch":"trail.","initialize_empty":true}"#,
     ] {
         let (_tmp, app) = make_app().await;
         let req = make_request(Method::POST, "/api/v1/repos", Some(body.to_string()));
@@ -524,4 +526,75 @@ async fn test_create_empty_rejects_invalid_payloads() {
         let refs = body_json(resp).await;
         assert!(refs.as_array().unwrap().is_empty(), "no ref: {refs}");
     }
+}
+/// Pin S1 (adv+seam) over HTTP: a branch whose composed ref name breaks
+/// the shared ref rules answers 400 and leaves neither row nor ref.
+#[tokio::test]
+async fn test_create_empty_rejects_invalid_composed_ref() {
+    for body in [
+        r#"{"name":"ok-name","default_branch":"a~b","initialize_empty":true}"#,
+        r#"{"name":"ok-name","default_branch":"a^b","initialize_empty":true}"#,
+        r#"{"name":"ok-name","default_branch":"a:b","initialize_empty":true}"#,
+        r#"{"name":".hidden","initialize_empty":true}"#,
+        r#"{"name":"ok-name","default_branch":"a//b","initialize_empty":true}"#,
+    ] {
+        let (_tmp, app) = make_app().await;
+        let req = make_request(Method::POST, "/api/v1/repos", Some(body.to_string()));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body: {body}");
+        let req = make_request(Method::GET, "/api/v1/refs", None);
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let refs = body_json(resp).await;
+        assert!(refs.as_array().unwrap().is_empty(), "no ref: {refs}");
+    }
+}
+
+/// Pin S2 (seam) over HTTP: deleting the repo removes its refs (verified
+/// through the storage surface the server itself reads), a prefix
+/// neighbour survives, and recreate-empty answers 201.
+#[tokio::test]
+async fn test_delete_repo_clears_refs_and_allows_recreate() {
+    let (tmp, app) = make_app().await;
+    // Create two empty repos: the victim and a prefix neighbour.
+    for name in ["repo", "repo-long"] {
+        let body = format!(r#"{{"name":"{name}","initialize_empty":true}}"#);
+        let req = make_request(Method::POST, "/api/v1/repos", Some(body));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED, "{name}");
+    }
+
+    // The delete-then-recreate lifecycle.
+    let req = make_request(Method::DELETE, "/api/v1/repos/repo", None);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let req = make_request(Method::GET, "/api/v1/refs", None);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let refs = body_json(resp).await;
+    let names: Vec<&str> = refs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["repo-long/master"],
+        "only the prefix neighbour remains: {names:?}"
+    );
+
+    // Recreate succeeds — the orphan-ref conflict is gone.
+    let req = make_request(
+        Method::POST,
+        "/api/v1/repos",
+        Some(r#"{"name":"repo","initialize_empty":true}"#.to_string()),
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // Sanity: the neighbour row is still resolvable.
+    let req = make_request(Method::GET, "/api/v1/repos/repo-long", None);
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = tmp;
 }
