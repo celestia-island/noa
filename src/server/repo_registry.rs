@@ -104,6 +104,12 @@ impl std::fmt::Display for CreateEmptyError {
 // constructors — mirrors the Mutex<Vec<_>> shape of the remote failpoints.
 static FAIL_CREATE_EMPTY_FOR: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// Delete counterpart of the create commit failpoint: when armed for a repo,
+/// abort after the row/ref removals were prepared but BEFORE their one
+/// transaction commits. Production builds never arm or evaluate the set.
+#[cfg(test)]
+static FAIL_DELETE_FOR: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 #[derive(Clone)]
 pub struct RepoRegistry {
     db: Arc<redb::Database>,
@@ -470,6 +476,13 @@ impl RepoRegistry {
     pub async fn delete(&self, name: &str) -> Result<bool> {
         let db = Arc::clone(&self.db);
         let name = name.to_string();
+        #[cfg(test)]
+        let fail_commit = FAIL_DELETE_FOR
+            .lock()
+            .expect("delete failpoint mutex poisoned")
+            .contains(&name);
+        #[cfg(not(test))]
+        let fail_commit = false;
         tokio::task::spawn_blocking(move || {
             let txn = db.begin_write()?;
             let removed = {
@@ -492,6 +505,13 @@ impl RepoRegistry {
                 for key in &doomed {
                     refs.remove(key.as_str())?;
                 }
+            }
+            if fail_commit {
+                // The transaction is dropped without commit: the row and all
+                // of its refs must remain visible together.
+                return Err(anyhow::anyhow!(
+                    "injected delete commit failure (test failpoint)"
+                ));
             }
             txn.commit()?;
             Ok(removed)
@@ -759,6 +779,17 @@ mod tests {
             FAIL_CREATE_EMPTY_FOR
                 .lock()
                 .expect("failpoint mutex poisoned")
+                .retain(|s| s != &self.0);
+        }
+    }
+
+    struct DeleteDisarmOnDrop(String);
+
+    impl Drop for DeleteDisarmOnDrop {
+        fn drop(&mut self) {
+            FAIL_DELETE_FOR
+                .lock()
+                .expect("delete failpoint mutex poisoned")
                 .retain(|s| s != &self.0);
         }
     }
@@ -1101,6 +1132,56 @@ mod tests {
             reg.get_ref("repo/master").await.unwrap().unwrap().0,
             crate::snapshot::EMPTY_SNAPSHOT
         );
+    }
+
+    /// A failure at the delete commit boundary must leave BOTH the row and
+    /// every ref untouched. If the implementation is mutated into two
+    /// transactions (row commit first, ref sweep second), this injected
+    /// failure exposes the row-only intermediate state and the pin goes RED.
+    #[tokio::test]
+    async fn test_delete_commit_failure_leaves_row_and_refs() {
+        let (_d, reg) = registry().await;
+        let ref_store = crate::refs::RedbRefStore::new(Arc::clone(&reg.db)).unwrap();
+        reg.create_empty("delete-ghost", None, None).await.unwrap();
+        let extra = crate::snapshot::SnapshotId(
+            "noa_deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string(),
+        );
+        assert!(ref_store
+            .cas("delete-ghost/feature", None, &extra)
+            .await
+            .unwrap());
+
+        FAIL_DELETE_FOR
+            .lock()
+            .expect("delete failpoint mutex poisoned")
+            .push("delete-ghost".to_string());
+        let _disarm = DeleteDisarmOnDrop("delete-ghost".to_string());
+        let err = reg.delete("delete-ghost").await.unwrap_err();
+        assert!(err.to_string().contains("injected delete commit failure"));
+        assert!(
+            reg.get("delete-ghost").await.unwrap().is_some(),
+            "the row must survive a failed delete commit"
+        );
+        for name in ["delete-ghost/master", "delete-ghost/feature"] {
+            assert!(
+                ref_store.get(name).await.unwrap().is_some(),
+                "{name} must survive the same aborted commit"
+            );
+        }
+
+        drop(_disarm);
+        assert!(reg.delete("delete-ghost").await.unwrap());
+        assert!(reg.get("delete-ghost").await.unwrap().is_none());
+        assert!(ref_store
+            .get("delete-ghost/master")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(ref_store
+            .get("delete-ghost/feature")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     /// Deleting a repo that never existed still answers false; the row was
