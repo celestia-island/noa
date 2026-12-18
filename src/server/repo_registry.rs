@@ -22,7 +22,9 @@ use axum::{
 use serde_json::json;
 
 use crate::error::Result;
+use crate::refs::REFS;
 use crate::server::handlers::AppState;
+use crate::snapshot::EMPTY_SNAPSHOT;
 
 const REPOS: TableDefinition<&str, &[u8]> = TableDefinition::new("repos");
 
@@ -50,13 +52,50 @@ fn default_branch() -> String {
     default_branch_value()
 }
 
+const DEFAULT_BRANCH: &str = "master";
+
 fn default_branch_value() -> String {
-    "master".to_string()
+    DEFAULT_BRANCH.to_string()
 }
 
 fn default_origin() -> String {
     "manual".to_string()
 }
+
+/// Failure modes of RepoRegistry::create_empty, kept apart so the HTTP
+/// layer can map them to 400 / 409 / 500 without string matching.
+#[derive(Debug)]
+pub(crate) enum CreateEmptyError {
+    /// Payload failed validation (repo name or default branch).
+    Invalid(anyhow::Error),
+    /// Create-only contract violated: the repo row OR the initial ref
+    /// already exists. Nothing was written.
+    Conflict,
+    /// redb / storage failure. The row+ref transaction was not committed,
+    /// so neither the row nor the ref exists.
+    Storage(anyhow::Error),
+}
+
+impl std::fmt::Display for CreateEmptyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CreateEmptyError::Invalid(e) => write!(f, "{e}"),
+            CreateEmptyError::Conflict => {
+                write!(f, "conflict: the repo or its initial ref already exists")
+            }
+            CreateEmptyError::Storage(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+/// Test-only failpoint keyed by repo name (per-test arming, mirroring
+/// FAIL_RESTORE_FOR / FAIL_HEAD_CAS_FOR in src/remote/noa_server.rs): when
+/// armed for a repo, create_empty aborts right before committing the
+/// row+ref transaction, simulating a storage failure at the commit boundary.
+#[cfg(test)]
+// Vec (not HashSet): HashSet::new is not const, and statics need const
+// constructors — mirrors the Mutex<Vec<_>> shape of the remote failpoints.
+static FAIL_CREATE_EMPTY_FOR: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 #[derive(Clone)]
 pub struct RepoRegistry {
@@ -106,6 +145,12 @@ impl RepoRegistry {
     fn validate_payload(name: &str, description: Option<&str>, default_branch: &str) -> Result<()> {
         Self::validate(name)?;
         Self::validate_description(description)?;
+        Self::validate_default_branch(default_branch)
+    }
+
+    /// Branch shape: git ref rules (informational field) — no control
+    /// chars, no leading dash, no "..", no spaces.
+    fn validate_default_branch(default_branch: &str) -> Result<()> {
         // Branch shape: git ref rules (informational field) — no control
         // chars, no leading dash, no "..", no spaces.
         if default_branch.is_empty()
@@ -199,6 +244,169 @@ impl RepoRegistry {
         .await?
     }
 
+    /// Reads one ref from the shared REFS table. A crate-local helper so
+    /// callers that drive redb directly (notably the create-empty flow)
+    /// do not re-implement ref access or drift from the ref-name storage
+    /// format ("refs" table, key = ref name, value = snapshot id string).
+    // Test-only convenience: production callers go through the RefStore
+    // trait or the HTTP surface; this exists so crate tests can pin the
+    // ref table through the registry that wrote it.
+    #[cfg(test)]
+    pub(crate) async fn get_ref(
+        &self,
+        ref_name: &str,
+    ) -> Result<Option<crate::snapshot::SnapshotId>> {
+        let db = Arc::clone(&self.db);
+        let ref_name = ref_name.to_string();
+        tokio::task::spawn_blocking(move || {
+            let txn = db.begin_read()?;
+            // No refs table yet = no refs written yet (create_empty auto-
+            // creates it inside its write txn); absence is not an error,
+            // matching run_registry::list.
+            let table = match txn.open_table(REFS) {
+                Ok(t) => t,
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            match table.get(ref_name.as_str())? {
+                Some(guard) => Ok(Some(crate::snapshot::SnapshotId(String::from_utf8(
+                    guard.value().to_vec(),
+                )?))),
+                None => Ok(None),
+            }
+        })
+        .await?
+    }
+
+    /// Create-only registration of an empty repo: inserts the catalog row
+    /// AND the initial ref `<name>/<default_branch>` pointing at the
+    /// `noa_empty` sentinel in ONE redb write transaction, so concurrent
+    /// creations can neither double-create nor leave "row without ref" or
+    /// "ref without row" behind.
+    ///
+    /// `noa_empty` is a real, usable empty head: the native read path
+    /// short-circuits it into a freshly initialised local workspace with
+    /// zero files written, and the server accepts pushes onto it without a
+    /// snapshot record. It is NOT a promise of cloud content sync — there
+    /// is no upstream to sync from; the ref is the server-side source of
+    /// truth for the empty branch.
+    ///
+    /// Create-only: an existing repo row OR an existing initial ref is a
+    /// conflict — neither metadata (origin, created_us, description,
+    /// default_branch) nor an existing ref value is ever overwritten.
+    /// Validation reuses the same rules as register (repo name regex,
+    /// branch shape); an absent branch defaults to "master".
+    // pub(crate): the error type is crate-internal and the only caller is
+    // the register_repo handler in this module.
+    pub(crate) async fn create_empty(
+        &self,
+        name: &str,
+        description: Option<String>,
+        default_branch: Option<&str>,
+    ) -> std::result::Result<RepoEntry, CreateEmptyError> {
+        // Validate BEFORE touching storage; the branch participates in the
+        // ref name, so an invalid one must never reach the transaction.
+        // Owned so it can cross into spawn_blocking (the &str borrow
+        // cannot outlive the method).
+        let branch = default_branch.unwrap_or(DEFAULT_BRANCH).to_string();
+        if let Err(e) = Self::validate_payload(name, description.as_deref(), &branch) {
+            return Err(CreateEmptyError::Invalid(e));
+        }
+        let ref_name = format!("{name}/{branch}");
+        let db = Arc::clone(&self.db);
+        let name = name.to_string();
+        let description = description.clone();
+        #[cfg(test)]
+        let fail_commit = FAIL_CREATE_EMPTY_FOR
+            .lock()
+            .expect("failpoint mutex poisoned")
+            .contains(&name);
+        #[cfg(not(test))]
+        let fail_commit = false;
+        let joined = tokio::task::spawn_blocking(move || {
+            // One write transaction over both tables: the repo catalog row
+            // and the initial ref are born (or refused) together.
+            let txn = match db.begin_write() {
+                Ok(t) => t,
+                Err(e) => return Err(CreateEmptyError::Storage(e.into())),
+            };
+            // The closure carries CreateEmptyError directly: storage faults
+            // are wrapped as Storage, the refusal arm returns Conflict
+            // verbatim (no anyhow round-trip, no downcast).
+            let outcome = (|| -> std::result::Result<RepoEntry, CreateEmptyError> {
+                let mut repos = txn
+                    .open_table(REPOS)
+                    .map_err(|e| CreateEmptyError::Storage(e.into()))?;
+                let mut refs = txn
+                    .open_table(REFS)
+                    .map_err(|e| CreateEmptyError::Storage(e.into()))?;
+                let conflict = repos
+                    .get(name.as_str())
+                    .map_err(|e| CreateEmptyError::Storage(e.into()))?
+                    .is_some()
+                    || refs
+                        .get(ref_name.as_str())
+                        .map_err(|e| CreateEmptyError::Storage(e.into()))?
+                        .is_some();
+                if conflict {
+                    return Err(CreateEmptyError::Conflict);
+                }
+                let created_us = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_micros() as i64;
+                let entry = RepoEntry {
+                    name: name.clone(),
+                    description,
+                    default_branch: branch.clone(),
+                    origin: "manual".to_string(),
+                    created_us,
+                };
+                let data = rmp_serde::to_vec_named(&entry)
+                    .map_err(|e| CreateEmptyError::Storage(e.into()))?;
+                refs.insert(ref_name.as_str(), EMPTY_SNAPSHOT.as_bytes())
+                    .map_err(|e| CreateEmptyError::Storage(e.into()))?;
+                repos
+                    .insert(name.as_str(), data.as_slice())
+                    .map_err(|e| CreateEmptyError::Storage(e.into()))?;
+                Ok(entry)
+            })();
+            match outcome {
+                Ok(entry) => {
+                    if fail_commit {
+                        // Test failpoint: drop the txn without committing;
+                        // nothing is durable and the txn is aborted.
+                        return Err(CreateEmptyError::Storage(anyhow::anyhow!(
+                            "injected create-empty commit failure (test failpoint)",
+                        )));
+                    }
+                    match txn.commit() {
+                        Ok(()) => Ok(entry),
+                        // redb aborts the txn on a failed commit: the row
+                        // and the ref were never made visible together.
+                        Err(e) => Err(CreateEmptyError::Storage(e.into())),
+                    }
+                }
+                Err(e) => {
+                    // The txn is dropped uncommitted here (redb aborts it),
+                    // so a conflict or an inner storage failure leaves
+                    // neither the row nor the ref behind.
+                    drop(txn);
+                    Err(e)
+                }
+            }
+        })
+        .await;
+        // Flatten the JoinError layer: the inner result already carries the
+        // typed CreateEmptyError.
+        match joined {
+            Ok(outcome) => outcome,
+            Err(e) => Err(CreateEmptyError::Storage(anyhow::anyhow!(
+                "create-empty task failed: {e}",
+            ))),
+        }
+    }
+
     pub async fn get(&self, name: &str) -> Result<Option<RepoEntry>> {
         let db = Arc::clone(&self.db);
         let name = name.to_string();
@@ -283,6 +491,30 @@ pub async fn register_repo(
     State(state): State<AppState>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
+    // POST /api/v1/repos — two backward-compatible modes.
+    //
+    // 1. Legacy metadata registration (initialize_empty absent or false):
+    //    registers or updates a repo entry (upsert semantics: origin and
+    //    created_us preserved; description / default_branch per the rules
+    //    above). No ref is created or touched — metadata only.
+    //
+    // 2. Create-empty (initialize_empty = true): create-only. The repo row
+    //    AND the initial ref <name>/<default_branch> (default "master")
+    //    pointing at the noa_empty sentinel are created in ONE atomic redb
+    //    write transaction. noa_empty is a real, usable empty head:
+    //    GET /api/v1/refs lists it, the native read path (pull_from_server)
+    //    initialises a workspace from it with zero files written, and
+    //    pushes onto it are accepted without a snapshot record. It is NOT a
+    //    promise of cloud content sync — there is no upstream; the ref is
+    //    the server-side source of truth for the empty branch. An existing
+    //    repo row OR an existing initial ref is a 409: metadata, ref value,
+    //    origin and created_us are never overwritten. The legacy path never
+    //    auto-creates a ref when the flag is absent.
+    //
+    // Status codes: 201 created (both modes; legacy re-registration of an
+    // existing row also answers 201 as before), 400 invalid
+    // name/description/branch, 409 create-only conflict, 500 storage.
+    // Error messages never carry the bearer token.
     let name = body
         .get("name")
         .and_then(|v| v.as_str())
@@ -296,6 +528,16 @@ pub async fn register_repo(
     // present = explicit overwrite.
     let default_branch = body.get("default_branch").and_then(|v| v.as_str());
     let reg = &state.repo_registry;
+    let initialize_empty = body
+        .get("initialize_empty")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if initialize_empty {
+        return match reg.create_empty(&name, description, default_branch).await {
+            Ok(entry) => (StatusCode::CREATED, repo_json(entry)).into_response(),
+            Err(e) => map_create_empty_error(e),
+        };
+    }
     match reg
         .register(&name, description, default_branch, "manual")
         .await
@@ -311,6 +553,18 @@ pub async fn register_repo(
             json_err(StatusCode::BAD_REQUEST, &e.to_string())
         }
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// Maps a registry CreateEmptyError onto the register_repo status codes:
+/// payload validation -> 400 (client fault), create-only conflict -> 409,
+/// redb / storage failure -> 500. Messages carry no bearer: the error
+/// strings are repo / branch names and redb internals only.
+fn map_create_empty_error(e: CreateEmptyError) -> Response {
+    match &e {
+        CreateEmptyError::Invalid(_) => json_err(StatusCode::BAD_REQUEST, &e.to_string()),
+        CreateEmptyError::Conflict => json_err(StatusCode::CONFLICT, &e.to_string()),
+        CreateEmptyError::Storage(_) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
 
@@ -378,6 +632,8 @@ pub async fn delete_repo(State(state): State<AppState>, Path(name): Path<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The cas/get/list methods live behind the RefStore trait.
+    use crate::refs::RefStore;
 
     async fn registry() -> (tempfile::TempDir, RepoRegistry) {
         let dir = tempfile::tempdir().unwrap();
@@ -439,6 +695,232 @@ mod tests {
                     .await
                     .is_err(),
                 "expected rejection of {bad:?}"
+            );
+        }
+    }
+
+    // ---- create-empty (initialize_empty on POST /api/v1/repos) ----
+
+    /// Disarms the create-empty failpoint for its repo name on drop, so a
+    /// panicking assertion cannot leak the arming into a later test (the
+    /// failpoint set is process-global).
+    struct DisarmOnDrop(String);
+
+    impl Drop for DisarmOnDrop {
+        fn drop(&mut self) {
+            FAIL_CREATE_EMPTY_FOR
+                .lock()
+                .expect("failpoint mutex poisoned")
+                .retain(|s| s != &self.0);
+        }
+    }
+
+    /// Pin 1: create-empty inserts the row AND the `<repo>/<branch>` ref
+    /// at `noa_empty`, reusing the registry validation rules, and the
+    /// branch defaults to "master" when absent.
+    #[tokio::test]
+    async fn test_create_empty_inserts_row_and_noa_empty_ref() {
+        let (_d, reg) = registry().await;
+        let entry = reg
+            .create_empty("solo", Some("picker".into()), Some("trunk"))
+            .await
+            .unwrap();
+        assert_eq!(entry.name, "solo");
+        assert_eq!(entry.default_branch, "trunk");
+        assert_eq!(entry.origin, "manual");
+        let row = reg.get("solo").await.unwrap().expect("row exists");
+        assert_eq!(row.default_branch, "trunk");
+        let id = reg
+            .get_ref("solo/trunk")
+            .await
+            .unwrap()
+            .expect("ref exists");
+        assert_eq!(id.0, crate::snapshot::EMPTY_SNAPSHOT);
+        let e2 = reg.create_empty("defbr", None, None).await.unwrap();
+        assert_eq!(e2.default_branch, "master");
+        assert_eq!(
+            reg.get_ref("defbr/master")
+                .await
+                .unwrap()
+                .expect("ref exists")
+                .0,
+            crate::snapshot::EMPTY_SNAPSHOT
+        );
+    }
+
+    /// Pin 3a: create-empty over an existing repo row is a conflict and
+    /// changes nothing (create-only, never an upsert).
+    #[tokio::test]
+    async fn test_create_empty_conflicts_on_existing_row() {
+        let (_d, reg) = registry().await;
+        reg.register("dup", Some("before".into()), Some("master"), "mirror")
+            .await
+            .unwrap();
+        let before = reg.get("dup").await.unwrap().unwrap();
+        let err = reg
+            .create_empty("dup", Some("after".into()), Some("trunk"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CreateEmptyError::Conflict),
+            "expected Conflict, got {err}"
+        );
+        let after = reg.get("dup").await.unwrap().unwrap();
+        assert_eq!(after.origin, "mirror");
+        assert_eq!(after.description, Some("before".into()));
+        assert_eq!(after.created_us, before.created_us);
+        assert_eq!(after.default_branch, "master");
+        assert!(
+            reg.get_ref("dup/trunk").await.unwrap().is_none(),
+            "no ref was created by the refused attempt"
+        );
+    }
+
+    /// Pin 3b: create-empty over an existing ref (row absent) is also a
+    /// conflict, and the existing ref value is untouched.
+    #[tokio::test]
+    async fn test_create_empty_conflicts_on_existing_ref() {
+        let (_d, reg) = registry().await;
+        let ref_store = crate::refs::RedbRefStore::new(Arc::clone(&reg.db)).unwrap();
+        let real = crate::snapshot::SnapshotId(
+            "noa_deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string(),
+        );
+        assert!(ref_store.cas("dup/master", None, &real).await.unwrap());
+        let err = reg
+            .create_empty("dup", Some("after".into()), Some("master"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CreateEmptyError::Conflict),
+            "expected Conflict, got {err}"
+        );
+        assert_eq!(ref_store.get("dup/master").await.unwrap().unwrap(), real);
+        assert!(
+            reg.get("dup").await.unwrap().is_none(),
+            "the refused attempt did not insert the row"
+        );
+    }
+
+    /// Pin 3c: two concurrent create-empty calls for the same name produce
+    /// exactly one success and one conflict, and the winner metadata/ref
+    /// are the single written pair.
+    #[tokio::test]
+    async fn test_create_empty_concurrent_exactly_one_success() {
+        let (_d, reg) = registry().await;
+        let (a, b) = tokio::join!(
+            reg.create_empty("race", Some("a".into()), None),
+            reg.create_empty("race", Some("b".into()), None),
+        );
+        // The join poll order does not pin which blocking task takes the
+        // redb writer lock first, so accept either loser.
+        let (winner, err) = match (a, b) {
+            (Ok(w), Err(e)) => (w, e),
+            (Err(e), Ok(w)) => (w, e),
+            (Ok(_), Ok(_)) => panic!("both create-empty calls succeeded"),
+            (Err(e1), Err(e2)) => panic!("both create-empty calls failed: {e1} / {e2}"),
+        };
+        assert!(
+            matches!(err, CreateEmptyError::Conflict),
+            "expected Conflict, got {err}"
+        );
+        let row = reg.get("race").await.unwrap().unwrap();
+        assert_eq!(row.description, winner.description);
+        assert_eq!(row.created_us, winner.created_us);
+        assert_eq!(
+            reg.get_ref("race/master").await.unwrap().unwrap().0,
+            crate::snapshot::EMPTY_SNAPSHOT
+        );
+    }
+
+    /// Pin 4: the legacy registration path never creates a ref — the
+    /// upsert semantics stay byte-compatible when `initialize_empty` is
+    /// absent.
+    #[tokio::test]
+    async fn test_register_does_not_create_refs() {
+        let (_d, reg) = registry().await;
+        reg.register("plain", None, Some("master"), "manual")
+            .await
+            .unwrap();
+        let ref_store = crate::refs::RedbRefStore::new(Arc::clone(&reg.db)).unwrap();
+        assert!(
+            ref_store.list().await.unwrap().is_empty(),
+            "a plain registration must not create any ref"
+        );
+    }
+
+    /// Pin 5: a forced commit failure leaves NEITHER the repo row NOR the
+    /// ref (the row+ref transaction is all-or-nothing). Uses the per-test
+    /// `#[cfg(test)]` failpoint keyed by repo name, disarmed on drop.
+    #[tokio::test]
+    async fn test_create_empty_commit_failure_leaves_no_row() {
+        let (_d, reg) = registry().await;
+        FAIL_CREATE_EMPTY_FOR
+            .lock()
+            .expect("failpoint mutex poisoned")
+            .push("ghost".to_string());
+        let _disarm = DisarmOnDrop("ghost".to_string());
+        let err = reg.create_empty("ghost", None, None).await.unwrap_err();
+        assert!(
+            matches!(err, CreateEmptyError::Storage(_)),
+            "expected Storage, got {err}"
+        );
+        assert!(
+            reg.get("ghost").await.unwrap().is_none(),
+            "no repo row may survive a failed commit"
+        );
+        assert!(
+            reg.get_ref("ghost/master").await.unwrap().is_none(),
+            "no ref may survive a failed commit"
+        );
+    }
+
+    /// Companion pin for the failpoint itself: after disarm the same call
+    /// succeeds, proving pin 5 redness comes from the failpoint, not from
+    /// a vacuously broken fixture.
+    #[tokio::test]
+    async fn test_create_empty_after_disarm_succeeds() {
+        let (_d, reg) = registry().await;
+        FAIL_CREATE_EMPTY_FOR
+            .lock()
+            .expect("failpoint mutex poisoned")
+            .push("ghost".to_string());
+        drop(DisarmOnDrop("ghost".to_string()));
+        let entry = reg.create_empty("ghost", None, None).await.unwrap();
+        assert_eq!(entry.name, "ghost");
+        assert!(reg.get("ghost").await.unwrap().is_some());
+        assert!(reg.get_ref("ghost/master").await.unwrap().is_some());
+    }
+
+    /// Pin 6: invalid name or branch leaves neither row nor ref.
+    #[tokio::test]
+    async fn test_create_empty_rejects_invalid_name_and_branch() {
+        let (_d, reg) = registry().await;
+        for (name, branch) in [
+            ("Bad_Name", "master"),
+            ("has space", "master"),
+            ("ok-name", ""),
+            ("ok-name", "-lead"),
+            ("ok-name", "a..b"),
+            ("ok-name", "has space"),
+        ] {
+            let err = reg
+                .create_empty(name, None, Some(branch))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CreateEmptyError::Invalid(_)),
+                "expected Invalid for ({name:?}, {branch:?}), got {err}"
+            );
+        }
+        let ref_store = crate::refs::RedbRefStore::new(Arc::clone(&reg.db)).unwrap();
+        assert!(
+            ref_store.list().await.unwrap().is_empty(),
+            "no ref may be left by a refused create"
+        );
+        for name in ["Bad_Name", "has space", "ok-name"] {
+            assert!(
+                reg.get(name).await.unwrap().is_none(),
+                "no row may be left for {name:?}"
             );
         }
     }
