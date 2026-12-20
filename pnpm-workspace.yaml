@@ -22,6 +22,8 @@ minimumReleaseAgeExclude:
   # 0.55.241 same-day pickup: the shared lucide number stepper column and
   # everything since 0.55.188 (family contract sweeps).
   - '@celestia-island/hikari@0.55.241'
+  # 0.55.585 same-day pickup: HkBoard3D zoom/minimap + 2029 flyToNode/3D tube fixes.
+  - "@celestia-island/hikari@0.55.585"
   # hikari 0.55.186+ rides the unified tairitsu-transport ^0.2 (2026-10-17).
   - '@celestia-island/tairitsu-transport'
 
