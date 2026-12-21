@@ -2,6 +2,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::object::{EntryKind, ObjectStore, TreeId};
 
+/// How one path changed between two trees.
+///
+/// This serializes with its Rust variant names (`Added` / `Modified` /
+/// `Deleted`): libnoa's serde wire is published API. The console contract is
+/// the lowercase spelling, and that mapping lives in the RPC layer
+/// (`FileDiffKindWire` in `src/server/rpc.rs`) -- never in this library enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DiffKind {
     Added,
@@ -9,9 +15,12 @@ pub enum DiffKind {
     Deleted,
 }
 
+/// One changed path between two snapshots' trees.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileDiff {
+    /// Full path from the tree root (`"src/lib.rs"`).
     pub path: String,
+    /// Whether the path appeared, changed, or disappeared.
     pub kind: DiffKind,
 }
 
@@ -105,30 +114,70 @@ pub async fn diff_snapshots_recursive<O: ObjectStore>(
                 }
             }
             Some(old) if old.id != entry.id || old.kind != entry.kind => {
-                if entry.kind == EntryKind::Tree && old.kind == EntryKind::Tree {
-                    if let (Ok(old_sub), Ok(new_sub)) = (
-                        object_store.get_tree(&TreeId(old.id.clone())).await,
-                        object_store.get_tree(&TreeId(entry.id.clone())).await,
-                    ) {
-                        let mut sub = Box::pin(diff_snapshots_recursive(
-                            &old_sub.0,
-                            &new_sub.0,
+                match (old.kind == EntryKind::Tree, entry.kind == EntryKind::Tree) {
+                    // Directory to directory: recurse so every changed child is
+                    // reported, not just the directory path.
+                    (true, true) => {
+                        if let (Ok(old_sub), Ok(new_sub)) = (
+                            object_store.get_tree(&TreeId(old.id.clone())).await,
+                            object_store.get_tree(&TreeId(entry.id.clone())).await,
+                        ) {
+                            let mut sub = Box::pin(diff_snapshots_recursive(
+                                &old_sub.0,
+                                &new_sub.0,
+                                &path,
+                                object_store,
+                            ))
+                            .await;
+                            diffs.append(&mut sub);
+                        } else {
+                            diffs.push(FileDiff {
+                                path,
+                                kind: DiffKind::Modified,
+                            });
+                        }
+                    }
+                    // A file replaced by a directory: the file is gone and
+                    // every leaf of the new tree is an addition. Reporting one
+                    // `Modified` for the directory would hide the whole subtree.
+                    (false, true) => {
+                        diffs.push(FileDiff {
+                            path: path.clone(),
+                            kind: DiffKind::Deleted,
+                        });
+                        let mut added = diff_tree_entries_inner(
+                            &entry.id,
                             &path,
+                            DiffKind::Added,
                             object_store,
-                        ))
+                        )
                         .await;
-                        diffs.append(&mut sub);
-                    } else {
+                        diffs.append(&mut added);
+                    }
+                    // A directory replaced by a file: every leaf of the old
+                    // tree is gone and the file itself is an addition.
+                    (true, false) => {
+                        let mut deleted = diff_tree_entries_inner(
+                            &old.id,
+                            &path,
+                            DiffKind::Deleted,
+                            object_store,
+                        )
+                        .await;
+                        diffs.append(&mut deleted);
+                        diffs.push(FileDiff {
+                            path,
+                            kind: DiffKind::Added,
+                        });
+                    }
+                    // Two file-like leaves at the same path (a mode change, a
+                    // symlink now a file): one modified path.
+                    (false, false) => {
                         diffs.push(FileDiff {
                             path,
                             kind: DiffKind::Modified,
                         });
                     }
-                } else {
-                    diffs.push(FileDiff {
-                        path,
-                        kind: DiffKind::Modified,
-                    });
                 }
             }
             _ => {}
@@ -190,7 +239,23 @@ async fn diff_tree_entries_inner<O: ObjectStore>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object::{EntryKind, TreeEntry};
+    use crate::object::{EntryKind, RedbObjectStore, TreeEntries, TreeEntry};
+    use std::sync::Arc;
+
+    /// The PUBLISHED serde wire of `DiffKind` is part of libnoa's public API:
+    /// a consumer reading `\"Added\"` must keep reading `\"Added\"`. The RPC
+    /// lane's lowercase spelling lives in its own wire enum, so this pin is
+    /// what keeps a future `rename_all` on the domain type from shipping
+    /// silently (a review found exactly that change unguarded).
+    #[test]
+    fn diff_kind_serde_wire_is_stable() {
+        assert_eq!(serde_json::to_value(DiffKind::Added).unwrap(), "Added");
+        assert_eq!(
+            serde_json::to_value(DiffKind::Modified).unwrap(),
+            "Modified"
+        );
+        assert_eq!(serde_json::to_value(DiffKind::Deleted).unwrap(), "Deleted");
+    }
 
     fn entry(name: &str, id: &str) -> TreeEntry {
         TreeEntry {
@@ -198,6 +263,37 @@ mod tests {
             kind: EntryKind::Blob,
             id: id.to_string(),
         }
+    }
+
+    fn dir_entry(name: &str, id: &str) -> TreeEntry {
+        TreeEntry {
+            name: name.to_string(),
+            kind: EntryKind::Tree,
+            id: id.to_string(),
+        }
+    }
+
+    fn make_store() -> (tempfile::TempDir, RedbObjectStore) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = redb::Database::builder()
+            .create(tmp.path().join("diff.redb"))
+            .unwrap();
+        (tmp, RedbObjectStore::new(Arc::new(db)).unwrap())
+    }
+
+    async fn put_tree(store: &RedbObjectStore, entries: Vec<TreeEntry>) -> String {
+        store.put_tree(&TreeEntries(entries)).await.unwrap().0
+    }
+
+    /// Paths and kinds of a diff, sorted by path so assertions do not depend
+    /// on the walk order.
+    fn sorted(diffs: Vec<FileDiff>) -> Vec<(String, DiffKind)> {
+        let mut pairs: Vec<(String, DiffKind)> = diffs
+            .into_iter()
+            .map(|diff| (diff.path, diff.kind))
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        pairs
     }
 
     #[test]
@@ -258,5 +354,142 @@ mod tests {
         assert!(diffs
             .iter()
             .any(|d| d.path == "d.rs" && matches!(d.kind, DiffKind::Added)));
+    }
+
+    // --- recursive diff: trees are walked, not reported as one path ---
+
+    /// A file replaced by a directory: the file is deleted and every leaf of
+    /// the new subtree (nested levels included) is added.
+    #[tokio::test]
+    async fn a_file_replaced_by_a_directory_is_a_delete_plus_its_children() {
+        let (_tmp, store) = make_store();
+        let leaf = put_tree(&store, vec![entry("b.txt", "b")]).await;
+        let new_dir = put_tree(
+            &store,
+            vec![dir_entry("deeper", &leaf), entry("c.txt", "c")],
+        )
+        .await;
+
+        let diffs = diff_snapshots_recursive(
+            &[entry("a", "old-file")],
+            &[dir_entry("a", &new_dir)],
+            "",
+            &store,
+        )
+        .await;
+
+        assert_eq!(
+            sorted(diffs),
+            vec![
+                ("a".to_string(), DiffKind::Deleted),
+                ("a/c.txt".to_string(), DiffKind::Added),
+                ("a/deeper/b.txt".to_string(), DiffKind::Added),
+            ]
+        );
+    }
+
+    /// A directory replaced by a file: every leaf of the old subtree is
+    /// deleted and the replacement file is added.
+    #[tokio::test]
+    async fn a_directory_replaced_by_a_file_is_its_children_plus_an_add() {
+        let (_tmp, store) = make_store();
+        let leaf = put_tree(&store, vec![entry("b.txt", "b")]).await;
+        let old_dir = put_tree(
+            &store,
+            vec![dir_entry("deeper", &leaf), entry("c.txt", "c")],
+        )
+        .await;
+
+        let diffs = diff_snapshots_recursive(
+            &[dir_entry("a", &old_dir)],
+            &[entry("a", "new-file")],
+            "",
+            &store,
+        )
+        .await;
+
+        assert_eq!(
+            sorted(diffs),
+            vec![
+                ("a".to_string(), DiffKind::Added),
+                ("a/c.txt".to_string(), DiffKind::Deleted),
+                ("a/deeper/b.txt".to_string(), DiffKind::Deleted),
+            ]
+        );
+    }
+
+    /// Renaming a directory is a delete of its old path set plus an add of the
+    /// new one; the directory path itself is never reported.
+    #[tokio::test]
+    async fn a_directory_rename_moves_every_child() {
+        let (_tmp, store) = make_store();
+        let leaf = put_tree(&store, vec![entry("x.txt", "x")]).await;
+        // Same content, new name at the parent level.
+        let old_dir = leaf.clone();
+        let new_dir = leaf;
+
+        let diffs = diff_snapshots_recursive(
+            &[dir_entry("old", &old_dir)],
+            &[dir_entry("new", &new_dir)],
+            "",
+            &store,
+        )
+        .await;
+
+        assert_eq!(
+            sorted(diffs),
+            vec![
+                ("new/x.txt".to_string(), DiffKind::Added),
+                ("old/x.txt".to_string(), DiffKind::Deleted),
+            ]
+        );
+    }
+
+    /// A changed child inside a same-named directory is reported as that
+    /// child, never as the directory.
+    #[tokio::test]
+    async fn a_nested_directory_change_reports_the_changed_child() {
+        let (_tmp, store) = make_store();
+        let old_leaf = put_tree(&store, vec![entry("x.txt", "old-x")]).await;
+        let new_leaf = put_tree(&store, vec![entry("x.txt", "new-x")]).await;
+        let old_dir = put_tree(&store, vec![dir_entry("sub", &old_leaf)]).await;
+        let new_dir = put_tree(&store, vec![dir_entry("sub", &new_leaf)]).await;
+
+        let diffs = diff_snapshots_recursive(
+            &[dir_entry("d", &old_dir)],
+            &[dir_entry("d", &new_dir)],
+            "",
+            &store,
+        )
+        .await;
+
+        assert_eq!(
+            sorted(diffs),
+            vec![("d/sub/x.txt".to_string(), DiffKind::Modified)]
+        );
+    }
+
+    /// Two file-like leaves at one path (blob -> executable) stay ONE modified
+    /// path: the three-state contract of the flat diff is not narrowed.
+    #[tokio::test]
+    async fn a_file_like_kind_change_stays_one_modified_path() {
+        let (_tmp, store) = make_store();
+        let old = TreeEntry {
+            name: "run.sh".to_string(),
+            kind: EntryKind::Executable,
+            id: "same-id".to_string(),
+        };
+        let new = TreeEntry {
+            name: "run.sh".to_string(),
+            kind: EntryKind::Blob,
+            id: "same-id".to_string(),
+        };
+
+        let diffs = diff_snapshots_recursive(&[old], &[new], "", &store).await;
+
+        assert_eq!(
+            sorted(diffs),
+            vec![("run.sh".to_string(), DiffKind::Modified)]
+        );
     }
 }
