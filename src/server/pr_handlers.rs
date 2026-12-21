@@ -20,7 +20,8 @@ use crate::{
 
 use super::handlers::AppState;
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/create_pr_body.ts")]
 pub struct CreatePrBody {
     pub title: String,
     #[serde(default)]
@@ -29,12 +30,15 @@ pub struct CreatePrBody {
     pub head: String,
     pub author: String,
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub repo: Option<String>,
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub metadata: Option<PrMetadata>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/merge_pr_body.ts")]
 pub struct MergePrBody {
     #[serde(default)]
     pub squash: bool,
@@ -126,14 +130,21 @@ pub async fn create_pr(
 /// instead of being honoured (found while pinning the repo-scoped route; the
 /// flat route had the same latent bug). String-only flattened fields would
 /// have survived; the conclusion holds either way — inline the fields.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/list_prs_params.ts"
+)]
 pub struct ListPrsParams {
     #[serde(default = "super::handlers::default_limit")]
     pub limit: usize,
     #[serde(default)]
     pub offset: usize,
+    #[ts(optional = nullable)]
     pub repo: Option<String>,
+    #[ts(optional = nullable)]
     pub base: Option<String>,
+    #[ts(optional = nullable)]
     pub state: Option<String>,
 }
 

@@ -2,10 +2,9 @@ mod diff;
 mod engine;
 mod redb_impl;
 
-use std::collections::{HashMap, HashSet, VecDeque};
-
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub use diff::{diff_snapshots, diff_snapshots_recursive, DiffKind, FileDiff};
 pub use engine::SnapshotEngine;
@@ -100,19 +99,23 @@ pub fn content_addressed_snapshot_id_with_ts(
 }
 
 /// An immutable point-in-time record of a workspace tree, with metadata and parent links.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/snapshot.ts")]
 pub struct Snapshot {
     /// Content-addressed snapshot identifier.
+    #[ts(as = "String")]
     pub id: SnapshotId,
     /// SHA-256 hash of the tree this snapshot points to.
     pub tree_hash: String,
     /// Parent snapshot IDs (one for linear history, two for merge snapshots).
+    #[ts(as = "Vec<String>")]
     pub parents: Vec<SnapshotId>,
     /// Name of the workspace this snapshot belongs to.
     pub workspace: String,
     /// Author identifier (typically an agent ID).
     pub author: String,
     /// Timestamp in microseconds since Unix epoch.
+    #[ts(type = "number")]
     pub timestamp: u64,
     /// Human-readable commit message.
     pub message: String,

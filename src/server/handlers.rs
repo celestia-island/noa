@@ -129,7 +129,11 @@ pub struct ApiError {
     pub error: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pagination_params.ts"
+)]
 pub struct PaginationParams {
     #[serde(default = "default_limit")]
     pub limit: usize,
