@@ -116,8 +116,9 @@ describe("console chrome contracts", () => {
   });
 
   it("carries no dead message key", () => {
-    // Keys the console defines but never reads are translation debt (MUT:
-    // M20): every locale must carry them, and a reader can never reach them. Dynamic
+    // Keys the console defines but never reads are translation debt
+    // (MUT: M20): every locale must carry them, and a reader can never reach
+    // them. Dynamic
     // prefixes ("users.role." + role) keep every key sharing the prefix.
     const used = new Set<string>();
     const dynamicPrefixes: string[] = [];
