@@ -118,7 +118,7 @@ RPC 侧两者都多带字段。六个端点都直接读对象 / 快照 / 工作�
 - `blob.get { hash }`：返回 `{ hash, encoding: "base64", content, size }`；原始字节超过
   1 MiB 的 blob 在**读取前**就按存储长度拒绝（`-32602`，消息里给出上限）。这个 1 MiB 是
   **入站**帧上限（profile 的 `max_frame_bytes` 只约束客户端发来的帧），profile 没有出站上限；
-  但 1 MiB 原始字节 base64 后约 1.37 MiB，一条这么大的回复已不适合控制面车道——控制面 blob
+  但 1 MiB 原始字节 base64 后约 1.33 MiB，一条这么大的回复已不适合控制面车道——控制面 blob
   保持小，大文件走 `GET /api/v1/blob/{hash}`；缺失 → 404。
 - `diff.pr { number }`：按 PR 状态回答**不同的两对快照**，并在 `source` 里说明用的是哪对。
   `open` 时 `base` = PR 创建时钉住的 `base_snapshot`，`head` = `head` 工作区**当前** tip 的

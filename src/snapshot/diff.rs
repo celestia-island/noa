@@ -242,6 +242,18 @@ mod tests {
     use crate::object::{EntryKind, RedbObjectStore, TreeEntries, TreeEntry};
     use std::sync::Arc;
 
+    /// The PUBLISHED serde wire of `DiffKind` is part of libnoa's public API:
+    /// a consumer reading `\"Added\"` must keep reading `\"Added\"`. The RPC
+    /// lane's lowercase spelling lives in its own wire enum, so this pin is
+    /// what keeps a future `rename_all` on the domain type from shipping
+    /// silently (a review found exactly that change unguarded).
+    #[test]
+    fn diff_kind_serde_wire_is_stable() {
+        assert_eq!(serde_json::to_value(DiffKind::Added).unwrap(), "Added");
+        assert_eq!(serde_json::to_value(DiffKind::Modified).unwrap(), "Modified");
+        assert_eq!(serde_json::to_value(DiffKind::Deleted).unwrap(), "Deleted");
+    }
+
     fn entry(name: &str, id: &str) -> TreeEntry {
         TreeEntry {
             name: name.to_string(),
