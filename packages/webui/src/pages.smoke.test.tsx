@@ -1,20 +1,22 @@
 import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia } from "pinia";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { defineComponent, h, nextTick } from "vue";
 import { createMemoryHistory, createRouter, type Router } from "vue-router";
 
 import { provideActionBar } from "@celestia-island/hikari";
 
+import { setRpcClientFactory } from "@/api/gateway";
 import { installNoaI18n } from "@/i18n";
+import { FakeRpcHub, canned } from "@/test/rpcFake";
 
 import DashboardView from "@/views/DashboardView";
 import ProjectsView from "@/views/projects/ProjectsView";
 import MergeRequestsView from "@/views/merge/MergeRequestsView";
 import RunsView from "@/views/runs/RunsView";
 
-// A page-roster smoke over the REAL views with the network stubbed at
-// `fetch`: each page is mounted inside an action-bar host (the shell's
+// A page-roster smoke over the REAL views with the RPC client replaced by a
+// recording fake: each page is mounted inside an action-bar host (the shell's
 // contract) and must reach a CONTENT state with data — not an empty-state
 // fallback, not a spinner — and must register its header action where the
 // grammar requires one. The temporary harnesses that proved the pages while
@@ -51,13 +53,6 @@ const RUN = {
   started_us: 1_700_000_000_000_000,
   finished_us: 1_700_000_060_000_000,
 };
-
-function jsonResponse(body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status: 200,
-    headers: { "Content-Type": "application/json" },
-  });
-}
 
 function makeRouter(): Router {
   return createRouter({
@@ -97,17 +92,17 @@ describe("page roster", () => {
     installNoaI18n();
     window.localStorage.setItem("noa.server_base_url", "http://noa.test");
     window.localStorage.setItem("noa.server_token", "test-token");
-    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
+    const hub = new FakeRpcHub();
+    setRpcClientFactory(hub.factory);
+    hub.respond = canned({
       // The server's real envelope: `{ "repos": [...] }`.
-      if (url.endsWith("/api/v1/repos")) return jsonResponse({ repos: [PROJECT] });
-      if (url.includes("/runs")) return jsonResponse([RUN]);
-      if (url.includes("/api/v1/prs")) return jsonResponse([MR]);
-      if (url.endsWith("/api/v1/snapshots")) return jsonResponse([]);
-      if (url.endsWith("/api/v1/users")) return jsonResponse({"users": []});
-      if (url.endsWith("/api/v1/workspaces")) return jsonResponse([]);
-      return jsonResponse([]);
-    }));
+      "repos.list": { repos: [PROJECT] },
+      "runs.list": [RUN],
+      "prs.list": [MR],
+      "snapshots.list": [],
+      "users.list": { users: [] },
+      "workspaces.list": [],
+    });
   });
 
   it("dashboard renders the review queue from live data", async () => {

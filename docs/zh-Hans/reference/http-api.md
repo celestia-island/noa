@@ -84,6 +84,7 @@ GET 仅 admin。
 | `runs.list` | `GET /api/v1/repos/{name}/runs` | read |
 | `mirror.jobs.list` | `GET /api/v1/mirror/jobs` | read |
 | `github.config` | `GET /api/v1/github/config` | read |
+| `github.installations` | `GET /api/v1/github/installations` | read |
 | `users.list` | `GET /api/v1/users` | **admin** |
 
 参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参），结果就是对应 REST 响应的 JSON 体；

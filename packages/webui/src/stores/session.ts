@@ -1,12 +1,14 @@
 // Session state: which server this console talks to, whether the last probe
 // succeeded, and the identity the header shows.
 //
-// The transport is deliberately behind `gateway`/`probe()` so the PLANA RPC
-// client can drive the SAME states (`connecting` / `connected` /
-// `reconnecting` / `disconnected`) from its connection lifecycle without the
-// footer or the pages changing.
+// The transport is behind `gateway`: the store builds the RPC client per
+// (address, token) through it, and once the server has ACCEPTED the credential
+// the session's light follows the client's connection lifecycle
+// (`connecting` / `connected` / `reconnecting` / `disconnected`) — the footer
+// and the pages read the same states they always did.
 
 import { defineStore } from "pinia";
+import type { ConnectionStateEvent } from "@celestia-island/plana-rpc-client";
 
 import {
   clearServerConfig,
@@ -30,6 +32,9 @@ interface SessionState {
   errorMessage: string | null;
   lastOkAt: number;
   latencyMs: number | null;
+  /** The live client's transport tier (`ws` / `sse` / `poll`), as the
+   *  footer's pill names it. */
+  transportTier: string;
 }
 
 export const useSessionStore = defineStore("session", {
@@ -41,6 +46,7 @@ export const useSessionStore = defineStore("session", {
     errorMessage: null,
     lastOkAt: 0,
     latencyMs: null,
+    transportTier: "ws",
   }),
   getters: {
     connected: (state) => state.state === "connected",
@@ -58,6 +64,9 @@ export const useSessionStore = defineStore("session", {
       const previous = { base: serverBaseUrl(), token: serverToken() };
       setServerConfig(base.trim(), token.trim());
       this.serverUrl = serverBaseUrl();
+      // A new credential is a new client: the old socket authenticated as the
+      // previous token, and a new address is not even its server.
+      gateway.rebind(this.serverUrl);
       // The explicit probe owns its 401: the hook that ends a session on a
       // rejected token stays muted, so a working session survives a typo.
       const ok = await withUnauthorizedSuppressed(() => this.probe());
@@ -69,6 +78,7 @@ export const useSessionStore = defineStore("session", {
         // request would 401 and end the session.
         setServerConfig(previous.base, previous.token);
         this.serverUrl = previous.base;
+        gateway.rebind(previous.base);
         // Re-probe the restored credential so every surface that reads the
         // session (the status pill, the settings line) tells the truth again
         // instead of wearing the refused attempt's "disconnected".
@@ -76,6 +86,8 @@ export const useSessionStore = defineStore("session", {
       } else {
         clearServerConfig();
         this.configured = false;
+        // No credential, no client: nothing may keep dialing the refused pair.
+        await gateway.disconnect();
       }
       return ok;
     },
@@ -88,8 +100,11 @@ export const useSessionStore = defineStore("session", {
       else this.state = "connecting";
       const started = performance.now();
       try {
+        // Binds the client to the stored server on the boot path (first use),
+        // then times that one authenticated round trip.
         await gateway.probe();
         this.state = "connected";
+        this.transportTier = gateway.client()?.transportTier ?? this.transportTier;
         this.errorKind = null;
         this.errorMessage = null;
         this.lastOkAt = Math.floor(Date.now() / 1000);
@@ -104,21 +119,40 @@ export const useSessionStore = defineStore("session", {
       }
     },
     /** Wire the gateway's 401 signal: a token the server rejects mid-session
-     *  ends the session (the connect surface returns with the address kept). */
+     *  ends the session (the connect surface returns with the address kept),
+     *  and let the client's connection lifecycle drive the session's light. */
     watchUnauthorized(): () => void {
       const previous = setUnauthorizedHandler(() => this.forgetToken());
+      const unsubscribe = gateway.onState((event) => followConnection(this, event));
       // The app unregisters when it unmounts, so a stale store never clears
-      // a live session's token after a remount.
-      return () => setUnauthorizedHandler(previous);
+      // a live session's token after a remount, nor follows a client it no
+      // longer owns.
+      return () => {
+        setUnauthorizedHandler(previous);
+        unsubscribe();
+      };
     },
     forgetToken(): void {
       clearServerConfig();
       this.configured = false;
       this.state = "idle";
       this.serverUrl = serverBaseUrl();
+      // No credential, no client: drop its socket and its recovery ladder.
+      void gateway.disconnect();
     },
     hasToken(): boolean {
       return serverToken().length > 0;
     },
   },
 });
+
+/** The client's lifecycle → the store's union. Until the server ACCEPTED the
+ *  credential the explicit probe owns the verdict: a refused token still leaves
+ *  the client a green light on the unauthenticated health probe of its poll
+ *  tier, and that must never read as a session. `failed` (a first-ever dial
+ *  that exhausted its rounds) is a disconnect; the tier rides along. */
+function followConnection(session: SessionState, event: ConnectionStateEvent): void {
+  if (!session.configured) return;
+  session.state = event.state === "failed" ? "disconnected" : event.state;
+  if (event.transportTier) session.transportTier = event.transportTier;
+}
