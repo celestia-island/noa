@@ -56,6 +56,41 @@ GET 仅 admin。
 `/git/{repo}/*`：clone/fetch（upload-pack）与 push（receive-pack）。认证、行为细节与
 边界见 [git-http 协议](../guide/git-http.md)。
 
+## rpc — PLANA 服务面（控制台车道）
+
+`/api/rpc`：一条路径同时接受 **WebSocket 升级**与 **HTTP POST 回退**，封包是 PLANA
+服务面（`plana` 的严格 JSON-RPC 2.0 方言：`kind` 帧、`op` 通道、事件协商）。方法与下表
+一一回放 REST 的业务实现——两辆车，一套逻辑。
+
+**鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
+（浏览器 WebSocket 唯一可用的承载）。ootstrap token 与用户 token 走同一条判定（常量时间），
+失败按 `-32005` 返回；认证尝试与 REST 共用同一 IP 限流桶。
+
+**按方法的能力表**（未知方法名一律按 admin 兜底 = 失败即关闭；`github.token` 与
+`admin.export` 刻意**不**暴露：前者会签发活的 GitHub 凭据，后者的延迟操作 UX 未定）：
+
+| 方法 | 对应 REST | 能力 |
+|---|---|---|
+| `system.health` | `GET /api/health` | read |
+| `repos.list` / `repos.get` | `GET /api/v1/repos[/{name}]` | read |
+| `repos.register` | `POST /api/v1/repos` | write |
+| `prs.list` / `prs.get` | `GET /api/v1/prs[/{n}]` | read |
+| `prs.create` / `prs.merge` / `prs.close` | `POST /api/v1/prs`、`/merge`、`/close` | write |
+| `snapshots.list` / `workspaces.list` | `GET /api/v1/snapshots`、`/workspaces` | read |
+| `runs.list` | `GET /api/v1/repos/{name}/runs` | read |
+| `mirror.jobs.list` | `GET /api/v1/mirror/jobs` | read |
+| `github.config` | `GET /api/v1/github/config` | read |
+| `users.list` | `GET /api/v1/users` | **admin** |
+
+参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参），结果就是对应 REST 响应的 JSON 体；
+例如 `repos.list` 返回 `{"repos": [...]}`。
+
+**类型契约**：控制台消费的线类型由 Rust 侧单一声明——`#[derive(TS)]` 在 `cargo test` 时导出到
+`packages/webui/src/bindings/`（每类型一文件）。改了 Rust 结构而不提交生成的 TS，CI 会红。
+
+**探针**：`GET /api/health` 不需鉴权（服务面把探针豁免于 RPC/鉴权之外），返回
+`{"status":"ok","service":"noa-server","version":"…","auth":"ok|unconfigured"}`，
+供负载均衡与客户端轮询层使用。
 ## 通用约定
 
 - 所有列表端点的 `limit` 缺省 50、上限 1000（`limit=0` → 400）；
