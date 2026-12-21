@@ -43,15 +43,17 @@
 //! (its deferred-op UX is undecided, and the profile forbids pretending a
 //! minutes-long copy fits a dispatch window).
 //!
-//! The browse/diff rows have NO REST twin: they read the object / snapshot /
-//! workspace stores directly, because /api/v1 has no single-snapshot, no
-//! tree-walk, no PR-diff and no identity endpoint. Their resolvers ARE the
-//! contract: tree.list walks the tree named by `hash` one segment at a time
-//! (a missing or non-tree segment is a typed 404), diff.pr compares the PR's
-//! pinned base snapshot with the head WORKSPACE's current tip (never
-//! `merge_snapshot`, and never the base workspace's later tip), and blob.get
-//! refuses more than [MAX_RPC_BLOB_BYTES] so one reply always fits the
-//! transport.
+//! Four of the browse/diff rows have NO REST twin (`me`, `snapshots.get`,
+//! `diff.pr`, `diff.snapshots`); `blob.get` and `tree.list` do have REST
+//! twins (GET /api/v1/blob|tree/{hash}), just with different result shapes.
+//! All six read the object / snapshot / workspace stores directly. Their
+//! resolvers ARE the contract: tree.list walks the tree named by `hash` one
+//! segment at a time (a missing or non-tree segment is a typed 404); diff.pr
+//! answers a merged PR's landed result (`merge_snapshot` against its first
+//! parent) or an open PR's pinned base against the head WORKSPACE's current
+//! tip, labelling which pair it used; blob.get refuses more than
+//! [MAX_RPC_BLOB_BYTES] BEFORE it loads the bytes, so a control-plane blob
+//! stays small.
 //!
 //! Auth: the same two credentials the REST lane accepts, carried either as
 //! Authorization: Bearer <token> or as the token query parameter -- a browser
@@ -88,6 +90,7 @@ use super::{
     handlers::{self, AppState, PaginationParams},
     health, mirror,
     pr_handlers::{self, CreatePrBody, ListPrsParams, MergePrBody},
+    pr_store::PrRecord,
     repo_registry::{self, RegisterRepoBody},
     run_registry::{self, ListRunsParams},
     user_registry::{self, Identity},
@@ -96,7 +99,7 @@ use super::{
 use crate::{
     error::{is_object_not_found, is_snapshot_not_found},
     object::{BlobId, EntryKind, ObjectStore, TreeEntry, TreeId},
-    snapshot::{diff_snapshots_recursive, FileDiff, SnapshotId, SnapshotStore},
+    snapshot::{diff_snapshots_recursive, DiffKind, FileDiff, SnapshotId, SnapshotStore},
 };
 
 /// The path the WS upgrade and the HTTP POST fallback share. It is also the
@@ -483,11 +486,15 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                 ));
             };
             // The identity the CONNECTION resolved to -- never the credential
-            // it resolved from, and never a token echo.
-            Ok(json!({
-                "name": identity.0.name.clone(),
-                "role": identity.0.role.clone(),
-            }))
+            // it resolved from, and never a token echo. [MeResult] is the
+            // contract, so a widened answer would change the exported type.
+            wire_result(
+                &MeResult {
+                    name: identity.0.name.clone(),
+                    role: identity.0.role.clone(),
+                },
+                "me",
+            )
         })
         .method_ctx("snapshots.get", {
             let state = state.clone();
@@ -524,7 +531,7 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
             move |ctx: RpcRequestCtx| {
                 let state = state.clone();
                 async move {
-                    let params: PrNumberParams = parse_params(ctx.params)?;
+                    let params: DiffPrParams = parse_params(ctx.params)?;
                     diff_pr(&state, params).await
                 }
             }
@@ -742,7 +749,11 @@ pub struct RunsListParams {
 }
 
 /// snapshots.get params.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/snapshot_get_params.ts"
+)]
 pub struct SnapshotGetParams {
     /// Snapshot id (`noa_<sha256>`, or the `noa_empty` sentinel -- which is
     /// not a stored record and therefore answers the typed 404 like any other
@@ -751,25 +762,47 @@ pub struct SnapshotGetParams {
 }
 
 /// tree.list params: the tree to list, optionally after walking a path.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/tree_list_params.ts"
+)]
 pub struct TreeListParams {
     /// Tree hash (a tree id, not a snapshot id).
     pub hash: String,
     /// Directory path inside the tree; absent or `""` lists the root. Every
     /// segment must resolve to a `Tree` entry.
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub path: Option<String>,
 }
 
 /// blob.get params.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/blob_get_params.ts"
+)]
 pub struct BlobGetParams {
     /// Blob hash (a blob id).
     pub hash: String,
 }
 
+/// diff.pr params.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/diff_pr_params.ts")]
+pub struct DiffPrParams {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+}
+
 /// diff.snapshots params: the two snapshot ids to compare.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/diff_snapshots_params.ts"
+)]
 pub struct DiffSnapshotsParams {
     /// Old side of the diff.
     pub base: String,
@@ -794,6 +827,122 @@ pub struct TreeEntryWire {
     /// Full path from the tree root (`"src/lib.rs"`); equals `name` at the
     /// root.
     pub path: String,
+}
+
+/// `me` result: exactly the connection identity, never a credential.
+///
+/// The type is the contract: two fields, so an added token echo (or a hash of
+/// one) cannot ride along without changing this struct -- and with it the
+/// generated TypeScript and the exact-shape test in this module.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/me_result.ts")]
+pub struct MeResult {
+    /// Identity name (`bootstrap` or the user row's name).
+    pub name: String,
+    /// `admin` | `operator` | `reader`.
+    pub role: String,
+}
+
+/// `tree.list` result: one name-sorted level plus the path it was listed at.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/tree_list_result.ts"
+)]
+pub struct TreeListResult {
+    /// Directory path the entries belong to; `""` for the root.
+    pub path: String,
+    /// One level of entries, name-sorted.
+    pub entries: Vec<TreeEntryWire>,
+}
+
+/// `blob.get` result: the raw bytes base64 encoded, plus their true size.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/blob_get_result.ts"
+)]
+pub struct BlobGetResult {
+    /// The requested blob id.
+    pub hash: String,
+    /// Always `base64` today; a field so a future encoding is announced
+    /// instead of guessed.
+    pub encoding: String,
+    /// Base64 (STANDARD, padded) of the raw bytes.
+    pub content: String,
+    /// Raw byte length BEFORE base64 -- the number the cap applies to.
+    #[ts(type = "number")]
+    pub size: usize,
+}
+
+/// One changed path on the console wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/file_diff_wire.ts")]
+pub struct FileDiffWire {
+    /// Full path from the tree root.
+    pub path: String,
+    /// Whether the path appeared, changed, or disappeared.
+    pub kind: FileDiffKindWire,
+}
+
+/// Lowercase spelling of [DiffKind] on the console wire.
+///
+/// The mapping lives HERE, never in libnoa: `DiffKind`'s serde wire is
+/// published API and keeps its variant names (`Added` / `Modified` /
+/// `Deleted`), while the console contract is lowercase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(rename_all = "lowercase")]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/file_diff_kind_wire.ts"
+)]
+pub enum FileDiffKindWire {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// Which two sides `diff.pr` answered with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(rename_all = "kebab-case")]
+#[ts(export, export_to = "../packages/webui/src/bindings/diff_pr_source.ts")]
+pub enum DiffPrSource {
+    /// Open PR (or a merged one whose merge snapshot is not on file): the
+    /// pinned base snapshot against the head workspace's current tip.
+    HeadTip,
+    /// Merged PR with its merge snapshot on file: `merge_snapshot.parents[0]`
+    /// against `merge_snapshot` -- what actually landed.
+    MergeSnapshot,
+}
+
+/// `diff.pr` result: the PR ticket, the pair actually diffed, and the files.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/diff_pr_result.ts")]
+pub struct DiffPrResult {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// Snapshot id the diff starts from.
+    pub base: String,
+    /// Snapshot id the diff ends at.
+    pub head: String,
+    /// Where that pair came from; see [DiffPrSource].
+    pub source: DiffPrSource,
+    /// Changed paths, sorted by path.
+    pub files: Vec<FileDiffWire>,
+}
+
+/// `diff.snapshots` result.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/diff_snapshots_result.ts"
+)]
+pub struct DiffSnapshotsResult {
+    /// Changed paths, sorted by path.
+    pub files: Vec<FileDiffWire>,
 }
 
 /// The token query parameter, when present and non-empty.
@@ -908,21 +1057,27 @@ where
 
 // --- browse/diff resolvers -------------------------------------------------
 //
-// These read the stores directly instead of replaying a REST handler: the
-// /api/v1 lane has no single-snapshot, tree-walk, blob-with-metadata,
-// PR-diff or identity endpoint, so there is nothing to replay. The
-// conventions above still hold: ONE named params object in, plain JSON out,
+// These read the stores directly instead of replaying a REST handler: /api/v1
+// has no single-snapshot, no PR-diff and no identity endpoint, and its
+// tree/blob routes answer different shapes (no full path, no metadata,
+// capitalized kind), so there is nothing to replay. The conventions above
+// still hold: ONE named params object in, a [wire_result]-typed struct out,
 // and every refusal is a typed JSON-RPC error carrying the HTTP-status
 // evidence [status_rpc_error] attaches.
 
-/// The largest blob `blob.get` will base64 into a single RPC reply (raw
-/// bytes, before the ~4/3 base64 inflation).
+/// The largest blob `blob.get` will load and base64 into one RPC reply (raw
+/// bytes, before base64 encoding).
 ///
-/// The profile's per-frame budget is 1 MiB, so a raw blob above this cap is
-/// already larger than one frame before encoding and is not RPC material:
-/// bulk bytes belong on `GET /api/v1/blob/{id}`. Refusing here keeps the
-/// lane's rule that a payload it cannot carry is an ERROR, never a silently
-/// truncated or wedged reply.
+/// This is NOT a reply-size bound, and the profile has none: plana-rpc-server
+/// passes `max_message_bytes` / `max_frame_bytes` to tungstenite as INBOUND
+/// read limits only, so a server reply may be larger than one MiB. What this
+/// cap protects is the control plane's character: a 1 MiB raw blob is ~1.37
+/// MiB once base64 encoded (plus the JSON envelope) — far more than a console
+/// control message should carry, so bulk bytes belong on
+/// `GET /api/v1/blob/{hash}`. The size is checked against the store's
+/// recorded length BEFORE the bytes are loaded (see [read_blob_capped]), and
+/// the cap keeps the lane's rule that a payload it should not carry is an
+/// ERROR, never a silently truncated reply.
 pub const MAX_RPC_BLOB_BYTES: usize = 1024 * 1024;
 
 /// An explicit refusal this module decided on, shaped exactly like a
@@ -941,6 +1096,14 @@ fn not_found_error(message: impl Into<String>) -> JsonRpcError {
 fn internal_error(context: &str, error: impl std::fmt::Display) -> JsonRpcError {
     tracing::error!("{context}: {error}");
     typed_error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+}
+
+/// Serialize one wire result. Every browse/diff answer is built from a
+/// ts-rs-exported struct, never a bare `json!` literal, so the generated
+/// TypeScript and the serialized shape cannot drift; a failure here is our
+/// bug, hence an internal error, never a caller error.
+fn wire_result<T: Serialize>(value: &T, context: &str) -> Result<Value, JsonRpcError> {
+    serde_json::to_value(value).map_err(|error| internal_error(&format!("{context} result"), error))
 }
 
 /// Wire spelling of a tree entry kind.
@@ -1004,10 +1167,24 @@ async fn changed_paths<O: ObjectStore>(
     object_store: &O,
     base_entries: &[TreeEntry],
     head_entries: &[TreeEntry],
-) -> Vec<FileDiff> {
+) -> Vec<FileDiffWire> {
     let mut files = diff_snapshots_recursive(base_entries, head_entries, "", object_store).await;
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    files
+    files.into_iter().map(file_diff_wire).collect()
+}
+
+/// Map libnoa's diff enum onto the console's lowercase wire spelling. The
+/// library enum keeps its published serde wire; this is the only place the
+/// two spellings meet.
+fn file_diff_wire(diff: FileDiff) -> FileDiffWire {
+    FileDiffWire {
+        path: diff.path,
+        kind: match diff.kind {
+            DiffKind::Added => FileDiffKindWire::Added,
+            DiffKind::Modified => FileDiffKindWire::Modified,
+            DiffKind::Deleted => FileDiffKindWire::Deleted,
+        },
+    }
 }
 
 /// `snapshots.get`: one snapshot record, or a typed 404.
@@ -1023,8 +1200,7 @@ async fn snapshot_get(state: &AppState, params: SnapshotGetParams) -> Result<Val
         }
         Err(error) => return Err(internal_error("snapshots.get snapshot read", error)),
     };
-    serde_json::to_value(&snapshot)
-        .map_err(|error| internal_error("snapshots.get serialization", error))
+    wire_result(&snapshot, "snapshots.get")
 }
 
 /// `tree.list`: one level of the tree named by `hash`, optionally after
@@ -1088,69 +1264,95 @@ async fn tree_list(state: &AppState, params: TreeListParams) -> Result<Value, Js
         })
         .collect();
     wires.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(json!({ "path": prefix, "entries": wires }))
+    wire_result(
+        &TreeListResult {
+            path: prefix,
+            entries: wires,
+        },
+        "tree.list",
+    )
 }
 
 /// `blob.get`: one blob's raw bytes, base64 encoded, plus its true size.
 ///
 /// A blob over [MAX_RPC_BLOB_BYTES] is refused as typed INVALID_PARAMS with
-/// the cap in the message -- the reply could not be one frame, and the HTTP
-/// blob route is the transport built for payloads that size.
+/// the cap in the message; the HTTP blob route is the transport built for
+/// payloads that size.
 async fn blob_get(state: &AppState, params: BlobGetParams) -> Result<Value, JsonRpcError> {
     let store = state
         .object_store()
         .map_err(|error| internal_error("blob.get object store", error))?;
     let hash = params.hash;
-    let data = match store.get_blob(&BlobId(hash.clone())).await {
+    let data = read_blob_capped(&store, &hash).await?;
+    let content = base64::engine::general_purpose::STANDARD.encode(&data);
+    wire_result(
+        &BlobGetResult {
+            hash,
+            encoding: "base64".to_string(),
+            content,
+            size: data.len(),
+        },
+        "blob.get",
+    )
+}
+
+/// The refusal for a blob past [MAX_RPC_BLOB_BYTES], naming the size and the
+/// REST route that is built for it.
+fn oversize_blob_error(hash: &str, len: usize) -> JsonRpcError {
+    JsonRpcError::invalid_params(&format!(
+        "blob '{hash}' is {len} bytes; this lane base64-encodes at most {MAX_RPC_BLOB_BYTES} bytes per reply (1 MiB raw is ~1.37 MiB once encoded), so fetch it over GET /api/v1/blob/{hash}"
+    ))
+}
+
+/// Load one blob while enforcing [MAX_RPC_BLOB_BYTES] BEFORE its bytes are
+/// materialised: the store's recorded length is checked first, and only a
+/// blob that passes is read. A backend that cannot report a length without
+/// reading (the [ObjectStore::blob_len] default is `None`) still gets the
+/// post-read check as a second line, but the common store refuses an oversize
+/// blob without ever allocating it.
+async fn read_blob_capped<O: ObjectStore>(store: &O, hash: &str) -> Result<Vec<u8>, JsonRpcError> {
+    let id = BlobId(hash.to_string());
+    match store.blob_len(&id).await {
+        Ok(Some(len)) if len > MAX_RPC_BLOB_BYTES => {
+            return Err(oversize_blob_error(hash, len));
+        }
+        Ok(_) => {}
+        Err(error) if is_object_not_found(&error) => {
+            return Err(not_found_error(format!("blob '{hash}' not found")));
+        }
+        Err(error) => return Err(internal_error("blob.get size probe", error)),
+    }
+    let data = match store.get_blob(&id).await {
         Ok(data) => data,
         Err(error) if is_object_not_found(&error) => {
             return Err(not_found_error(format!("blob '{hash}' not found")));
         }
         Err(error) => return Err(internal_error("blob.get blob read", error)),
     };
+    // Second line, for stores whose blob_len could not tell us the size.
     if data.len() > MAX_RPC_BLOB_BYTES {
-        return Err(JsonRpcError::invalid_params(&format!(
-            "blob '{hash}' is {} bytes; this lane base64-encodes at most {MAX_RPC_BLOB_BYTES} bytes per reply (the PLANA profile's frame budget is 1 MiB), so fetch it over GET /api/v1/blob/{hash}",
-            data.len()
-        )));
+        return Err(oversize_blob_error(hash, data.len()));
     }
-    let content = base64::engine::general_purpose::STANDARD.encode(&data);
-    Ok(json!({
-        "hash": hash,
-        "encoding": "base64",
-        "content": content,
-        "size": data.len(),
-    }))
+    Ok(data)
 }
 
-/// `diff.pr`: the PR's pinned base snapshot against its head workspace's
-/// CURRENT tip.
+/// `diff.pr`: which two snapshots the PR's changed files are measured
+/// between.
 ///
-/// The base side is `base_snapshot` (the base head as it was when the PR
-/// opened), not the base workspace's later tip; the head side is the
-/// workspace record's `head`, not `merge_snapshot` -- the console diffs the
-/// PR's own two sides, and a merged PR still answers the same way. The head
-/// snapshot id is part of the payload so a client can read files or diff
-/// again without a second lookup.
-async fn diff_pr(state: &AppState, params: PrNumberParams) -> Result<Value, JsonRpcError> {
+/// An OPEN PR answers the live pair the console shows: the base snapshot
+/// pinned when the PR opened, against the head workspace's CURRENT tip. A
+/// MERGED PR answers what actually landed: its `merge_snapshot` against
+/// `merge_snapshot.parents[0]` (the base tip at merge time), so the file list
+/// cannot drift when the head workspace advances afterwards. The result says
+/// which pair it used ([DiffPrSource]) and carries both snapshot ids, so the
+/// client can label the diff and hand the ids to `diff.snapshots` /
+/// `snapshots.get` without a second lookup.
+async fn diff_pr(state: &AppState, params: DiffPrParams) -> Result<Value, JsonRpcError> {
     let number = params.number;
     let record = match state.pr_store.get(number).await {
         Ok(Some(record)) => record,
         Ok(None) => return Err(not_found_error(format!("pull request #{number} not found"))),
         Err(error) => return Err(internal_error("diff.pr record read", error)),
-    };
-    let workspaces = state
-        .workspace_manager()
-        .map_err(|error| internal_error("diff.pr workspace store", error))?;
-    let head = match workspaces.get(&record.head).await {
-        Ok(Some(workspace)) => workspace,
-        Ok(None) => {
-            return Err(not_found_error(format!(
-                "head workspace '{}' of pull request #{number} not found",
-                record.head
-            )));
-        }
-        Err(error) => return Err(internal_error("diff.pr head workspace read", error)),
     };
     let snapshot_store = state
         .snapshot_store()
@@ -1158,23 +1360,83 @@ async fn diff_pr(state: &AppState, params: PrNumberParams) -> Result<Value, Json
     let object_store = state
         .object_store()
         .map_err(|error| internal_error("diff.pr object store", error))?;
-    let base_id = SnapshotId(record.base_snapshot);
+    let (base_id, head_id, source) = diff_pr_pair(state, &snapshot_store, &record).await?;
     let base_label = format!("base snapshot of pull request #{number}");
-    let head_label = format!(
-        "head snapshot of pull request #{number} (workspace '{}')",
-        record.head
-    );
+    let head_label = format!("head snapshot of pull request #{number}");
     let base_entries =
         snapshot_tree_entries(&snapshot_store, &object_store, &base_id, &base_label).await?;
     let head_entries =
-        snapshot_tree_entries(&snapshot_store, &object_store, &head.head, &head_label).await?;
+        snapshot_tree_entries(&snapshot_store, &object_store, &head_id, &head_label).await?;
     let files = changed_paths(&object_store, &base_entries, &head_entries).await;
-    Ok(json!({
-        "number": number,
-        "base": base_id.0,
-        "head": head.head.0,
-        "files": files,
-    }))
+    wire_result(
+        &DiffPrResult {
+            number,
+            base: base_id.0,
+            head: head_id.0,
+            source,
+            files,
+        },
+        "diff.pr",
+    )
+}
+
+/// The pair [diff_pr] diffs, plus where it came from.
+///
+/// A merged PR with its merge snapshot on file answers
+/// `merge_snapshot.parents[0]` against `merge_snapshot` itself. A merge
+/// snapshot that is absent, dangling, or has no parent falls back to the open
+/// pair and labels it [DiffPrSource::HeadTip], rather than failing a
+/// historical PR whose landed snapshot is simply not there to diff against.
+async fn diff_pr_pair<S: SnapshotStore>(
+    state: &AppState,
+    snapshot_store: &S,
+    record: &PrRecord,
+) -> Result<(SnapshotId, SnapshotId, DiffPrSource), JsonRpcError> {
+    if record.state == "merged" {
+        if let Some(merge_id) = record.merge_snapshot.as_deref() {
+            let merge_id = SnapshotId(merge_id.to_string());
+            match snapshot_store.get(&merge_id).await {
+                Ok(snapshot) => {
+                    if let Some(base) = snapshot.parents.first() {
+                        return Ok((base.clone(), snapshot.id, DiffPrSource::MergeSnapshot));
+                    }
+                    tracing::warn!(
+                        "diff.pr: merge snapshot {} of pull request #{} has no parents; diffing the open pair",
+                        merge_id,
+                        record.number
+                    );
+                }
+                Err(error) if is_snapshot_not_found(&error) => {
+                    tracing::warn!(
+                        "diff.pr: merge snapshot {} of pull request #{} is not on file; diffing the open pair",
+                        merge_id,
+                        record.number
+                    );
+                }
+                Err(error) => return Err(internal_error("diff.pr merge snapshot read", error)),
+            }
+        }
+    }
+    // The open pair: the pinned base snapshot against the head workspace's
+    // CURRENT tip.
+    let workspaces = state
+        .workspace_manager()
+        .map_err(|error| internal_error("diff.pr workspace store", error))?;
+    let head = match workspaces.get(&record.head).await {
+        Ok(Some(workspace)) => workspace,
+        Ok(None) => {
+            return Err(not_found_error(format!(
+                "head workspace '{}' of pull request #{} not found",
+                record.head, record.number
+            )));
+        }
+        Err(error) => return Err(internal_error("diff.pr head workspace read", error)),
+    };
+    Ok((
+        SnapshotId(record.base_snapshot.clone()),
+        head.head,
+        DiffPrSource::HeadTip,
+    ))
 }
 
 /// `diff.snapshots`: the same changed-path list for any two snapshots, with
@@ -1196,7 +1458,7 @@ async fn diff_snapshots_rpc(
     let head_entries =
         snapshot_tree_entries(&snapshot_store, &object_store, &head, "head snapshot").await?;
     let files = changed_paths(&object_store, &base_entries, &head_entries).await;
-    Ok(json!({ "files": files }))
+    wire_result(&DiffSnapshotsResult { files }, "diff.snapshots")
 }
 
 #[cfg(test)]
@@ -1333,9 +1595,46 @@ mod tests {
             .unwrap();
     }
 
+    /// A merge snapshot as `pr_handlers::merge_pr` records it: first parent =
+    /// the base workspace's head at merge time, tree = the merged result.
+    async fn put_merge_snapshot(
+        state: &AppState,
+        tree_hash: &str,
+        workspace: &str,
+        parent: &SnapshotId,
+        timestamp: u64,
+    ) -> SnapshotId {
+        let parents = vec![parent.clone()];
+        let id = content_addressed_snapshot_id_with_ts(
+            tree_hash, &parents, workspace, "lab", "merged", timestamp,
+        );
+        state
+            .snapshot_store()
+            .unwrap()
+            .store(&Snapshot {
+                id: id.clone(),
+                tree_hash: tree_hash.to_string(),
+                parents,
+                workspace: workspace.to_string(),
+                author: "lab".to_string(),
+                timestamp,
+                message: "merged".to_string(),
+            })
+            .await
+            .unwrap();
+        id
+    }
+
     /// A PR whose head is a workspace name (not a snapshot), mirroring what
-    /// `prs.create` stores.
-    async fn put_pr(state: &AppState, base_snapshot: &str, head: &str, pr_state: &str) -> u64 {
+    /// `prs.create` stores. `merge_snapshot` carries whatever the fixture's
+    /// PR state holds: a real merge snapshot, a dangling id, or none.
+    async fn put_pr(
+        state: &AppState,
+        base_snapshot: &str,
+        head: &str,
+        pr_state: &str,
+        merge_snapshot: Option<&str>,
+    ) -> u64 {
         state
             .pr_store
             .create(PrRecord {
@@ -1349,9 +1648,7 @@ mod tests {
                 base_snapshot: base_snapshot.to_string(),
                 author: "lab".to_string(),
                 created_at: 1,
-                // Deliberately set: diff.pr must ignore it and use the head
-                // workspace's tip.
-                merge_snapshot: Some("noa_merge_ignored".to_string()),
+                merge_snapshot: merge_snapshot.map(str::to_string),
                 metadata: None,
             })
             .await
@@ -1470,6 +1767,29 @@ mod tests {
         assert_eq!(body["result"]["name"], "viewer");
         assert_eq!(body["result"]["role"], "reader");
         assert!(!body.to_string().contains(&reader), "token echoed: {body}");
+    }
+
+    /// The SHAPE is the guarantee: `me` answers exactly `{name, role}`. A raw
+    /// token echo, a HASH of the token, or any other added field fails here --
+    /// a substring check alone cannot see credential-derived material, which
+    /// is exactly how the mutation lane's token_sha256 echo survived.
+    #[tokio::test]
+    async fn me_answers_exactly_name_and_role() {
+        let (_tmp, app, reader) = service().await;
+        for token in [TOKEN, reader.as_str()] {
+            let (status, body) = post(&app, RPC_PATH, call("me", json!({})), Some(token)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let result = body["result"]
+                .as_object()
+                .unwrap_or_else(|| panic!("me result is not an object: {body}"));
+            let mut keys: Vec<&str> = result.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                ["name", "role"],
+                "me must answer exactly name and role: {body}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1653,10 +1973,118 @@ mod tests {
         assert_eq!(body["error"]["data"]["http_status"], 404);
     }
 
+    /// An object store that counts `get_blob` calls, so the cap test can prove
+    /// the refusal happens on the STORED length: an oversize blob is never
+    /// read (and therefore never allocated) on this route.
+    #[derive(Default)]
+    struct CountingStore {
+        blobs: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+        get_blob_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingStore {
+        fn get_blob_calls(&self) -> usize {
+            self.get_blob_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for CountingStore {
+        async fn put_blob(&self, content: &[u8]) -> crate::error::Result<BlobId> {
+            let id = BlobId(crate::object::sha256_hex(content));
+            self.blobs
+                .lock()
+                .unwrap()
+                .insert(id.0.clone(), content.to_vec());
+            Ok(id)
+        }
+
+        async fn get_blob(&self, id: &BlobId) -> crate::error::Result<Vec<u8>> {
+            self.get_blob_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.blobs
+                .lock()
+                .unwrap()
+                .get(&id.0)
+                .cloned()
+                .ok_or_else(|| crate::error::NoaError::ObjectNotFound { id: id.0.clone() }.into())
+        }
+
+        async fn blob_len(&self, id: &BlobId) -> crate::error::Result<Option<usize>> {
+            self.blobs
+                .lock()
+                .unwrap()
+                .get(&id.0)
+                .map(|content| content.len())
+                .map(Some)
+                .ok_or_else(|| crate::error::NoaError::ObjectNotFound { id: id.0.clone() }.into())
+        }
+
+        async fn has_blob(&self, id: &BlobId) -> crate::error::Result<bool> {
+            Ok(self.blobs.lock().unwrap().contains_key(&id.0))
+        }
+
+        async fn put_tree(&self, _entries: &TreeEntries) -> crate::error::Result<TreeId> {
+            anyhow::bail!("trees are not part of this test store")
+        }
+
+        async fn get_tree(&self, _id: &TreeId) -> crate::error::Result<TreeEntries> {
+            anyhow::bail!("trees are not part of this test store")
+        }
+
+        async fn has_tree(&self, _id: &TreeId) -> crate::error::Result<bool> {
+            anyhow::bail!("trees are not part of this test store")
+        }
+    }
+
+    /// The cap is enforced on the stored length BEFORE the bytes are read:
+    /// the oversize refusal never calls `get_blob`, and a blob exactly at the
+    /// cap is read exactly once.
+    #[tokio::test]
+    async fn blob_get_refuses_oversize_before_reading_the_bytes() {
+        let store = CountingStore::default();
+
+        let over = vec![b'x'; MAX_RPC_BLOB_BYTES + 1];
+        let over_hash = store.put_blob(&over).await.unwrap().0;
+        let error = read_blob_capped(&store, &over_hash).await.unwrap_err();
+        assert_eq!(error.code, error_codes::INVALID_PARAMS, "{error:?}");
+        assert!(
+            error.message.contains("1048576"),
+            "refusal must name the cap: {}",
+            error.message
+        );
+        assert_eq!(
+            store.get_blob_calls(),
+            0,
+            "the oversize refusal read the bytes anyway"
+        );
+
+        let at_cap = vec![b'y'; MAX_RPC_BLOB_BYTES];
+        let at_cap_hash = store.put_blob(&at_cap).await.unwrap().0;
+        let data = read_blob_capped(&store, &at_cap_hash).await.unwrap();
+        assert_eq!(data, at_cap);
+        assert_eq!(store.get_blob_calls(), 1);
+
+        // A missing blob 404s from the size probe, without a read.
+        let missing = "0".repeat(64);
+        let error = read_blob_capped(&store, &missing).await.unwrap_err();
+        assert_eq!(
+            error
+                .data
+                .as_ref()
+                .and_then(|data| data["http_status"].as_u64()),
+            Some(404),
+            "{error:?}"
+        );
+        assert_eq!(store.get_blob_calls(), 1);
+    }
+
     /// base: a.txt / b.txt / keep.txt; head: a.txt changed, b.txt deleted,
-    /// c.txt added. The PR is `merged` with a `merge_snapshot` set, which
-    /// diff.pr must ignore in favour of the head workspace's tip.
-    async fn diff_pr_fixture(state: &AppState) -> (u64, SnapshotId, SnapshotId) {
+    /// c.txt added. The PR is `merged` and carries a real merge snapshot whose
+    /// tree is the head tree: the landed result `diff.pr` must answer from
+    /// instead of the live head tip.
+    async fn diff_pr_fixture(state: &AppState) -> (u64, SnapshotId, SnapshotId, SnapshotId) {
         let base_tree = put_tree(
             state,
             vec![
@@ -1679,30 +2107,13 @@ mod tests {
         let head_snap = put_snapshot(state, &head_tree, "feat-x", 2000).await;
         put_workspace(state, "master", &base_snap).await;
         put_workspace(state, "feat-x", &head_snap).await;
-        let number = put_pr(state, &base_snap.0, "feat-x", "merged").await;
-        (number, base_snap, head_snap)
+        let merge_snap = put_merge_snapshot(state, &head_tree, "master", &base_snap, 3000).await;
+        let number = put_pr(state, &base_snap.0, "feat-x", "merged", Some(&merge_snap.0)).await;
+        (number, base_snap, head_snap, merge_snap)
     }
 
-    #[tokio::test]
-    async fn diff_pr_returns_the_head_tip_and_exactly_the_changed_files() {
-        let (_tmp, app, _reader, state) = fixture().await;
-        let (number, base_snap, head_snap) = diff_pr_fixture(&state).await;
-
-        let (status, body) = post(
-            &app,
-            RPC_PATH,
-            call("diff.pr", json!({ "number": number })),
-            Some(TOKEN),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let result = &body["result"];
-        assert_eq!(result["number"].as_u64(), Some(number));
-        assert_eq!(result["base"].as_str(), Some(base_snap.0.as_str()));
-        // The tip comes from the workspace record, not merge_snapshot.
-        assert_eq!(result["head"].as_str(), Some(head_snap.0.as_str()));
-
-        let pairs: Vec<(&str, &str)> = result["files"]
+    fn result_pairs(result: &JsonValue) -> Vec<(&str, &str)> {
+        result["files"]
             .as_array()
             .unwrap()
             .iter()
@@ -1712,15 +2123,116 @@ mod tests {
                     file["kind"].as_str().unwrap(),
                 )
             })
-            .collect();
+            .collect()
+    }
+
+    /// A merged PR answers the squash result -- `merge_snapshot` against its
+    /// first parent -- and labels it. The answer must NOT drift when the head
+    /// workspace advances after the merge.
+    #[tokio::test]
+    async fn diff_pr_answers_a_merged_pr_with_its_merge_snapshot() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let (number, base_snap, _head_snap, merge_snap) = diff_pr_fixture(&state).await;
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("diff.pr", json!({ "number": number })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let result: JsonValue = body["result"].clone();
+        assert_eq!(result["number"].as_u64(), Some(number));
+        assert_eq!(result["source"], "merge-snapshot");
+        assert_eq!(result["base"].as_str(), Some(base_snap.0.as_str()));
+        assert_eq!(result["head"].as_str(), Some(merge_snap.0.as_str()));
         assert_eq!(
-            pairs,
+            result_pairs(&result),
             vec![
                 ("a.txt", "modified"),
                 ("b.txt", "deleted"),
                 ("c.txt", "added"),
             ]
         );
+
+        // The head workspace moves on (a later snapshot lands there); a merged
+        // PR's diff is the frozen merge result and must not move with it.
+        let later_tree = put_tree(&state, vec![blob_entry("later.txt", "later")]).await;
+        let later_snap = put_snapshot(&state, &later_tree, "feat-x", 4000).await;
+        put_workspace(&state, "feat-x", &later_snap).await;
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("diff.pr", json!({ "number": number })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["result"], result,
+            "a merged PR's diff drifted with the head workspace: {body}"
+        );
+    }
+
+    /// An open PR answers the live pair: the pinned base snapshot against the
+    /// head workspace's current tip, labelled `head-tip`.
+    #[tokio::test]
+    async fn diff_pr_answers_an_open_pr_with_the_head_tip() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let (_, base_snap, head_snap, _merge_snap) = diff_pr_fixture(&state).await;
+        let open = put_pr(&state, &base_snap.0, "feat-x", "open", None).await;
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("diff.pr", json!({ "number": open })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let result = &body["result"];
+        assert_eq!(result["source"], "head-tip");
+        assert_eq!(result["base"].as_str(), Some(base_snap.0.as_str()));
+        assert_eq!(result["head"].as_str(), Some(head_snap.0.as_str()));
+        assert_eq!(
+            result_pairs(result),
+            vec![
+                ("a.txt", "modified"),
+                ("b.txt", "deleted"),
+                ("c.txt", "added"),
+            ]
+        );
+    }
+
+    /// A merged PR whose merge snapshot is not on file falls back to the open
+    /// pair -- and labels it, so the console can say why the diff is floating.
+    #[tokio::test]
+    async fn a_merged_pr_without_its_merge_snapshot_falls_back_to_the_head_tip() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let (_, base_snap, head_snap, _merge_snap) = diff_pr_fixture(&state).await;
+        let dangling = put_pr(
+            &state,
+            &base_snap.0,
+            "feat-x",
+            "merged",
+            Some("noa_merge_missing"),
+        )
+        .await;
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("diff.pr", json!({ "number": dangling })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let result = &body["result"];
+        assert_eq!(result["source"], "head-tip");
+        assert_eq!(result["base"].as_str(), Some(base_snap.0.as_str()));
+        assert_eq!(result["head"].as_str(), Some(head_snap.0.as_str()));
     }
 
     /// Every missing piece of a diff.pr fixture is named in the typed error,
@@ -1751,7 +2263,7 @@ mod tests {
         );
 
         // Head workspace gone.
-        let orphan = put_pr(&state, &base_snap.0, "gone-ws", "open").await;
+        let orphan = put_pr(&state, &base_snap.0, "gone-ws", "open", None).await;
         let (status, body) = post(
             &app,
             RPC_PATH,
@@ -1771,7 +2283,7 @@ mod tests {
 
         // Base snapshot gone (the head side is intact).
         put_workspace(&state, "feat-y", &base_snap).await;
-        let stale = put_pr(&state, "noa_missing_base", "feat-y", "open").await;
+        let stale = put_pr(&state, "noa_missing_base", "feat-y", "open", None).await;
         let (status, body) = post(
             &app,
             RPC_PATH,
@@ -1793,7 +2305,7 @@ mod tests {
     #[tokio::test]
     async fn diff_snapshots_compares_any_two_and_404s_on_a_missing_side() {
         let (_tmp, app, _reader, state) = fixture().await;
-        let (_, base_snap, head_snap) = diff_pr_fixture(&state).await;
+        let (_, base_snap, head_snap, _merge_snap) = diff_pr_fixture(&state).await;
 
         let (status, body) = post(
             &app,
@@ -2112,13 +2624,63 @@ mod tests {
         assert!(body.get("result").is_none());
     }
 
-    /// The generated contract is whole and numeric: every binding file is
+    /// Binding files the `ts(export_to = ...)` attribute declares into the
+    /// console bindings directory, scanned recursively under src/. Deriving
+    /// the expected set from the declarations (rather than a hand-maintained
+    /// count) covers a new type the moment it is declared and makes a deleted
+    /// file impossible to miss behind a stale floor.
+    const BINDINGS_PREFIX: &str = "../packages/webui/src/bindings/";
+
+    fn declared_binding_files(dir: &std::path::Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                declared_binding_files(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                for (index, marker) in source.match_indices(BINDINGS_PREFIX) {
+                    let rest = &source[index + marker.len()..];
+                    let Some(end) = rest.find('"') else {
+                        continue;
+                    };
+                    let file = &rest[..end];
+                    // The prefix also appears in this helper's own source
+                    // (the constant above and the docs); only a quoted .ts
+                    // target is a declaration.
+                    if file.ends_with(".ts") {
+                        out.push(file.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The generated contract is whole and numeric: the files under
+    /// bindings/ are EXACTLY the `export_to` targets declared in src/ (nothing
+    /// missing, nothing orphaned, one file per type), every one is
     /// re-exported by the barrel, and no i64/u64 leaked ts-rs's `bigint`
     /// default (JSON numbers are `number` on the wire).
     #[test]
     fn every_generated_binding_is_exported_and_stays_numeric() {
-        let dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("packages/webui/src/bindings");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = root.join("packages/webui/src/bindings");
+        let mut declared = Vec::new();
+        declared_binding_files(&root.join("src"), &mut declared);
+        declared.sort();
+        assert!(
+            !declared.is_empty(),
+            "no #[ts(export_to)] target found in src/"
+        );
+        for pair in declared.windows(2) {
+            assert_ne!(
+                pair[0], pair[1],
+                "two types export to the same bindings file: {pair:?}"
+            );
+        }
+
         let barrel = std::fs::read_to_string(dir.join("index.ts")).unwrap();
         let mut files: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
@@ -2126,7 +2688,10 @@ mod tests {
             .filter(|name| name.ends_with(".ts") && name != "index.ts")
             .collect();
         files.sort();
-        assert!(files.len() >= 17, "bindings missing: {files:?}");
+        assert_eq!(
+            files, declared,
+            "bindings/ and the #[ts(export_to)] declarations in src/ disagree"
+        );
         for file in &files {
             let stem = file.trim_end_matches(".ts");
             assert!(
@@ -2134,7 +2699,7 @@ mod tests {
                 "index.ts does not re-export {file}"
             );
             let source = std::fs::read_to_string(dir.join(file)).unwrap();
-            assert!(!source.contains("bigint"), "{file} leaks a bigint");
+            assert!(!source.contains("bigint"), "bigint in {file}");
         }
     }
 }

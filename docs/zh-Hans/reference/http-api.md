@@ -63,7 +63,7 @@ GET 仅 admin。
 对声明了 `kind` 的对端才发 `kind` 帧；`PLANA_RPC_WIRE_MODE` 可改为 `legacy`/`strict`，但配错的
 值会让服务**拒绝启动**而不是回落默认）。`op` 延迟通道与事件总线**尚未**挂载——方法表里
 没有会延迟的调用）。方法表里的前十六方法回放 REST 的业务实现——两辆车，一套逻辑；后六个是
-只读的浏览/比较端点（REST 车道没有对应实现），直接读存储，见下文解析规则。
+只读的浏览/比较端点（其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余四个没有），直接读存储，见下文解析规则。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
 （浏览器 WebSocket 唯一可用的承载）。bootstrap token 与用户 token 走同一条判定（常量时间），
@@ -94,37 +94,50 @@ GET 仅 admin。
 | `users.list` | `GET /api/v1/users` | **admin** |
 | `me` | —（连接身份） | read |
 | `snapshots.get` | — | read |
-| `tree.list` | — | read |
-| `blob.get` | — | read |
+| `tree.list` | `GET /api/v1/tree/{hash}`（形状不同） | read |
+| `blob.get` | `GET /api/v1/blob/{hash}`（形状不同） | read |
 | `diff.pr` | — | read |
 | `diff.snapshots` | — | read |
 
-参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参），结果就是对应 REST 响应的 JSON 体；
-例如 `repos.list` 返回 `{"repos": [...]}`。
+参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；前十六个方法的结果就是对应 REST 响应的 JSON 体
+（例如 `repos.list` 返回 `{"repos": [...]}`），后六个的形状见下。
 
-最后六行没有 REST 对等端点：REST 车道没有单快照、树遍历、PR diff 与身份端点，所以它们
-直接读对象 / 快照 / 工作区 / PR 存储。解析规则就是契约：
+最后六个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`
+在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
+`GET /api/v1/tree/{hash}`），但**形状不同**——REST 的树条目用大写 `kind` 且不带 `path`，
+RPC 侧两者都多带字段。六个端点都直接读对象 / 快照 / 工作区 / PR 存储，解析规则就是契约：
 
-- `me`：返回**连接身份** `{ name, role }`（bootstrap 或用户 token 解析出的身份），
-  永不回显 token 本身。
+- `me`：返回**连接身份**，且恰好是 `{ name, role }` 两个字段（bootstrap 或用户 token 解析出
+  的身份）；不含 token、token 的哈希或任何其他字段——形状本身就是这条承诺的保证。
 - `snapshots.get { id }`：返回快照记录（形状同 `snapshots.list` 的元素）；未知 id
   （含 `noa_empty` 哨兵）→ 带 `data.http_status = 404` 的 `-32602`。
 - `tree.list { hash, path? }`：`hash` 是**树**哈希；`path` 逐段下钻，每段必须解析到
   `Tree` 条目（缺失、或路径中段是文件 → 404）。返回一层 `{ path, entries }`，
   `entries[]` 为 `{ name, kind, id, path }`；`path` 是自根的完整路径，按 name 排序；
   `kind` ∈ `blob|tree|executable|symlink|gitlink`。
-- `blob.get { hash }`：返回 `{ hash, encoding: "base64", content, size }`；原始字节
-  超过 1 MiB 的 blob 直接拒绝（`-32602`，消息里给出上限）：profile 的单帧预算就是
-  1 MiB，更大的文件不是 RPC 材料，走 `GET /api/v1/blob/{hash}`；缺失 → 404。
-- `diff.pr { number }`：`base` = PR 创建时钉住的 `base_snapshot`，`head` = `head`
-  工作区**当前** tip 的快照 id（不是 `merge_snapshot`；已合并的 PR 同样作答）。两侧快照
-  的树用 `diff_snapshots_recursive` 递归比较，`files[]` 为 `{ path, kind }`，
-  `kind` ∈ `added|modified|deleted`，按 path 排序；head 工作区或任一侧快照缺失 →
-  点名缺口的 404。返回的 head id 可直接交给 `diff.snapshots` / `blob.get` 复用。
+- `blob.get { hash }`：返回 `{ hash, encoding: "base64", content, size }`；原始字节超过
+  1 MiB 的 blob 在**读取前**就按存储长度拒绝（`-32602`，消息里给出上限）。这个 1 MiB 是
+  **入站**帧上限（profile 的 `max_frame_bytes` 只约束客户端发来的帧），profile 没有出站上限；
+  但 1 MiB 原始字节 base64 后约 1.37 MiB，一条这么大的回复已不适合控制面车道——控制面 blob
+  保持小，大文件走 `GET /api/v1/blob/{hash}`；缺失 → 404。
+- `diff.pr { number }`：按 PR 状态回答**不同的两对快照**，并在 `source` 里说明用的是哪对。
+  `open` 时 `base` = PR 创建时钉住的 `base_snapshot`，`head` = `head` 工作区**当前** tip 的
+  快照 id，`source = "head-tip"`；`merged` 且合并快照在库时回答**落地结果**：
+  `base = merge_snapshot.parents[0]`（合并时的 base tip），`head = merge_snapshot` 本身，
+  `source = "merge-snapshot"`——已合并 PR 的文件列表因此不会随 head 工作区继续前进而改变。
+  已合并但 `merge_snapshot` 不在库（缺失 / 悬空 / 无父）时回退到 open 对，同样以
+  `source = "head-tip"` 标注。两侧快照的树用 `diff_snapshots_recursive` 递归比较，
+  `files[]` 为 `{ path, kind }`，`kind` ∈ `added|modified|deleted`，按 path 排序；head
+  工作区或任一侧快照缺失 → 点名缺口的 404。返回的 `base` / `head` 是**快照 id**，同一对可
+  直接交给 `diff.snapshots` 复用；要读该快照的文件则先 `snapshots.get { id }` 取
+  `tree_hash`，再 `tree.list { hash: tree_hash }`，其中 `entries[].id` 才是 `blob.get`
+  要的 hash（快照 id 不是 tree / blob hash）。
 - `diff.snapshots { base, head }`：同样的 `files[]`，没有 PR 包装（供分支 / 提交对比）。
 
-**类型契约**：控制台消费的线类型由 Rust 侧单一声明——`#[derive(TS)]` 在 `cargo test` 时导出到
-`packages/webui/src/bindings/`（每类型一文件）。改了 Rust 结构而不提交生成的 TS，CI 会红。
+**类型契约**：控制台消费的线类型（含六个浏览/比较方法的参数与结果）由 Rust 侧单一声明——
+`#[derive(TS)]` 在 `cargo test` 时导出到 `packages/webui/src/bindings/`（每类型一个文件），
+测试还会核对 bindings 目录里的文件与 `#[ts(export_to)]` 声明**完全一致**（无缺、无孤儿）。
+改了 Rust 结构而不提交生成的 TS，CI 会红。
 
 **探针**：`GET /api/health` 不需鉴权（服务面把探针豁免于 RPC/鉴权之外），返回
 `{"status":"ok","service":"noa-server","version":"…","auth":"token|unconfigured"}`，
