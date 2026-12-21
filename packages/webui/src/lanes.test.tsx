@@ -12,6 +12,8 @@ import { useAsyncData } from "./composables/useAsyncData";
 import { installNoaI18n } from "./i18n";
 import { router } from "./router";
 import DashboardView from "./views/DashboardView";
+import ProjectOverviewView from "./views/projects/ProjectOverviewView";
+import UsersView from "./views/access/UsersView";
 
 // Behaviour pins that each exist because a mutation survived everything
 // else. They are kept together because they share one harness: the real
@@ -163,6 +165,61 @@ describe("lane behaviour pins", () => {
       expect(wrapper.text()).not.toContain("demo");
     } finally {
       wrapper.unmount();
+    }
+  });
+
+  it("a failed poll over a loaded project overview keeps the body", async () => {
+    const pageRouter = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: "/projects/:project", component: { render: () => null } }],
+    });
+    await pageRouter.push("/projects/demo");
+    await pageRouter.isReady();
+    const Host = defineComponent({
+      setup() {
+        provideActionBar();
+        return () => h(ProjectOverviewView);
+      },
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const wrapper = mount(Host, { global: { plugins: [createPinia(), pageRouter] } });
+      await flushPromises();
+      await nextTick();
+      await flushPromises();
+      expect(wrapper.text()).toContain("/git/demo");
+      handler = async () => jsonResponse({}, 500);
+      await vi.advanceTimersByTimeAsync(30_000);
+      await flushPromises();
+      expect(wrapper.text()).toContain("/git/demo");
+      wrapper.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the users page stops asking after a 403", async () => {
+    handler = forbiddenUsers;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const pageRouter = makeRouter();
+      await pageRouter.push("/");
+      await pageRouter.isReady();
+      const Host = defineComponent({
+        setup() {
+          provideActionBar();
+          return () => h(UsersView);
+        },
+      });
+      const wrapper = mount(Host, { global: { plugins: [createPinia(), pageRouter] } });
+      await flushPromises();
+      expect(count("/api/v1/users")).toBe(1);
+      await vi.advanceTimersByTimeAsync(30_000);
+      await flushPromises();
+      expect(count("/api/v1/users")).toBe(1);
+      wrapper.unmount();
+    } finally {
+      vi.useRealTimers();
     }
   });
 

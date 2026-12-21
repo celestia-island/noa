@@ -399,7 +399,9 @@ export default defineComponent({
 
         <PageState
           loading={project.loading.value && !project.data.value}
-          error={project.error.value}
+          // A failed poll over a project already on screen is not a wipe: the
+          // error state replaces the body only when nothing ever loaded.
+          error={project.data.value ? null : project.error.value}
           empty={!projectName.value}
           emptyTitle={t("error.notFound.title")}
           emptyDescription={t("error.notFound.description")}

@@ -4,7 +4,7 @@ import { HkCard, HkPageHeader, HkStatCard } from "@celestia-island/hikari";
 
 import { gateway } from "@/api/gateway";
 import { PageState } from "@/components/PageState";
-import { useAsyncData } from "@/composables/useAsyncData";
+import { useAsyncData, useForbiddenPause } from "@/composables/useAsyncData";
 import { useT } from "@/i18n";
 
 /** The three server roles (`server::user_registry::ROLES`). */
@@ -44,9 +44,11 @@ export default defineComponent({
   setup() {
     const { t } = useT();
 
-    const users = useAsyncData(() => gateway.listUsers(), {
+    const forbidden = useForbiddenPause();
+    const users = useAsyncData(forbidden.wrap(() => gateway.listUsers()), {
       poll: true,
       label: () => t("users.title"),
+      pause: forbidden.pause,
     });
 
     const counts = computed<Record<GlobalRole, number | null>>(() => {

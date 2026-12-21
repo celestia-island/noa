@@ -4,7 +4,7 @@ import { HkAdminTablePage, HkPageHeader } from "@celestia-island/hikari";
 
 import { gateway } from "@/api/gateway";
 import { PageState } from "@/components/PageState";
-import { useAsyncData, useErrorCopy } from "@/composables/useAsyncData";
+import { useAsyncData, useErrorCopy, useForbiddenPause } from "@/composables/useAsyncData";
 import { useRelativeTime, useT } from "@/i18n";
 
 /**
@@ -30,9 +30,11 @@ export default defineComponent({
     const { t } = useT();
     const relativeTime = useRelativeTime();
 
-    const users = useAsyncData(() => gateway.listUsers(), {
+    const forbidden = useForbiddenPause();
+    const users = useAsyncData(forbidden.wrap(() => gateway.listUsers()), {
       poll: true,
       label: () => t("users.title"),
+      pause: forbidden.pause,
     });
 
     const columns = computed(() => [

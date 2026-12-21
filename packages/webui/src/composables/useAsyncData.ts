@@ -131,3 +131,22 @@ export function useErrorCopy(
   });
 }
 
+/** Wrap a loader so a 403 LATCHES the lane paused: the role will not change
+ *  on its own, so the page stops asking every 30 s, the status light stays
+ *  green, and the page reads `paused.value` to hide what the role cannot see.
+ * Every other error passes through unchanged (still stale, still retried). */
+export function useForbiddenPause() {
+  const paused = ref(false);
+  return {
+    paused,
+    pause: () => paused.value,
+    wrap: <T>(loader: () => Promise<T>) => async (): Promise<T> => {
+      try {
+        return await loader();
+      } catch (error) {
+        if (error instanceof GatewayError && error.kind === "forbidden") paused.value = true;
+        throw error;
+      }
+    },
+  };
+}
