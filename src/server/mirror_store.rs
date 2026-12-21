@@ -18,7 +18,8 @@ pub(crate) const MIRROR_JOBS: TableDefinition<&str, &[u8]> = TableDefinition::ne
 /// A scheduled replication job. `remote_url` must not embed credentials —
 /// the engine injects auth via `GIT_ASKPASS` at run time so secrets never
 /// reach argv, stored config, or logs.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/mirror_job.ts")]
 pub struct MirrorJob {
     /// Slug, `^[a-z0-9][a-z0-9-]{0,63}$`.
     pub name: String,
@@ -54,6 +55,7 @@ pub struct MirrorJob {
     pub canary_push: bool,
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number | null")]
     pub last_run_us: Option<i64>,
     /// `ok` | `error`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

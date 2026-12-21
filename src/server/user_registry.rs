@@ -37,6 +37,32 @@ const USERS: TableDefinition<&str, &[u8]> = TableDefinition::new("users");
 
 pub const ROLES: [&str; 3] = ["admin", "operator", "reader"];
 
+/// The PUBLIC projection of a user row: what the API answers, and what the
+/// generated TypeScript binding declares.
+///
+/// The stored row ([`UserEntry`]) also carries `token_sha256`; that field is
+/// secret material and is NEVER part of this projection, so the REST handler
+/// and the RPC lane cannot drift into leaking it.
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/user_record.ts")]
+pub struct UserRecord {
+    pub name: String,
+    /// `admin` | `operator` | `reader`.
+    pub role: String,
+    #[ts(type = "number")]
+    pub created_us: i64,
+}
+
+impl From<&UserEntry> for UserRecord {
+    fn from(entry: &UserEntry) -> Self {
+        UserRecord {
+            name: entry.name.clone(),
+            role: entry.role.clone(),
+            created_us: entry.created_us,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserEntry {
     pub name: String,
@@ -254,15 +280,7 @@ fn constant_time_eq_hex(a: &str, b: &str) -> bool {
 // --- HTTP handlers (W2c slice 1) — all admin-only ---
 
 fn user_json(entry: UserEntry) -> Response {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "name": entry.name,
-            "role": entry.role,
-            "created_us": entry.created_us,
-        })),
-    )
-        .into_response()
+    (StatusCode::OK, Json(UserRecord::from(&entry))).into_response()
 }
 
 fn json_err(code: StatusCode, msg: &str) -> Response {
@@ -293,14 +311,10 @@ pub async fn list_users(
         return *resp;
     }
     match state.user_registry.list().await {
-        Ok(users) => (
-            StatusCode::OK,
-            Json(json!({ "users": users
-                .iter()
-                .map(|u| json!({ "name": u.name, "role": u.role, "created_us": u.created_us }))
-                .collect::<Vec<_>>() })),
-        )
-            .into_response(),
+        Ok(users) => {
+            let rows: Vec<UserRecord> = users.iter().map(UserRecord::from).collect();
+            (StatusCode::OK, Json(json!({ "users": rows }))).into_response()
+        }
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }

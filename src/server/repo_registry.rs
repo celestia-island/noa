@@ -29,7 +29,8 @@ use crate::snapshot::EMPTY_SNAPSHOT;
 
 const REPOS: TableDefinition<&str, &[u8]> = TableDefinition::new("repos");
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/repo_entry.ts")]
 pub struct RepoEntry {
     /// Repo name = clone URL segment = mirror job name.
     /// `^[a-z0-9][a-z0-9-]{0,63}$`.
@@ -46,6 +47,7 @@ pub struct RepoEntry {
     #[serde(default = "default_origin")]
     pub origin: String,
     /// Unix microseconds at registration.
+    #[ts(type = "number")]
     pub created_us: i64,
 }
 
@@ -572,6 +574,37 @@ pub async fn get_repo(State(state): State<AppState>, Path(name): Path<String>) -
         Ok(None) => json_err(StatusCode::NOT_FOUND, &format!("repo '{name}' not found")),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
+}
+
+/// The `POST /api/v1/repos` body, written down once.
+///
+/// The REST handler reads these fields out of the raw JSON object because it
+/// has two registration modes and reports their errors itself; this type is
+/// what the RPC lane (`repos.register`) parses, and it is the single
+/// written-down shape behind the generated TypeScript binding. Every field is
+/// optional on the wire: an absent name fails the registry's own validation
+/// (400), exactly as on the REST lane.
+#[derive(Debug, Default, Serialize, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/register_repo_body.ts"
+)]
+pub struct RegisterRepoBody {
+    /// Repo name, matching ^[a-z0-9][a-z0-9-]{0,63}$.
+    #[serde(default)]
+    pub name: String,
+    /// Human description (at most 512 bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Branch clones advertise and create-empty points at (default master);
+    /// absent means 'no opinion' and preserves the stored value on update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    /// Create the row AND its initial `<name>/<branch>` ref at the empty-head
+    /// sentinel in one transaction (create-only: an existing row or ref is a
+    /// 409, never an overwrite).
+    #[serde(default)]
+    pub initialize_empty: bool,
 }
 
 pub async fn register_repo(

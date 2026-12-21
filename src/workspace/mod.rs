@@ -40,14 +40,20 @@ pub fn validate_workspace_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/workspace.ts")]
 pub struct Workspace {
     pub name: String,
+    #[ts(as = "String")]
     pub head: SnapshotId,
+    #[ts(as = "String")]
     pub base: SnapshotId,
     pub agent_id: Option<String>,
+    #[ts(type = "number")]
     pub last_seq: u64,
+    #[ts(type = "number")]
     pub created_at: u64,
+    #[ts(type = "number")]
     pub updated_at: u64,
 }
 

@@ -1,93 +1,32 @@
 // Wire types for the noa server API.
 //
-// These are HAND-WRITTEN today because the server speaks axum/handlers with
-// serde structs and no ts-rs export yet. The PLANA step of this branch
-// replaces this file with `#[derive(TS)]` output (ts-rs `export =` into
-// src/bindings) so the contract has exactly one author: the Rust side.
-// Until then every field here cites the struct it mirrors.
+// The Rust server is the ONE author of these shapes: every record below is
+// a ts-rs export (`#[ts(export)]` in src/, written by `cargo test` into
+// packages/webui/src/bindings/, CI-red when stale). This module only gives the console its
+// own nouns — the UI says "project" and "merge request" where the wire says
+// "repo" and "pr" — and keeps the two console-only types the server does
+// not (yet) export: the error class and the tree node (the files page lands
+// with its endpoint).
 
-/** Mirrors `server::pr_store::PrRecord`. */
-export interface MergeRequestRecord {
-  number: number;
-  repo: string;
-  title: string;
-  body: string;
-  /** `open` | `closed` | `merged`. */
-  state: string;
-  /** Base workspace name (merge target). */
-  base: string;
-  /** Head workspace name (merge source). */
-  head: string;
-  base_snapshot: string;
-  author: string;
-  /** Unix seconds. */
-  created_at: number;
-  merge_snapshot?: string | null;
-  metadata?: MergeRequestMetadata | null;
-}
+import type { PrMetadata, PrRecord, RepoEntry, RunRecord, Snapshot, UserRecord, Workspace } from "@/bindings";
 
-export interface MergeRequestMetadata {
-  [key: string]: unknown;
-}
+export { UserRecord as UserRecord, RunRecord as RunRecord };
+export type { PrMetadata as MergeRequestMetadata };
 
-/** Mirrors `server::repo_registry::RepoEntry`. */
-export interface ProjectRecord {
-  name: string;
-  description?: string | null;
-  default_branch: string;
-  /** `mirror` | `manual`. */
-  origin: string;
-  /** Unix microseconds. */
-  created_us: number;
-}
+/** `pr_store::PrRecord` — one merge request. */
+export type MergeRequestRecord = PrRecord;
 
-/** Mirrors `server::user_registry::UserEntry` (the public projection; the
- *  server never returns `token_sha256`). */
-export interface UserRecord {
-  name: string;
-  /** `admin` | `operator` | `reader`. */
-  role: string;
-  created_us: number;
-}
+/** `repo_registry::RepoEntry` — one repository (the console's "project"). */
+export type ProjectRecord = RepoEntry;
 
-/** Mirrors `server::run_registry::RunRecord`. */
-export interface RunRecord {
-  repo: string;
-  number: number;
-  head_sha: string;
-  kind: string;
-  /** `queued` | `running` | `success` | `failure` | `cancelled`. */
-  status: string;
-  actor: string;
-  started_us: number;
-  finished_us?: number | null;
-  log_ref?: string | null;
-  summary?: string | null;
-}
+/** `snapshot::Snapshot` — one commit (the console's "snapshot"). */
+export type SnapshotRecord = Snapshot;
 
-/** Mirrors the snapshot summary the server lists. */
-export interface SnapshotRecord {
-  id: string;
-  tree_hash: string;
-  parents: string[];
-  workspace: string;
-  author: string;
-  timestamp: number;
-  message: string;
-}
+/** `workspace::Workspace` — one per-agent working copy. */
+export type WorkspaceRecord = Workspace;
 
-/** Mirrors `handlers::list_workspaces`' entry. */
-export interface WorkspaceRecord {
-  name: string;
-  head: string;
-  base: string;
-  agent_id?: string | null;
-  last_seq: number;
-  created_at: number;
-  updated_at: number;
-}
-
-/** Mirrors a registry tree node (`handlers::get_tree`). */
+/** A registry tree node (`handlers::get_tree`). Not yet generated: the tree
+ *  endpoint has no typed export; the files page adds both together. */
 export interface TreeRecord {
   path: string;
   hash: string;

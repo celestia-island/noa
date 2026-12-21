@@ -2,7 +2,7 @@ use clap::Parser;
 use std::sync::Arc;
 
 use libnoa::server::github_broker::GithubBroker;
-use libnoa::server::{router, AppState};
+use libnoa::server::{router_with_rpc, AppState};
 
 static VERSION_TEXT: &str = concat!(
     env!("CARGO_PKG_VERSION"),
@@ -56,6 +56,10 @@ struct ServerApp {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Server-side warnings (a rejected PLANA_RPC_* value, an auth refusal,
+    // a mirror failure) are the operator's only window into this process:
+    // without a subscriber they are dropped on the floor.
+    let _ = tracing_subscriber::fmt().try_init();
     let app = ServerApp::parse();
 
     if let Some(parent) = std::path::Path::new(&app.db_path).parent() {
@@ -120,13 +124,18 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let router = router(state);
+    // The complete surface: REST (compatibility lane), /api/health (probes)
+    // and the PLANA RPC mount. The RPC handles are collected and unused in
+    // this slice: the wire counters and the op registry become worth reading
+    // when a deferred/event method lands.
+    let (router, _rpc) = router_with_rpc(state)?;
 
     let addr = format!("{}:{}", app.host, app.port)
         .parse::<std::net::SocketAddr>()
         .map_err(|e| anyhow::anyhow!("invalid address '{}:{}': {}", app.host, app.port, e))?;
 
     println!("noa-server listening on {addr} (API token authentication enabled)");
+    println!("PLANA RPC profile mounted at /api/rpc (WebSocket upgrade + HTTP POST)");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(

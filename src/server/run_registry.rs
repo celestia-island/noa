@@ -44,7 +44,8 @@ fn not_found(msg: impl ToString) -> (axum::http::StatusCode, Json<serde_json::Va
 }
 
 /// One recorded CI run against a repo head.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/run_record.ts")]
 pub struct RunRecord {
     /// Repo name from the catalog (the PATH segment owns it — a client
     /// payload's repo field is optional and overwritten by the handler).
@@ -52,6 +53,7 @@ pub struct RunRecord {
     pub repo: String,
     /// Per-repo sequence, assigned by the server on record.
     #[serde(default)]
+    #[ts(type = "number")]
     pub number: u64,
     /// The head SHA the run executed against (40-hex).
     pub head_sha: String,
@@ -63,8 +65,10 @@ pub struct RunRecord {
     pub actor: String,
     /// Wall-clock microseconds (server fills on record if absent).
     #[serde(default)]
+    #[ts(type = "number")]
     pub started_us: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number | null")]
     pub finished_us: Option<u64>,
     /// Pointer into the dispatch pipeline's log store (opaque to noa).
     #[serde(default, skip_serializing_if = "Option::is_none")]
