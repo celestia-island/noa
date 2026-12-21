@@ -54,10 +54,15 @@ export default defineComponent({
 
     // The project catalogue feeds the header picker and the project routes;
     // it is loaded once per successful connection and refreshed on demand.
+    // The identity (`me`) rides the same edge: once the credential is proven,
+    // the header can say WHO it is and the navigation can gate the admin-only
+    // rows. A refused/silent `me` costs neither (see session.loadIdentity).
     watch(
       () => session.state,
       (state) => {
-        if (state === "connected") void projects.load();
+        if (state !== "connected") return;
+        void projects.load();
+        void session.loadIdentity();
       },
       { immediate: true },
     );

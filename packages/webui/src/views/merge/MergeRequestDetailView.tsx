@@ -1,23 +1,36 @@
-// One merge request: the overview only.
+// One merge request, in three sections.
 //
-// Scope of this slice: the server has no diff/commits endpoint yet, so this
-// page renders the request's own record — header, facts rail, description —
-// and deliberately does NOT show the commits/changes tab strip the message
-// table already reserves keys for.
+// The section strip is this page's SUBJECT SWITCHER, so it lives in the
+// shell footer's centre band (useActionBar().setFooterCenter) — never as a
+// strip above the content it re-renders — and the chosen section is carried
+// in the route query (`?tab=commits`): a deep link lands on the same
+// section and back/forward moves between them.
 //
-// Actions: the shell header cluster owns them (useActionBar().setActions with
-// the page's custom:mrmenu slot) — a solid primary 'Merge (squash)' while the
-// request is open and a ghost 'Close merge request' beside it. Both reload the
-// record through the gateway's own answer (merge/close return the updated
-// record), so the page never needs a second round-trip or a refresh button.
+//   overview — the request's own record: description + facts rail,
+//   commits  — the DERIVED commit list: the server has no per-workspace
+//              history endpoint yet, but every snapshot record carries the
+//              workspace it was committed to, so the branch's own snapshots
+//              are the merge request's commits (one read, filtered here,
+//              newest ten rendered),
+//   changes  — the server's diff (`diff.pr`), in MrChanges: paths grouped by
+//              kind and the head content of a file on demand.
+//
+// Actions: the shell header cluster owns them (useActionBar().setActions
+// with the page's custom:mrmenu slot) — a solid primary 'Merge (squash)'
+// while the request is open and a ghost 'Close merge request' beside it.
+// Both adopt the record the gateway ANSWERS with (merge/close return the
+// updated record), so the page never needs a second round-trip or a refresh
+// button; a successful merge/close also bumps the changes panel's token,
+// because which pair `diff.pr` compares changes with the request's state.
 //
 // This is a read-once page: useAsyncData without polling (a detail view that
 // silently re-fetches under the reader is not a detail view).
 
 import { computed, defineComponent, ref, watch } from "vue";
-import { useRoute } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 
 import {
+  HkAdaptiveTabs,
   HkAlert,
   HkButton,
   HkCard,
@@ -28,6 +41,7 @@ import {
   formatDateTime,
   useActionBar,
   type PillState,
+  type TabItem,
 } from "@celestia-island/hikari";
 
 import { gateway } from "@/api/gateway";
@@ -36,9 +50,27 @@ import { PageState } from "@/components/PageState";
 import { toGatewayError, useAsyncData, useErrorCopy } from "@/composables/useAsyncData";
 import { useT } from "@/i18n";
 
+import { MrChanges } from "./MrChanges";
 import "./merge.scss";
 
 type MrJob = "merge" | "close";
+
+type MrTab = "overview" | "commits" | "changes";
+
+const TABS: MrTab[] = ["overview", "commits", "changes"];
+
+const TAB_LABEL_KEYS: Record<MrTab, string> = {
+  overview: "mr.detail.tab.overview",
+  commits: "mr.detail.tab.commits",
+  changes: "mr.detail.tab.changes",
+};
+
+function normalizeTab(value: unknown): MrTab {
+  const raw = Array.isArray(value) ? value[0] : value;
+  return typeof raw === "string" && (TABS as string[]).includes(raw)
+    ? (raw as MrTab)
+    : "overview";
+}
 
 function statePill(state: string): PillState {
   if (state === "merged") return "ok";
@@ -57,6 +89,7 @@ export default defineComponent({
   name: "MergeRequestDetailView",
   setup() {
     const route = useRoute();
+    const router = useRouter();
     const { t } = useT();
     const bar = useActionBar();
 
@@ -78,12 +111,37 @@ export default defineComponent({
 
     const mergeRequest = computed(() => lane.data.value);
 
-    // The COMMITS section is derived, not invented: the server has no
-    // per-workspace history endpoint yet, but every snapshot record carries
-    // the workspace it was committed to, so the branch's own snapshots are
-    // the merge request's commits. One read, filtered client-side; the read
-    // is bounded by the server's page limit (`listSnapshots` defaults to a
-    // capped page) and the card renders the newest ten.
+    // ── the section strip (footer-centre subject switcher, ?tab=) ──────
+    const activeTab = computed<MrTab>(() => normalizeTab(route.query["tab"]));
+
+    const tabItems = computed<TabItem[]>(() =>
+      TABS.map((key) => ({ key, label: t(TAB_LABEL_KEYS[key]) })),
+    );
+
+    function setTab(next: MrTab): void {
+      if (next === activeTab.value) return;
+      const query = { ...route.query };
+      if (next === "overview") delete query["tab"];
+      else query["tab"] = next;
+      void router.replace({ query });
+    }
+
+    bar.setFooterCenter(() => [
+      <HkAdaptiveTabs
+        key="mr-tabs"
+        modelValue={activeTab.value}
+        tabs={tabItems.value}
+        ariaLabel={t("mr.detail.tabsAria")}
+        placement="top-center"
+        onUpdate:modelValue={(value: string) => setTab(normalizeTab(value))}
+      />,
+    ]);
+
+    // The COMMITS section is derived, not invented: the branch's own
+    // snapshots are the merge request's commits. One read, filtered
+    // client-side; the read is bounded by the server's page limit
+    // (`listSnapshots` defaults to a capped page) and the card renders the
+    // newest ten.
     const snapshots = useAsyncData(() => gateway.listSnapshots(), { poll: false });
     const commits = computed(() => {
       const record = mergeRequest.value;
@@ -114,6 +172,10 @@ export default defineComponent({
       () => actionErrorCopy.value.title + " — " + actionErrorCopy.value.description,
     );
 
+    /** Bumped when the record changes state underneath the changes panel:
+     *  `diff.pr` compares different snapshots for a merged request. */
+    const changesToken = ref(0);
+
     function stateLabel(state: string): string {
       switch (state) {
         case "open":
@@ -136,6 +198,7 @@ export default defineComponent({
         // re-reading (one request, and the page shows the merge the server
         // actually performed).
         lane.data.value = await gateway.mergeMergeRequest(number.value, true);
+        changesToken.value += 1;
       } catch (error) {
         actionError.value = toGatewayError(error);
       } finally {
@@ -149,6 +212,7 @@ export default defineComponent({
       actionError.value = null;
       try {
         lane.data.value = await gateway.closeMergeRequest(number.value);
+        changesToken.value += 1;
       } catch (error) {
         actionError.value = toGatewayError(error);
       } finally {
@@ -191,7 +255,7 @@ export default defineComponent({
     }, PageActionSlot.Primary);
 
     // One instance serves every /merge-requests/:number link: a new number is
-    // a new resource, so the lane re-reads.
+    // a new resource, so the lane reloads.
     watch(
       () => route.params["number"],
       () => {
@@ -229,6 +293,53 @@ export default defineComponent({
       ];
     });
 
+    function renderOverview(record: MergeRequestRecord) {
+      return (
+        <div class="noa-split">
+          <HkCard>
+            {record.body && record.body.trim().length > 0 ? (
+              <div class="noa-prose">{record.body}</div>
+            ) : (
+              <p class="noa-muted">{t("mr.detail.noBody")}</p>
+            )}
+          </HkCard>
+          <HkCard>
+            <div class="noa-facts">
+              {facts.value.map((fact) => (
+                <div class="noa-fact" key={fact.key}>
+                  <span class="noa-fact-label">{fact.label}</span>
+                  <span
+                    class={fact.mono ? "noa-mono noa-truncate" : "noa-truncate"}
+                    title={fact.value}
+                  >
+                    {fact.value}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </HkCard>
+        </div>
+      );
+    }
+
+    function renderCommits() {
+      return (
+        <HkCard title={t("mr.detail.tab.commits")}>
+          {snapshots.loading.value && snapshots.data.value === null ? (
+            <p class="noa-muted">{t("common.loading")}</p>
+          ) : commits.value.length > 0 ? (
+            <HkTable
+              columns={commitColumns.value}
+              rows={commits.value}
+              rowKey="sha"
+            />
+          ) : (
+            <p class="noa-muted">{t("mr.detail.commits.empty")}</p>
+          )}
+        </HkCard>
+      );
+    }
+
     return () => {
       const record = mergeRequest.value;
       return (
@@ -254,41 +365,11 @@ export default defineComponent({
                     {actionError.value ? (
                       <HkAlert variant="error" message={actionErrorText.value} />
                     ) : null}
-                    <div class="noa-split">
-                      <HkCard>
-                        {record.body && record.body.trim().length > 0 ? (
-                          <div class="noa-prose">{record.body}</div>
-                        ) : (
-                          <p class="noa-muted">{t("mr.detail.noBody")}</p>
-                        )}
-                      </HkCard>
-                      <HkCard>
-                        <div class="noa-facts">
-                          {facts.value.map((fact) => (
-                            <div class="noa-fact" key={fact.key}>
-                              <span class="noa-fact-label">{fact.label}</span>
-                              <span
-                                class={fact.mono ? "noa-mono noa-truncate" : "noa-truncate"}
-                                title={fact.value}
-                              >
-                                {fact.value}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      </HkCard>
-                    </div>
-                    <HkCard title={t("mr.detail.tab.commits")}>
-                      {commits.value.length > 0 ? (
-                        <HkTable
-                          columns={commitColumns.value}
-                          rows={commits.value}
-                          rowKey="sha"
-                        />
-                      ) : (
-                        <p class="noa-muted">{t("mr.detail.commits.empty")}</p>
-                      )}
-                    </HkCard>
+                    {activeTab.value === "overview" ? renderOverview(record) : null}
+                    {activeTab.value === "commits" ? renderCommits() : null}
+                    {activeTab.value === "changes" ? (
+                      <MrChanges number={record.number} reloadToken={changesToken.value} />
+                    ) : null}
                   </div>
                 ) : null,
             }}

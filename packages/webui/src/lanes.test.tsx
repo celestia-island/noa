@@ -27,6 +27,9 @@ const MR = { number: 7, repo: "demo", title: "Add feature", body: "body", state:
 let hub: FakeRpcHub;
 const okHandler: Responder = (call) => {
   switch (call.method) {
+    case "me":
+      // The identity read the shell makes once it is connected.
+      return { name: "ada", role: "admin" };
     case "repos.list":
       return { repos: [PROJECT] };
     case "prs.list":

@@ -63,6 +63,15 @@ describe("rpc gateway adapter", () => {
     await rpc.listMirrorJobs();
     await rpc.getGithubConfig();
     await rpc.listGithubInstallations();
+    await rpc.me();
+    await rpc.getSnapshot({ id: "noa_snap1" });
+    // The root listing carries no path member at all (the server reads an
+    // absent member as None; an empty string would be a different request).
+    await rpc.listTree({ hash: "tree-1" });
+    await rpc.listTree({ hash: "tree-1", path: "" });
+    await rpc.listTree({ hash: "tree-1", path: "src" });
+    await rpc.getBlob({ hash: "blob-1" });
+    await rpc.diffPr({ number: 7 });
     expect(hub.latest.calls).toEqual([
       { method: "system.health", params: {} },
       { method: "repos.list", params: {} },
@@ -83,6 +92,13 @@ describe("rpc gateway adapter", () => {
       { method: "mirror.jobs.list", params: {} },
       { method: "github.config", params: {} },
       { method: "github.installations", params: {} },
+      { method: "me", params: {} },
+      { method: "snapshots.get", params: { id: "noa_snap1" } },
+      { method: "tree.list", params: { hash: "tree-1" } },
+      { method: "tree.list", params: { hash: "tree-1" } },
+      { method: "tree.list", params: { hash: "tree-1", path: "src" } },
+      { method: "blob.get", params: { hash: "blob-1" } },
+      { method: "diff.pr", params: { number: 7 } },
     ]);
     expect(hub.clients).toHaveLength(1);
   });

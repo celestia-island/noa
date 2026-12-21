@@ -1,0 +1,438 @@
+import { flushPromises, mount } from "@vue/test-utils";
+import { createPinia, setActivePinia } from "pinia";
+import { beforeEach, describe, expect, it } from "vitest";
+import { defineComponent, h, nextTick } from "vue";
+import { createMemoryHistory, createRouter, type Router } from "vue-router";
+
+import { provideActionBar } from "@celestia-island/hikari";
+
+import App from "./App";
+import { setRpcClientFactory } from "./api/gateway";
+import { installNoaI18n } from "./i18n";
+import { router } from "./router";
+import SnapshotDetailView from "./views/browse/SnapshotDetailView";
+import SnapshotsView from "./views/browse/SnapshotsView";
+import MergeRequestDetailView from "./views/merge/MergeRequestDetailView";
+import { MAX_TEXT_BYTES, decodeBlobText } from "./views/browse/blobText";
+import { FakeRpcHub, canned, guardRefusal, type RecordedCall, type Responder } from "@/test/rpcFake";
+
+// Slice 3b's four surfaces, on the real views over the recording RPC fake:
+//
+//   * the merge request's section strip is the FOOTER-CENTRE subject
+//     switcher and its section lives in `?tab=`,
+//   * the changes tab renders `diff.pr` grouped by kind, names the compared
+//     pair, and opening a file walks snapshot -> tree -> blob exactly (a
+//     deleted path is never read),
+//   * the snapshot list and the snapshot tree browser (one `tree.list` per
+//     directory, a file read is one `blob.get`),
+//   * the identity read (`me`) shows the header label and gates the
+//     admin-only navigation rows -- and hides NOTHING before it answers.
+
+const MR = {
+  number: 7,
+  repo: "demo",
+  title: "Add feature",
+  body: "Ship the feature behind a flag",
+  state: "open",
+  base: "main",
+  head: "work",
+  base_snapshot: "noa_base",
+  author: "ada",
+  created_at: 1_700_000_000,
+};
+
+const MERGED_MR = { ...MR, state: "merged", merge_snapshot: "noa_merged" };
+
+const SNAPSHOT = {
+  id: "noa_snap1",
+  tree_hash: "tree-1",
+  parents: ["noa_base"],
+  workspace: "work",
+  author: "ada",
+  timestamp: 1_700_000_000_000_000,
+  message: "second commit",
+};
+
+const FILES = [
+  { path: "src/a.ts", kind: "modified" },
+  { path: "README.md", kind: "added" },
+  { path: "old.txt", kind: "deleted" },
+];
+
+const DIFF = {
+  number: 7,
+  base: "noa_base",
+  head: "noa_snap1",
+  source: "head-tip",
+  files: FILES,
+};
+
+const FILE_TEXT = "const answer = 42;\n";
+
+const BLOB = {
+  hash: "blob-a",
+  encoding: "base64",
+  content: btoa(FILE_TEXT),
+  size: FILE_TEXT.length,
+};
+
+function treeFor(call: RecordedCall) {
+  const params = call.params as { hash: string; path?: string };
+  if (params.path === "src") {
+    return {
+      path: "src",
+      entries: [{ name: "a.ts", kind: "blob", id: "blob-a", path: "src/a.ts" }],
+    };
+  }
+  return {
+    path: "",
+    entries: [
+      { name: "src", kind: "tree", id: "tree-src", path: "src" },
+      { name: "README.md", kind: "blob", id: "blob-readme", path: "README.md" },
+    ],
+  };
+}
+
+const mrResponder = (source = "head-tip"): Responder => (call) => {
+  switch (call.method) {
+    case "prs.get":
+      return MR;
+    case "diff.pr":
+      return { ...DIFF, source };
+    case "snapshots.list":
+      return [SNAPSHOT];
+    case "snapshots.get":
+      return SNAPSHOT;
+    case "tree.list":
+      return treeFor(call);
+    case "blob.get":
+      return BLOB;
+    default:
+      return [];
+  }
+};
+
+function makeRouter(): Router {
+  return createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: "/merge-requests/:number", component: { render: () => null } },
+      { path: "/snapshots", component: { render: () => null } },
+      { path: "/snapshots/:id", component: { render: () => null } },
+    ],
+  });
+}
+
+async function settle(times = 2): Promise<void> {
+  for (let index = 0; index < times; index += 1) {
+    await flushPromises();
+    await nextTick();
+  }
+}
+
+/** Mount a page in the shell's action-bar contract and render the footer
+ *  centre band it registers -- that band is where the section strip lives. */
+async function mountPage(page: ReturnType<typeof defineComponent>, path: string) {
+  const pageRouter = makeRouter();
+  await pageRouter.push(path);
+  await pageRouter.isReady();
+  const Host = defineComponent({
+    setup() {
+      const bar = provideActionBar();
+      return () => (
+        <div>
+          <div class="test-footer">
+            {bar.footerCenter.value ? bar.footerCenter.value() : null}
+          </div>
+          {h(page)}
+        </div>
+      );
+    },
+  });
+  const wrapper = mount(Host, { global: { plugins: [createPinia(), pageRouter] } });
+  await settle();
+  return { wrapper, pageRouter };
+}
+
+function sidebarRows(wrapper: ReturnType<typeof mount>): string[] {
+  return wrapper.findAll(".hk-menu-sidebar-row").map((row: { text: () => string }) => row.text());
+}
+
+function footerTab(wrapper: ReturnType<typeof mount>, label: string) {
+  return wrapper.findAll(".test-footer [role=tab]").find((tab) => tab.text() === label);
+}
+
+// Every read goes through the ONE gateway instance, which dials only with a
+// stored credential: seed one per test (the session the shell would have).
+beforeEach(() => {
+  installNoaI18n();
+  window.localStorage.setItem("noa.server_base_url", "http://noa.test");
+  window.localStorage.setItem("noa.server_token", "test-token");
+});
+
+describe("merge request sections", () => {
+  let hub: FakeRpcHub;
+
+  beforeEach(() => {
+    installNoaI18n();
+    hub = new FakeRpcHub();
+    setRpcClientFactory(hub.factory);
+    hub.respond = mrResponder();
+  });
+
+  it("keeps the section strip in the footer and the section in ?tab=", async () => {
+    const { wrapper, pageRouter } = await mountPage(MergeRequestDetailView, "/merge-requests/7");
+    try {
+      const footer = wrapper.find(".test-footer").text();
+      expect(footer).toContain("Overview");
+      expect(footer).toContain("Commits");
+      expect(footer).toContain("Changes");
+      // The default section is the overview: the request's own body.
+      expect(wrapper.text()).toContain("Ship the feature behind a flag");
+      const commitsTab = footerTab(wrapper, "Commits");
+      expect(commitsTab).toBeTruthy();
+      await commitsTab!.trigger("click");
+      await settle();
+      expect(pageRouter.currentRoute.value.query["tab"]).toBe("commits");
+      expect(wrapper.text()).toContain("second commit");
+      expect(wrapper.text()).not.toContain("Ship the feature behind a flag");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("renders the diff grouped by kind with counts and names the compared pair", async () => {
+    const { wrapper } = await mountPage(MergeRequestDetailView, "/merge-requests/7?tab=changes");
+    try {
+      const text = wrapper.text();
+      expect(text).toContain("3 changed files");
+      expect(text).toContain("Added (1)");
+      expect(text).toContain("Modified (1)");
+      expect(text).toContain("Deleted (1)");
+      expect(text).toContain("src/a.ts");
+      expect(text).toContain("README.md");
+      expect(text).toContain("old.txt");
+      expect(text).toContain("Comparing the branch tip against its base");
+      expect(hub.calls("diff.pr").map((call) => call.params)).toEqual([{ number: 7 }]);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("opening a changed file walks snapshot -> directory -> blob", async () => {
+    const { wrapper } = await mountPage(MergeRequestDetailView, "/merge-requests/7?tab=changes");
+    try {
+      const open = wrapper.findAll("button").find((button) => button.text() === "src/a.ts");
+      expect(open).toBeTruthy();
+      await open!.trigger("click");
+      await settle(3);
+      expect(hub.calls("snapshots.get").map((call) => call.params)).toEqual([{ id: "noa_snap1" }]);
+      // The directory of `src/a.ts`: one level listing, never a full walk.
+      expect(hub.calls("tree.list").map((call) => call.params)).toEqual([
+        { hash: "tree-1", path: "src" },
+      ]);
+      expect(hub.calls("blob.get").map((call) => call.params)).toEqual([{ hash: "blob-a" }]);
+      expect(document.querySelector(".noa-file-view")?.textContent).toBe(FILE_TEXT);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("a deleted path says it is removed instead of reading a blob", async () => {
+    const { wrapper } = await mountPage(MergeRequestDetailView, "/merge-requests/7?tab=changes");
+    try {
+      const open = wrapper.findAll("button").find((button) => button.text() === "old.txt");
+      expect(open).toBeTruthy();
+      await open!.trigger("click");
+      await settle();
+      expect(document.body.textContent).toContain("Removed in this change.");
+      expect(hub.calls("snapshots.get")).toHaveLength(0);
+      expect(hub.calls("blob.get")).toHaveLength(0);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("a merged request is honest about comparing its merge snapshot", async () => {
+    hub.respond = (call) => (call.method === "prs.get" ? MERGED_MR : mrResponder("merge-snapshot")(call));
+    const { wrapper } = await mountPage(MergeRequestDetailView, "/merge-requests/7?tab=changes");
+    try {
+      expect(wrapper.text()).toContain("Comparing the merge snapshot against its first parent");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+});
+
+describe("snapshot browser", () => {
+  let hub: FakeRpcHub;
+
+  beforeEach(() => {
+    installNoaI18n();
+    hub = new FakeRpcHub();
+    setRpcClientFactory(hub.factory);
+    hub.respond = (call) => {
+      switch (call.method) {
+        case "snapshots.list":
+          return [SNAPSHOT];
+        case "snapshots.get":
+          return SNAPSHOT;
+        case "tree.list":
+          return treeFor(call);
+        case "blob.get":
+          return BLOB;
+        default:
+          return [];
+      }
+    };
+  });
+
+  it("lists the server's snapshots with a link to each one", async () => {
+    const { wrapper } = await mountPage(SnapshotsView, "/snapshots");
+    try {
+      expect(wrapper.text()).toContain("noa_snap1");
+      expect(wrapper.text()).toContain("second commit");
+      const link = wrapper.find("a.noa-link");
+      expect(link.attributes("href")).toContain("/snapshots/noa_snap1");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("browses the tree one directory per read and opens a file with one blob read", async () => {
+    const { wrapper } = await mountPage(SnapshotDetailView, "/snapshots/noa_snap1");
+    try {
+      expect(wrapper.text()).toContain("README.md");
+      expect(wrapper.text()).toContain("tree-1");
+      const directory = wrapper.findAll("button").find((button) => button.text() === "src");
+      expect(directory).toBeTruthy();
+      await directory!.trigger("click");
+      await settle();
+      // The root listing carries no path; descending asks for the deeper one.
+      expect(hub.calls("tree.list").map((call) => call.params)).toEqual([
+        { hash: "tree-1" },
+        { hash: "tree-1", path: "src" },
+      ]);
+      const file = wrapper.findAll("button").find((button) => button.text() === "a.ts");
+      expect(file).toBeTruthy();
+      await file!.trigger("click");
+      await settle();
+      // The listing already carried the blob id: the file read is one call.
+      expect(hub.calls("blob.get").map((call) => call.params)).toEqual([{ hash: "blob-a" }]);
+      expect(document.querySelector(".noa-file-view")?.textContent).toBe(FILE_TEXT);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+});
+
+describe("blob text decoding", () => {
+  it("renders UTF-8 and refuses bytes or sizes it cannot show", () => {
+    const text = btoa("hello");
+    expect(decodeBlobText({ hash: "h", encoding: "base64", content: text, size: 5 })).toEqual({
+      kind: "text",
+      text: "hello",
+    });
+    // 0xff starts no valid UTF-8 sequence: binary, not mojibake.
+    const binary = btoa(String.fromCharCode(0xff, 0xfe, 0x00));
+    expect(decodeBlobText({ hash: "h", encoding: "base64", content: binary, size: 3 })).toEqual({
+      kind: "unavailable",
+    });
+    // Over the console cap: refused from the server's size, before decoding.
+    const big = "a".repeat(MAX_TEXT_BYTES + 1);
+    expect(
+      decodeBlobText({ hash: "h", encoding: "base64", content: btoa(big), size: big.length }),
+    ).toEqual({ kind: "unavailable" });
+  });
+});
+
+describe("identity", () => {
+  let hub: FakeRpcHub;
+
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    installNoaI18n();
+    window.localStorage.setItem("noa.server_base_url", "http://noa.test");
+    window.localStorage.setItem("noa.server_token", "test-token");
+    hub = new FakeRpcHub();
+    setRpcClientFactory(hub.factory);
+  });
+
+  function appResponder(identity: unknown): Responder {
+    const base = canned({
+      "system.health": { status: "ok" },
+      "repos.list": { repos: [] },
+      "prs.list": [],
+      "snapshots.list": [],
+      "users.list": { users: [] },
+      "mirror.jobs.list": [],
+      "workspaces.list": [],
+    }, []);
+    return (call) => {
+      if (call.method === "me") {
+        if (identity === null) throw guardRefusal("me");
+        return identity;
+      }
+      return base(call);
+    };
+  }
+
+  async function mountApp(path: string) {
+    await router.replace(path);
+    await router.isReady();
+    const wrapper = mount(App, { global: { plugins: [router] }, attachTo: document.body });
+    await flushPromises();
+    await nextTick();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await flushPromises();
+    return wrapper;
+  }
+
+  it("shows an admin's identity and keeps the admin-only rows", async () => {
+    hub.respond = appResponder({ name: "alice", role: "admin" });
+    const wrapper = await mountApp("/");
+    try {
+      const label = wrapper.find(".noa-identity");
+      expect(label.exists()).toBe(true);
+      expect(label.text()).toContain("alice");
+      expect(label.text()).toContain("Administrator");
+      expect(label.attributes("title")).toContain("Signed in as alice");
+      const rows = sidebarRows(wrapper);
+      expect(rows.some((row) => row.includes("Users"))).toBe(true);
+      expect(rows.some((row) => row.includes("Roles"))).toBe(true);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("hides the admin-only rows for a reader identity", async () => {
+    hub.respond = appResponder({ name: "robin", role: "reader" });
+    const wrapper = await mountApp("/");
+    try {
+      const label = wrapper.find(".noa-identity");
+      expect(label.exists()).toBe(true);
+      expect(label.text()).toContain("robin");
+      expect(label.text()).toContain("Reader");
+      const rows = sidebarRows(wrapper);
+      expect(rows.some((row) => row.includes("Users"))).toBe(false);
+      expect(rows.some((row) => row.includes("Roles"))).toBe(false);
+      // The rest of the menu is untouched.
+      expect(rows.some((row) => row.includes("Projects"))).toBe(true);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("hides nothing while me() refuses: the menu must not flicker", async () => {
+    hub.respond = appResponder(null);
+    const wrapper = await mountApp("/");
+    try {
+      expect(wrapper.find(".noa-identity").exists()).toBe(false);
+      const rows = sidebarRows(wrapper);
+      expect(rows.some((row) => row.includes("Users"))).toBe(true);
+      expect(rows.some((row) => row.includes("Roles"))).toBe(true);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+});
