@@ -51,6 +51,20 @@ jobs:
         shell: bash
         run: cargo test --all-features --no-fail-fast
 
+      # The test run above IS the binding generator: every #[ts(export)] type
+      # rewrites packages/webui/src/bindings during cargo test. A dirty tree
+      # here means the committed TypeScript contract no longer matches the
+      # Rust structs it is generated from.
+      - name: Generated TS bindings are up to date
+        shell: bash
+        run: |
+          status="$(git status --porcelain -- packages/webui/src/bindings)"
+          if [ -n "$status" ]; then
+            echo "$status"
+            echo '::error::ts-rs bindings stale -- run cargo test and commit packages/webui/src/bindings'
+            exit 1
+          fi
+
   test-official:
     name: Test (${{ matrix.toolchain }}, ${{ matrix.os }})
     if: github.event_name == 'workflow_dispatch'

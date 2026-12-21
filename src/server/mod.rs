@@ -9,6 +9,7 @@ mod pr_handlers;
 pub mod pr_store;
 pub mod ref_rules;
 pub mod repo_registry;
+pub mod rpc;
 pub mod run_registry;
 pub mod snapshot_export;
 pub mod user_registry;
@@ -183,8 +184,32 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.ct_eq(b).into()
 }
 
+/// `GET /api/health` — unauthenticated liveness, for load balancers and for
+/// the console client's poll tier.
+///
+/// The service profile exempts probes from the RPC surface, and a probe has
+/// no credential to present, so this route is mounted OUTSIDE the bearer
+/// middleware (see [`router`]). It reports no secret and no tenant data: the
+/// one non-constant field says only whether a token is configured, which is
+/// exactly what the 401 every other route returns already implies.
+pub async fn health(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    (
+        axum::http::StatusCode::OK,
+        axum::Json(serde_json::json!({
+            "status": "ok",
+            "service": "noa-server",
+            "version": env!("CARGO_PKG_VERSION"),
+            "auth": if state.api_token.is_empty() { "unconfigured" } else { "token" },
+        })),
+    )
+}
+
+/// The REST surface: every `/api/v1/*` and `/git/*` route behind the bearer
+/// middleware, plus the unauthenticated `/api/health` probe.
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let rest = Router::new()
         .route(
             "/git/{repo}/{*suffix}",
             axum::routing::any(git_http::handle_git_http),
@@ -261,7 +286,27 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             auth_middleware,
         ))
-        .with_state(state)
+        .with_state(state.clone());
+    // Structural bypass, not an accident: `Router::layer` only covers the
+    // routes that exist when it is called, so mounting the probe on the
+    // outside means no later edit to the REST list can put a credential in
+    // front of a load balancer's health check.
+    let probe = Router::new()
+        .route("/api/health", get(health))
+        .with_state(state);
+    rest.merge(probe)
+}
+
+/// The complete service surface: [`router`] merged with the PLANA RPC mount
+/// at `/api/rpc`.
+///
+/// The RPC router is merged on the OUTSIDE of the bearer layer for the same
+/// structural reason as the probe — and because that middleware only reads
+/// the `Authorization` header, while a browser WebSocket can only carry its
+/// token in the query string.
+pub fn router_with_rpc(state: AppState) -> (Router, rpc::RpcMount) {
+    let mount = rpc::mount(state.clone());
+    (router(state).merge(mount.router.clone()), mount)
 }
 
 #[cfg(test)]

@@ -2,9 +2,16 @@
 name = "libnoa"
 version = "0.5.0"
 edition = "2021"
-rust-version = "1.85"
+# plana (the platform crate behind plana-rpc-server) declares 1.96 as its
+# MSRV, so an MSRV-aware resolver must not deprioritise the framework when
+# this crate is built.
+rust-version = "1.96"
 
 publish = true
+# The published crate is the server/library only: the web console (and its
+# generated ts-rs bindings), the pnpm workspace and their outputs are not
+# part of the crate payload.
+exclude = ["packages", "node_modules", "dist"]
 authors = ["langyo <langyo.china@gmail.com>"]
 description = "AI-native distributed version control"
 license-file = "LICENSE"
@@ -50,6 +57,12 @@ hex = "^0.4"
 hyper-rustls = { version = "^0.27", default-features = false, features = ["native-tokio", "http1", "tls12", "logging", "ring"] }
 ignore = "^0.4"
 jiff = "^1"
+# PLANA service profile: the RPC framework (WS upgrade + HTTP POST fallback)
+# and the wire crate it is published against. plana-rpc-server 0.5 is
+# published against plana 0.13, so its handler bounds
+# (Result<_, JsonRpcError>) speak the same generation as this dependency.
+plana = { version = "^0.13", features = ["jsonrpc"] }
+plana-rpc-server = { version = "^0.5" }
 ratatui = { version = "^0.30", features = ["crossterm"] }
 redb = "^4"
 regex = "^1"
@@ -64,6 +77,9 @@ similar = "^2"
 subtle = "^2"
 suppaftp = { version = "^12", features = ["tokio"], optional = true }
 thiserror = "^2"
+# Wire types for the web console: the Rust structs ARE the contract, and
+# packages/webui/src/bindings is their generated output (never hand-written).
+ts-rs = { version = "^12", features = ["serde-compat", "serde-json-impl"] }
 fs2 = "^0.4"
 tokio = { version = "^1", features = ["full"] }
 # tokio-rustls + hyper-rustls: their DEFAULT features include aws_lc_rs 鈫?# rustls/aws_lc_rs 鈫?aws-lc-sys. aws-smithy-http-client's __rustls pulls them in

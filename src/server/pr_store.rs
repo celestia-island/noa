@@ -11,8 +11,10 @@ use crate::forge::PrMetadata;
 
 const PRS: TableDefinition<u64, &[u8]> = TableDefinition::new("prs");
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/pr_record.ts")]
 pub struct PrRecord {
+    #[ts(type = "number")]
     pub number: u64,
     /// Repository namespace (default `"default"`).
     pub repo: String,
@@ -28,6 +30,7 @@ pub struct PrRecord {
     pub base_snapshot: String,
     pub author: String,
     /// Unix seconds.
+    #[ts(type = "number")]
     pub created_at: i64,
     /// Snapshot id produced by the server-side merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
