@@ -69,6 +69,10 @@ export const useSessionStore = defineStore("session", {
         // request would 401 and end the session.
         setServerConfig(previous.base, previous.token);
         this.serverUrl = previous.base;
+        // Re-probe the restored credential so every surface that reads the
+        // session (the status pill, the settings line) tells the truth again
+        // instead of wearing the refused attempt's "disconnected".
+        await withUnauthorizedSuppressed(() => this.probe());
       } else {
         clearServerConfig();
         this.configured = false;

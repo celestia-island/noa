@@ -105,11 +105,16 @@ describe("session connect flow", () => {
     const unregister = session.watchUnauthorized();
     try {
       await session.connect("http://noa.test", "right");
+      // The refused re-apply points at ANOTHER address with ANOTHER token: both
+      // must be rolled back, and the session must read connected again.
       vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({}, 401));
-      expect(await session.connect("http://noa.test", "typo")).toBe(false);
+      vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({ repos: [] }));
+      expect(await session.connect("http://other.test", "typo")).toBe(false);
       expect(session.configured).toBe(true);
-      // The working credential is restored, the rejected one is not kept.
+      expect(session.state).toBe("connected");
+      expect(session.serverUrl).toBe("http://noa.test");
       expect(window.localStorage.getItem("noa.server_token")).toBe("right");
+      expect(window.localStorage.getItem("noa.server_base_url")).toBe("http://noa.test");
     } finally {
       unregister();
     }

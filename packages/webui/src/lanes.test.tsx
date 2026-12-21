@@ -127,8 +127,11 @@ describe("lane behaviour pins", () => {
   it("a 403 on the admin-only read hides its counter", async () => {
     handler = forbiddenUsers;
     const wrapper = await mountDashboard();
-    expect(wrapper.text()).not.toContain("Users");
-    wrapper.unmount();
+    try {
+      expect(wrapper.text()).not.toContain("Users");
+    } finally {
+      wrapper.unmount();
+    }
   });
 
   it("a failed poll over a loaded dashboard keeps the body and says so", async () => {
@@ -148,17 +151,34 @@ describe("lane behaviour pins", () => {
     }
   });
 
+  it("a merge-request read that never loaded is a hard error even with projects on screen", async () => {
+    handler = async (input) =>
+      String(input).includes("/api/v1/prs") ? jsonResponse({}, 500) : okHandler(input);
+    const wrapper = await mountDashboard();
+    try {
+      // The whole body gives way to the error state (with its retry) — it
+      // must not render an empty "awaiting review" queue over a green light.
+      expect(wrapper.find(".hk-alert").exists()).toBe(false);
+      expect(wrapper.find("[class*='empty-state'], .hk-empty-state").exists()).toBe(true);
+      expect(wrapper.text()).not.toContain("demo");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it("the merge-request lane label is translated (it reads a live key)", async () => {
     // In English a dead key's fallback label happens to spell the same words
     // as mr.title; in zh-Hans the two part ways.
     const { setNoaLocale } = await import("./i18n");
     setNoaLocale("zh-Hans");
+    let wrapper: Awaited<ReturnType<typeof mountDashboard>> | undefined;
     try {
-      await mountDashboard();
+      wrapper = await mountDashboard();
       const labels = useDataFreshness().lanes.value.map((lane) => lane.label);
       expect(labels, labels.join(" | ")).toContain("合并请求");
       expect(labels).not.toContain("Merge requests");
     } finally {
+      wrapper?.unmount();
       setNoaLocale("en");
     }
   });
