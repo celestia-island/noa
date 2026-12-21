@@ -2,16 +2,26 @@ use serde::{Deserialize, Serialize};
 
 use crate::object::{EntryKind, ObjectStore, TreeId};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// How one path changed between two trees. Serialized lowercase
+/// (`"added"` / `"modified"` / `"deleted"`) because this is the wire shape
+/// `diff.pr` / `diff.snapshots` return and the console diffs compare on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(rename_all = "lowercase")]
+#[ts(export, export_to = "../packages/webui/src/bindings/diff_kind.ts")]
 pub enum DiffKind {
     Added,
     Modified,
     Deleted,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One changed path between two snapshots' trees.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/file_diff.ts")]
 pub struct FileDiff {
+    /// Full path from the tree root (`"src/lib.rs"`).
     pub path: String,
+    /// Whether the path appeared, changed, or disappeared.
     pub kind: DiffKind,
 }
 

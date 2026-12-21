@@ -62,7 +62,8 @@ GET 仅 admin。
 服务面（`plana` 的 JSON-RPC 2.0 方言；本车道跑 **dual** 线模式：老形状与 `kind` 帧都收，
 对声明了 `kind` 的对端才发 `kind` 帧；`PLANA_RPC_WIRE_MODE` 可改为 `legacy`/`strict`，但配错的
 值会让服务**拒绝启动**而不是回落默认）。`op` 延迟通道与事件总线**尚未**挂载——方法表里
-没有会延迟的调用）。方法与下表一一回放 REST 的业务实现——两辆车，一套逻辑。
+没有会延迟的调用）。方法表里的前十六方法回放 REST 的业务实现——两辆车，一套逻辑；后六个是
+只读的浏览/比较端点（REST 车道没有对应实现），直接读存储，见下文解析规则。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
 （浏览器 WebSocket 唯一可用的承载）。bootstrap token 与用户 token 走同一条判定（常量时间），
@@ -76,19 +77,51 @@ GET 仅 admin。
 | 方法 | 对应 REST | 能力 |
 |---|---|---|
 | `system.health` | `GET /api/health` | read |
-| `repos.list` / `repos.get` | `GET /api/v1/repos[/{name}]` | read |
+| `repos.list` | `GET /api/v1/repos` | read |
+| `repos.get` | `GET /api/v1/repos/{name}` | read |
 | `repos.register` | `POST /api/v1/repos` | write |
-| `prs.list` / `prs.get` | `GET /api/v1/prs[/{n}]` | read |
-| `prs.create` / `prs.merge` / `prs.close` | `POST /api/v1/prs`、`/merge`、`/close` | write |
-| `snapshots.list` / `workspaces.list` | `GET /api/v1/snapshots`、`/workspaces` | read |
+| `prs.list` | `GET /api/v1/prs` | read |
+| `prs.get` | `GET /api/v1/prs/{n}` | read |
+| `prs.create` | `POST /api/v1/prs` | write |
+| `prs.merge` | `POST /api/v1/prs/{n}/merge` | write |
+| `prs.close` | `POST /api/v1/prs/{n}/close` | write |
+| `snapshots.list` | `GET /api/v1/snapshots` | read |
+| `workspaces.list` | `GET /api/v1/workspaces` | read |
 | `runs.list` | `GET /api/v1/repos/{name}/runs` | read |
 | `mirror.jobs.list` | `GET /api/v1/mirror/jobs` | read |
 | `github.config` | `GET /api/v1/github/config` | read |
 | `github.installations` | `GET /api/v1/github/installations` | read |
 | `users.list` | `GET /api/v1/users` | **admin** |
+| `me` | —（连接身份） | read |
+| `snapshots.get` | — | read |
+| `tree.list` | — | read |
+| `blob.get` | — | read |
+| `diff.pr` | — | read |
+| `diff.snapshots` | — | read |
 
 参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参），结果就是对应 REST 响应的 JSON 体；
 例如 `repos.list` 返回 `{"repos": [...]}`。
+
+最后六行没有 REST 对等端点：REST 车道没有单快照、树遍历、PR diff 与身份端点，所以它们
+直接读对象 / 快照 / 工作区 / PR 存储。解析规则就是契约：
+
+- `me`：返回**连接身份** `{ name, role }`（bootstrap 或用户 token 解析出的身份），
+  永不回显 token 本身。
+- `snapshots.get { id }`：返回快照记录（形状同 `snapshots.list` 的元素）；未知 id
+  （含 `noa_empty` 哨兵）→ 带 `data.http_status = 404` 的 `-32602`。
+- `tree.list { hash, path? }`：`hash` 是**树**哈希；`path` 逐段下钻，每段必须解析到
+  `Tree` 条目（缺失、或路径中段是文件 → 404）。返回一层 `{ path, entries }`，
+  `entries[]` 为 `{ name, kind, id, path }`；`path` 是自根的完整路径，按 name 排序；
+  `kind` ∈ `blob|tree|executable|symlink|gitlink`。
+- `blob.get { hash }`：返回 `{ hash, encoding: "base64", content, size }`；原始字节
+  超过 1 MiB 的 blob 直接拒绝（`-32602`，消息里给出上限）：profile 的单帧预算就是
+  1 MiB，更大的文件不是 RPC 材料，走 `GET /api/v1/blob/{hash}`；缺失 → 404。
+- `diff.pr { number }`：`base` = PR 创建时钉住的 `base_snapshot`，`head` = `head`
+  工作区**当前** tip 的快照 id（不是 `merge_snapshot`；已合并的 PR 同样作答）。两侧快照
+  的树用 `diff_snapshots_recursive` 递归比较，`files[]` 为 `{ path, kind }`，
+  `kind` ∈ `added|modified|deleted`，按 path 排序；head 工作区或任一侧快照缺失 →
+  点名缺口的 404。返回的 head id 可直接交给 `diff.snapshots` / `blob.get` 复用。
+- `diff.snapshots { base, head }`：同样的 `files[]`，没有 PR 包装（供分支 / 提交对比）。
 
 **类型契约**：控制台消费的线类型由 Rust 侧单一声明——`#[derive(TS)]` 在 `cargo test` 时导出到
 `packages/webui/src/bindings/`（每类型一文件）。改了 Rust 结构而不提交生成的 TS，CI 会红。

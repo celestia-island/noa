@@ -31,11 +31,27 @@
 //! | github.config | GET /api/v1/github/config | read |
 //! | github.installations | GET /api/v1/github/installations | read |
 //! | users.list | GET /api/v1/users | admin |
+//! | me | -- (connection identity) | read |
+//! | snapshots.get | -- | read |
+//! | tree.list | -- | read |
+//! | blob.get | -- | read |
+//! | diff.pr | -- | read |
+//! | diff.snapshots | -- | read |
 //!
 //! Deliberately NOT exposed: github.token (it mints a live GitHub
 //! credential; that blast radius stays on the HTTP lane) and admin.export
 //! (its deferred-op UX is undecided, and the profile forbids pretending a
 //! minutes-long copy fits a dispatch window).
+//!
+//! The browse/diff rows have NO REST twin: they read the object / snapshot /
+//! workspace stores directly, because /api/v1 has no single-snapshot, no
+//! tree-walk, no PR-diff and no identity endpoint. Their resolvers ARE the
+//! contract: tree.list walks the tree named by `hash` one segment at a time
+//! (a missing or non-tree segment is a typed 404), diff.pr compares the PR's
+//! pinned base snapshot with the head WORKSPACE's current tip (never
+//! `merge_snapshot`, and never the base workspace's later tip), and blob.get
+//! refuses more than [MAX_RPC_BLOB_BYTES] so one reply always fits the
+//! transport.
 //!
 //! Auth: the same two credentials the REST lane accepts, carried either as
 //! Authorization: Bearer <token> or as the token query parameter -- a browser
@@ -49,7 +65,8 @@
 //! packages/webui/src/bindings (ts-rs). That directory is a build artifact:
 //! it is produced by cargo test and never hand edited.
 
-use serde::Deserialize;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -74,6 +91,12 @@ use super::{
     repo_registry::{self, RegisterRepoBody},
     run_registry::{self, ListRunsParams},
     user_registry::{self, Identity},
+};
+
+use crate::{
+    error::{is_object_not_found, is_snapshot_not_found},
+    object::{BlobId, EntryKind, ObjectStore, TreeEntry, TreeId},
+    snapshot::{diff_snapshots_recursive, FileDiff, SnapshotId, SnapshotStore},
 };
 
 /// The path the WS upgrade and the HTTP POST fallback share. It is also the
@@ -133,7 +156,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 16] = [
+pub const METHOD_TABLE: [(&str, Capability); 22] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -150,6 +173,15 @@ pub const METHOD_TABLE: [(&str, Capability); 16] = [
     ("github.config", Capability::Read),
     ("github.installations", Capability::Read),
     ("users.list", Capability::Admin),
+    // The browse/diff group: read-only resolvers over the object, snapshot,
+    // workspace and PR stores. Adding a row here is what makes the guard pass
+    // a reader (see [required_capability]).
+    ("me", Capability::Read),
+    ("snapshots.get", Capability::Read),
+    ("tree.list", Capability::Read),
+    ("blob.get", Capability::Read),
+    ("diff.pr", Capability::Read),
+    ("diff.snapshots", Capability::Read),
 ];
 
 /// The capability a method requires. TOTAL by construction: an unknown name
@@ -441,6 +473,72 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                 }
             }
         })
+        // --- browse/diff: read-only resolvers, no REST handler to replay ---
+        .method_ctx("me", |ctx: RpcRequestCtx| async move {
+            no_params(&ctx.params)?;
+            let Some(identity) = ctx.auth::<NoaIdentity>() else {
+                return Err(JsonRpcError::new(
+                    error_codes::AUTH_ERROR,
+                    "authentication required",
+                ));
+            };
+            // The identity the CONNECTION resolved to -- never the credential
+            // it resolved from, and never a token echo.
+            Ok(json!({
+                "name": identity.0.name.clone(),
+                "role": identity.0.role.clone(),
+            }))
+        })
+        .method_ctx("snapshots.get", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: SnapshotGetParams = parse_params(ctx.params)?;
+                    snapshot_get(&state, params).await
+                }
+            }
+        })
+        .method_ctx("tree.list", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: TreeListParams = parse_params(ctx.params)?;
+                    tree_list(&state, params).await
+                }
+            }
+        })
+        .method_ctx("blob.get", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: BlobGetParams = parse_params(ctx.params)?;
+                    blob_get(&state, params).await
+                }
+            }
+        })
+        .method_ctx("diff.pr", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: PrNumberParams = parse_params(ctx.params)?;
+                    diff_pr(&state, params).await
+                }
+            }
+        })
+        .method_ctx("diff.snapshots", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: DiffSnapshotsParams = parse_params(ctx.params)?;
+                    diff_snapshots_rpc(&state, params).await
+                }
+            }
+        })
         .method_ctx("runs.list", {
             let state = state.clone();
             move |ctx: RpcRequestCtx| {
@@ -643,6 +741,61 @@ pub struct RunsListParams {
     pub offset: Option<usize>,
 }
 
+/// snapshots.get params.
+#[derive(Debug, Deserialize)]
+pub struct SnapshotGetParams {
+    /// Snapshot id (`noa_<sha256>`, or the `noa_empty` sentinel -- which is
+    /// not a stored record and therefore answers the typed 404 like any other
+    /// unknown id).
+    pub id: String,
+}
+
+/// tree.list params: the tree to list, optionally after walking a path.
+#[derive(Debug, Deserialize)]
+pub struct TreeListParams {
+    /// Tree hash (a tree id, not a snapshot id).
+    pub hash: String,
+    /// Directory path inside the tree; absent or `""` lists the root. Every
+    /// segment must resolve to a `Tree` entry.
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// blob.get params.
+#[derive(Debug, Deserialize)]
+pub struct BlobGetParams {
+    /// Blob hash (a blob id).
+    pub hash: String,
+}
+
+/// diff.snapshots params: the two snapshot ids to compare.
+#[derive(Debug, Deserialize)]
+pub struct DiffSnapshotsParams {
+    /// Old side of the diff.
+    pub base: String,
+    /// New side of the diff.
+    pub head: String,
+}
+
+/// One entry of `tree.list`, with its full path from the tree root.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/tree_entry_wire.ts"
+)]
+pub struct TreeEntryWire {
+    /// Entry name (one path component).
+    pub name: String,
+    /// `blob` | `tree` | `executable` | `symlink` | `gitlink`.
+    pub kind: String,
+    /// Object id: a blob id for the file-like kinds, a tree id for `tree`,
+    /// and a git commit oid for `gitlink` (never a noa object id).
+    pub id: String,
+    /// Full path from the tree root (`"src/lib.rs"`); equals `name` at the
+    /// root.
+    pub path: String,
+}
+
 /// The token query parameter, when present and non-empty.
 fn query_token(uri: &Uri) -> Option<String> {
     uri.query()?.split('&').find_map(|pair| {
@@ -753,10 +906,309 @@ where
     }
 }
 
+// --- browse/diff resolvers -------------------------------------------------
+//
+// These read the stores directly instead of replaying a REST handler: the
+// /api/v1 lane has no single-snapshot, tree-walk, blob-with-metadata,
+// PR-diff or identity endpoint, so there is nothing to replay. The
+// conventions above still hold: ONE named params object in, plain JSON out,
+// and every refusal is a typed JSON-RPC error carrying the HTTP-status
+// evidence [status_rpc_error] attaches.
+
+/// The largest blob `blob.get` will base64 into a single RPC reply (raw
+/// bytes, before the ~4/3 base64 inflation).
+///
+/// The profile's per-frame budget is 1 MiB, so a raw blob above this cap is
+/// already larger than one frame before encoding and is not RPC material:
+/// bulk bytes belong on `GET /api/v1/blob/{id}`. Refusing here keeps the
+/// lane's rule that a payload it cannot carry is an ERROR, never a silently
+/// truncated or wedged reply.
+pub const MAX_RPC_BLOB_BYTES: usize = 1024 * 1024;
+
+/// An explicit refusal this module decided on, shaped exactly like a
+/// replayed handler status: the message plus the HTTP-status evidence.
+fn typed_error(status: StatusCode, message: impl Into<String>) -> JsonRpcError {
+    status_rpc_error(status, json!({ "error": message.into() }))
+}
+
+fn not_found_error(message: impl Into<String>) -> JsonRpcError {
+    typed_error(StatusCode::NOT_FOUND, message)
+}
+
+/// A storage failure: the detail goes to the log, the caller gets the same
+/// constant shape the REST handlers answer, so no internal path or database
+/// detail crosses the wire.
+fn internal_error(context: &str, error: impl std::fmt::Display) -> JsonRpcError {
+    tracing::error!("{context}: {error}");
+    typed_error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+}
+
+/// Wire spelling of a tree entry kind.
+///
+/// [EntryKind] serializes with its Rust variant names; the console contract
+/// is lowercase and documented on the reference page, so the mapping is
+/// explicit rather than serde-default.
+fn kind_wire(kind: EntryKind) -> &'static str {
+    match kind {
+        EntryKind::Blob => "blob",
+        EntryKind::Tree => "tree",
+        EntryKind::Executable => "executable",
+        EntryKind::Symlink => "symlink",
+        EntryKind::Gitlink => "gitlink",
+    }
+}
+
+fn join_path(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
+/// The entries one snapshot's tree holds. The empty-snapshot sentinel means
+/// the empty tree by definition, so it resolves without a store read.
+async fn snapshot_tree_entries<S, O>(
+    snapshot_store: &S,
+    object_store: &O,
+    id: &SnapshotId,
+    label: &str,
+) -> Result<Vec<TreeEntry>, JsonRpcError>
+where
+    S: SnapshotStore,
+    O: ObjectStore,
+{
+    if id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let snapshot = match snapshot_store.get(id).await {
+        Ok(snapshot) => snapshot,
+        Err(error) if is_snapshot_not_found(&error) => {
+            return Err(not_found_error(format!("{label} not found: {id}")));
+        }
+        Err(error) => return Err(internal_error(&format!("{label} read"), error)),
+    };
+    let tree_hash = snapshot.tree_hash;
+    match object_store.get_tree(&TreeId(tree_hash.clone())).await {
+        Ok(entries) => Ok(entries.0),
+        Err(error) if is_object_not_found(&error) => Err(not_found_error(format!(
+            "tree '{tree_hash}' referenced by {label} is missing"
+        ))),
+        Err(error) => Err(internal_error(&format!("{label} tree read"), error)),
+    }
+}
+
+/// The changed paths shared by `diff.pr` and `diff.snapshots`, sorted by
+/// path so equal snapshots always answer byte-for-byte equal results.
+async fn changed_paths<O: ObjectStore>(
+    object_store: &O,
+    base_entries: &[TreeEntry],
+    head_entries: &[TreeEntry],
+) -> Vec<FileDiff> {
+    let mut files = diff_snapshots_recursive(base_entries, head_entries, "", object_store).await;
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files
+}
+
+/// `snapshots.get`: one snapshot record, or a typed 404.
+async fn snapshot_get(state: &AppState, params: SnapshotGetParams) -> Result<Value, JsonRpcError> {
+    let store = state
+        .snapshot_store()
+        .map_err(|error| internal_error("snapshots.get snapshot store", error))?;
+    let id = SnapshotId(params.id);
+    let snapshot = match store.get(&id).await {
+        Ok(snapshot) => snapshot,
+        Err(error) if is_snapshot_not_found(&error) => {
+            return Err(not_found_error(format!("snapshot '{id}' not found")));
+        }
+        Err(error) => return Err(internal_error("snapshots.get snapshot read", error)),
+    };
+    serde_json::to_value(&snapshot)
+        .map_err(|error| internal_error("snapshots.get serialization", error))
+}
+
+/// `tree.list`: one level of the tree named by `hash`, optionally after
+/// walking `path` segment by segment. Every segment must resolve to a
+/// `Tree` entry; a missing segment (or a file-like entry where the path
+/// expects a directory) is a typed 404, never a partial listing.
+async fn tree_list(state: &AppState, params: TreeListParams) -> Result<Value, JsonRpcError> {
+    let store = state
+        .object_store()
+        .map_err(|error| internal_error("tree.list object store", error))?;
+    let mut entries = match store.get_tree(&TreeId(params.hash.clone())).await {
+        Ok(tree) => tree,
+        Err(error) if is_object_not_found(&error) => {
+            return Err(not_found_error(format!("tree '{}' not found", params.hash)));
+        }
+        Err(error) => return Err(internal_error("tree.list root tree", error)),
+    };
+    let mut prefix = String::new();
+    for segment in params
+        .path
+        .as_deref()
+        .unwrap_or_default()
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+    {
+        let (tree_id, path) = {
+            let Some(entry) = entries.0.iter().find(|entry| entry.name == segment) else {
+                return Err(not_found_error(format!(
+                    "tree '{}' has no entry '{segment}' under '{}'",
+                    params.hash, prefix
+                )));
+            };
+            if entry.kind != EntryKind::Tree {
+                return Err(not_found_error(format!(
+                    "'{}' is a {} entry, not a directory",
+                    join_path(&prefix, segment),
+                    kind_wire(entry.kind)
+                )));
+            }
+            (entry.id.clone(), join_path(&prefix, segment))
+        };
+        prefix = path;
+        entries = match store.get_tree(&TreeId(tree_id.clone())).await {
+            Ok(tree) => tree,
+            Err(error) if is_object_not_found(&error) => {
+                return Err(not_found_error(format!(
+                    "tree '{tree_id}' referenced by path '{prefix}' not found"
+                )));
+            }
+            Err(error) => return Err(internal_error("tree.list nested tree", error)),
+        };
+    }
+    let mut wires: Vec<TreeEntryWire> = entries
+        .0
+        .iter()
+        .map(|entry| TreeEntryWire {
+            name: entry.name.clone(),
+            kind: kind_wire(entry.kind).to_owned(),
+            id: entry.id.clone(),
+            path: join_path(&prefix, &entry.name),
+        })
+        .collect();
+    wires.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(json!({ "path": prefix, "entries": wires }))
+}
+
+/// `blob.get`: one blob's raw bytes, base64 encoded, plus its true size.
+///
+/// A blob over [MAX_RPC_BLOB_BYTES] is refused as typed INVALID_PARAMS with
+/// the cap in the message -- the reply could not be one frame, and the HTTP
+/// blob route is the transport built for payloads that size.
+async fn blob_get(state: &AppState, params: BlobGetParams) -> Result<Value, JsonRpcError> {
+    let store = state
+        .object_store()
+        .map_err(|error| internal_error("blob.get object store", error))?;
+    let hash = params.hash;
+    let data = match store.get_blob(&BlobId(hash.clone())).await {
+        Ok(data) => data,
+        Err(error) if is_object_not_found(&error) => {
+            return Err(not_found_error(format!("blob '{hash}' not found")));
+        }
+        Err(error) => return Err(internal_error("blob.get blob read", error)),
+    };
+    if data.len() > MAX_RPC_BLOB_BYTES {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "blob '{hash}' is {} bytes; this lane base64-encodes at most {MAX_RPC_BLOB_BYTES} bytes per reply (the PLANA profile's frame budget is 1 MiB), so fetch it over GET /api/v1/blob/{hash}",
+            data.len()
+        )));
+    }
+    let content = base64::engine::general_purpose::STANDARD.encode(&data);
+    Ok(json!({
+        "hash": hash,
+        "encoding": "base64",
+        "content": content,
+        "size": data.len(),
+    }))
+}
+
+/// `diff.pr`: the PR's pinned base snapshot against its head workspace's
+/// CURRENT tip.
+///
+/// The base side is `base_snapshot` (the base head as it was when the PR
+/// opened), not the base workspace's later tip; the head side is the
+/// workspace record's `head`, not `merge_snapshot` -- the console diffs the
+/// PR's own two sides, and a merged PR still answers the same way. The head
+/// snapshot id is part of the payload so a client can read files or diff
+/// again without a second lookup.
+async fn diff_pr(state: &AppState, params: PrNumberParams) -> Result<Value, JsonRpcError> {
+    let number = params.number;
+    let record = match state.pr_store.get(number).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return Err(not_found_error(format!("pull request #{number} not found"))),
+        Err(error) => return Err(internal_error("diff.pr record read", error)),
+    };
+    let workspaces = state
+        .workspace_manager()
+        .map_err(|error| internal_error("diff.pr workspace store", error))?;
+    let head = match workspaces.get(&record.head).await {
+        Ok(Some(workspace)) => workspace,
+        Ok(None) => {
+            return Err(not_found_error(format!(
+                "head workspace '{}' of pull request #{number} not found",
+                record.head
+            )));
+        }
+        Err(error) => return Err(internal_error("diff.pr head workspace read", error)),
+    };
+    let snapshot_store = state
+        .snapshot_store()
+        .map_err(|error| internal_error("diff.pr snapshot store", error))?;
+    let object_store = state
+        .object_store()
+        .map_err(|error| internal_error("diff.pr object store", error))?;
+    let base_id = SnapshotId(record.base_snapshot);
+    let base_label = format!("base snapshot of pull request #{number}");
+    let head_label = format!(
+        "head snapshot of pull request #{number} (workspace '{}')",
+        record.head
+    );
+    let base_entries =
+        snapshot_tree_entries(&snapshot_store, &object_store, &base_id, &base_label).await?;
+    let head_entries =
+        snapshot_tree_entries(&snapshot_store, &object_store, &head.head, &head_label).await?;
+    let files = changed_paths(&object_store, &base_entries, &head_entries).await;
+    Ok(json!({
+        "number": number,
+        "base": base_id.0,
+        "head": head.head.0,
+        "files": files,
+    }))
+}
+
+/// `diff.snapshots`: the same changed-path list for any two snapshots, with
+/// no PR wrapper (the primitive a branch/commit compare reuses).
+async fn diff_snapshots_rpc(
+    state: &AppState,
+    params: DiffSnapshotsParams,
+) -> Result<Value, JsonRpcError> {
+    let snapshot_store = state
+        .snapshot_store()
+        .map_err(|error| internal_error("diff.snapshots snapshot store", error))?;
+    let object_store = state
+        .object_store()
+        .map_err(|error| internal_error("diff.snapshots object store", error))?;
+    let base = SnapshotId(params.base);
+    let head = SnapshotId(params.head);
+    let base_entries =
+        snapshot_tree_entries(&snapshot_store, &object_store, &base, "base snapshot").await?;
+    let head_entries =
+        snapshot_tree_entries(&snapshot_store, &object_store, &head, "head snapshot").await?;
+    let files = changed_paths(&object_store, &base_entries, &head_entries).await;
+    Ok(json!({ "files": files }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::object::{EntryKind, ObjectStore, TreeEntries, TreeEntry};
+    use crate::server::pr_store::PrRecord;
     use crate::server::router_with_rpc;
+    use crate::snapshot::{
+        content_addressed_snapshot_id_with_ts, Snapshot, SnapshotId, SnapshotStore,
+    };
+    use crate::workspace::Workspace;
     use axum::extract::ConnectInfo;
     use axum::Router;
     use serde_json::Value as JsonValue;
@@ -768,6 +1220,15 @@ mod tests {
     /// REST + /api/health + /api/rpc over one temp redb, plus a READER
     /// credential created in that same database.
     async fn service() -> (tempfile::TempDir, Router, String) {
+        let (tmp, app, reader, _state) = fixture().await;
+        (tmp, app, reader)
+    }
+
+    /// The same service, plus a seed handle onto the stores behind it. The
+    /// browse/diff tests seed objects, snapshots, workspaces and PR records
+    /// directly: which store writes produce a fixture is not what they test,
+    /// and going through REST would only re-test the upload handlers.
+    async fn fixture() -> (tempfile::TempDir, Router, String, AppState) {
         let _ = tracing_subscriber::fmt().try_init();
         let tmp = tempfile::TempDir::new().unwrap();
         let db = Arc::new(
@@ -781,8 +1242,121 @@ mod tests {
             .create("viewer", "reader")
             .await
             .unwrap();
+        let seed = state.clone();
         let (app, _mount) = router_with_rpc(state).unwrap();
-        (tmp, app, reader_token)
+        (tmp, app, reader_token, seed)
+    }
+
+    // --- browse/diff fixture helpers ---
+
+    fn blob_entry(name: &str, id: &str) -> TreeEntry {
+        TreeEntry {
+            name: name.to_string(),
+            kind: EntryKind::Blob,
+            id: id.to_string(),
+        }
+    }
+
+    fn tree_entry(name: &str, id: &str) -> TreeEntry {
+        TreeEntry {
+            name: name.to_string(),
+            kind: EntryKind::Tree,
+            id: id.to_string(),
+        }
+    }
+
+    async fn put_tree(state: &AppState, entries: Vec<TreeEntry>) -> String {
+        state
+            .object_store()
+            .unwrap()
+            .put_tree(&TreeEntries(entries))
+            .await
+            .unwrap()
+            .0
+    }
+
+    async fn put_blob(state: &AppState, content: Vec<u8>) -> String {
+        state
+            .object_store()
+            .unwrap()
+            .put_blob_owned(content)
+            .await
+            .unwrap()
+            .0
+    }
+
+    async fn put_snapshot(
+        state: &AppState,
+        tree_hash: &str,
+        workspace: &str,
+        timestamp: u64,
+    ) -> SnapshotId {
+        let id = content_addressed_snapshot_id_with_ts(
+            tree_hash,
+            &[],
+            workspace,
+            "lab",
+            "seeded",
+            timestamp,
+        );
+        state
+            .snapshot_store()
+            .unwrap()
+            .store(&Snapshot {
+                id: id.clone(),
+                tree_hash: tree_hash.to_string(),
+                parents: Vec::new(),
+                workspace: workspace.to_string(),
+                author: "lab".to_string(),
+                timestamp,
+                message: "seeded".to_string(),
+            })
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn put_workspace(state: &AppState, name: &str, head: &SnapshotId) {
+        state
+            .workspace_manager()
+            .unwrap()
+            .put(&Workspace {
+                name: name.to_string(),
+                head: head.clone(),
+                base: head.clone(),
+                agent_id: None,
+                last_seq: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A PR whose head is a workspace name (not a snapshot), mirroring what
+    /// `prs.create` stores.
+    async fn put_pr(state: &AppState, base_snapshot: &str, head: &str, pr_state: &str) -> u64 {
+        state
+            .pr_store
+            .create(PrRecord {
+                number: 0,
+                repo: "default".to_string(),
+                title: "diff fixture".to_string(),
+                body: String::new(),
+                state: pr_state.to_string(),
+                base: "master".to_string(),
+                head: head.to_string(),
+                base_snapshot: base_snapshot.to_string(),
+                author: "lab".to_string(),
+                created_at: 1,
+                // Deliberately set: diff.pr must ignore it and use the head
+                // workspace's tip.
+                merge_snapshot: Some("noa_merge_ignored".to_string()),
+                metadata: None,
+            })
+            .await
+            .unwrap()
+            .number
     }
 
     fn call(method: &str, params: JsonValue) -> String {
@@ -878,6 +1452,445 @@ mod tests {
         assert!(body["result"].is_array(), "prs.list result: {body}");
     }
 
+    // --- browse/diff methods ---
+
+    /// `me` answers the identity the CONNECTION resolved to -- bootstrap and
+    /// reader token alike -- and never echoes the credential it resolved from.
+    #[tokio::test]
+    async fn me_returns_the_connection_identity_for_bootstrap_and_reader() {
+        let (_tmp, app, reader) = service().await;
+        let (status, body) = post(&app, RPC_PATH, call("me", json!({})), Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["name"], "bootstrap");
+        assert_eq!(body["result"]["role"], "admin");
+        assert!(!body.to_string().contains(TOKEN), "token echoed: {body}");
+
+        let (status, body) = post(&app, RPC_PATH, call("me", json!({})), Some(&reader)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["name"], "viewer");
+        assert_eq!(body["result"]["role"], "reader");
+        assert!(!body.to_string().contains(&reader), "token echoed: {body}");
+    }
+
+    #[tokio::test]
+    async fn snapshots_get_returns_the_record_or_a_typed_404() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let tree = put_tree(&state, vec![blob_entry("a.txt", "111")]).await;
+        let snap = put_snapshot(&state, &tree, "master", 1000).await;
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("snapshots.get", json!({ "id": snap.0.clone() })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["id"].as_str(), Some(snap.0.as_str()));
+        assert_eq!(body["result"]["tree_hash"].as_str(), Some(tree.as_str()));
+        assert_eq!(body["result"]["workspace"], "master");
+        assert_eq!(body["result"]["timestamp"].as_u64(), Some(1000));
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("snapshots.get", json!({ "id": "noa_missing" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS);
+        assert_eq!(body["error"]["data"]["http_status"], 404);
+        assert!(body.get("result").is_none(), "{body}");
+    }
+
+    /// `tree.list` lists one sorted level, walks `path` segment by segment,
+    /// and 404s on a missing segment or a file in the middle of the path.
+    #[tokio::test]
+    async fn tree_list_lists_one_level_sorted_and_404s_on_bad_paths() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let inner = put_tree(&state, vec![blob_entry("inner.txt", "inner")]).await;
+        // Seeded out of order on purpose: the answer must be name-sorted.
+        let root = put_tree(
+            &state,
+            vec![
+                blob_entry("z.txt", "zzz"),
+                tree_entry("src", &inner),
+                blob_entry("a.txt", "aaa"),
+            ],
+        )
+        .await;
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("tree.list", json!({ "hash": root.clone() })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["path"], "");
+        let entries = body["result"]["entries"].as_array().unwrap();
+        let names: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["a.txt", "src", "z.txt"]);
+        assert_eq!(entries[1]["kind"], "tree");
+        assert_eq!(entries[1]["path"], "src");
+        assert_eq!(entries[1]["id"].as_str(), Some(inner.as_str()));
+        assert_eq!(entries[0]["path"], "a.txt");
+
+        // One level down: entries carry the full path from the root.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("tree.list", json!({ "hash": root.clone(), "path": "src" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["path"], "src");
+        let nested = body["result"]["entries"].as_array().unwrap();
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0]["name"], "inner.txt");
+        assert_eq!(nested[0]["path"], "src/inner.txt");
+
+        // A file where the path expects a directory is a 404, never an
+        // empty listing.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "tree.list",
+                json!({ "hash": root.clone(), "path": "a.txt" }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS);
+        assert_eq!(body["error"]["data"]["http_status"], 404);
+
+        // A missing segment is a 404 too.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("tree.list", json!({ "hash": root, "path": "nope/deeper" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS);
+        assert_eq!(body["error"]["data"]["http_status"], 404);
+
+        // An unknown root tree is a 404.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("tree.list", json!({ "hash": "0".repeat(64) })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS);
+        assert_eq!(body["error"]["data"]["http_status"], 404);
+    }
+
+    #[tokio::test]
+    async fn blob_get_round_trips_base64_and_refuses_oversize_and_missing() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let content = b"hello, noa".to_vec();
+        let hash = put_blob(&state, content.clone()).await;
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("blob.get", json!({ "hash": hash.clone() })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["hash"].as_str(), Some(hash.as_str()));
+        assert_eq!(body["result"]["encoding"], "base64");
+        assert_eq!(body["result"]["size"].as_u64(), Some(content.len() as u64));
+        let encoded = body["result"]["content"].as_str().unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        assert_eq!(decoded, content);
+
+        // Past the documented cap: typed refusal naming the limit.
+        let big = put_blob(&state, vec![b'x'; MAX_RPC_BLOB_BYTES + 1]).await;
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("blob.get", json!({ "hash": big })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("1048576"),
+            "{body}"
+        );
+        assert!(body.get("result").is_none(), "{body}");
+
+        // A missing blob is a typed 404.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("blob.get", json!({ "hash": "0".repeat(64) })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS);
+        assert_eq!(body["error"]["data"]["http_status"], 404);
+    }
+
+    /// base: a.txt / b.txt / keep.txt; head: a.txt changed, b.txt deleted,
+    /// c.txt added. The PR is `merged` with a `merge_snapshot` set, which
+    /// diff.pr must ignore in favour of the head workspace's tip.
+    async fn diff_pr_fixture(state: &AppState) -> (u64, SnapshotId, SnapshotId) {
+        let base_tree = put_tree(
+            state,
+            vec![
+                blob_entry("a.txt", "old-a"),
+                blob_entry("b.txt", "gone-b"),
+                blob_entry("keep.txt", "same"),
+            ],
+        )
+        .await;
+        let head_tree = put_tree(
+            state,
+            vec![
+                blob_entry("a.txt", "new-a"),
+                blob_entry("c.txt", "added-c"),
+                blob_entry("keep.txt", "same"),
+            ],
+        )
+        .await;
+        let base_snap = put_snapshot(state, &base_tree, "master", 1000).await;
+        let head_snap = put_snapshot(state, &head_tree, "feat-x", 2000).await;
+        put_workspace(state, "master", &base_snap).await;
+        put_workspace(state, "feat-x", &head_snap).await;
+        let number = put_pr(state, &base_snap.0, "feat-x", "merged").await;
+        (number, base_snap, head_snap)
+    }
+
+    #[tokio::test]
+    async fn diff_pr_returns_the_head_tip_and_exactly_the_changed_files() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let (number, base_snap, head_snap) = diff_pr_fixture(&state).await;
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("diff.pr", json!({ "number": number })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let result = &body["result"];
+        assert_eq!(result["number"].as_u64(), Some(number));
+        assert_eq!(result["base"].as_str(), Some(base_snap.0.as_str()));
+        // The tip comes from the workspace record, not merge_snapshot.
+        assert_eq!(result["head"].as_str(), Some(head_snap.0.as_str()));
+
+        let pairs: Vec<(&str, &str)> = result["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| {
+                (
+                    file["path"].as_str().unwrap(),
+                    file["kind"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("a.txt", "modified"),
+                ("b.txt", "deleted"),
+                ("c.txt", "added"),
+            ]
+        );
+    }
+
+    /// Every missing piece of a diff.pr fixture is named in the typed error,
+    /// so the console can say WHAT it could not diff.
+    #[tokio::test]
+    async fn diff_pr_names_the_missing_workspace_or_snapshot() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let tree = put_tree(&state, vec![blob_entry("a.txt", "1")]).await;
+        let base_snap = put_snapshot(&state, &tree, "master", 1000).await;
+        put_workspace(&state, "master", &base_snap).await;
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("diff.pr", json!({ "number": 999 })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS);
+        assert_eq!(body["error"]["data"]["http_status"], 404);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("pull request #999"),
+            "{body}"
+        );
+
+        // Head workspace gone.
+        let orphan = put_pr(&state, &base_snap.0, "gone-ws", "open").await;
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("diff.pr", json!({ "number": orphan })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("head workspace 'gone-ws'"),
+            "{body}"
+        );
+
+        // Base snapshot gone (the head side is intact).
+        put_workspace(&state, "feat-y", &base_snap).await;
+        let stale = put_pr(&state, "noa_missing_base", "feat-y", "open").await;
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("diff.pr", json!({ "number": stale })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("noa_missing_base"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn diff_snapshots_compares_any_two_and_404s_on_a_missing_side() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let (_, base_snap, head_snap) = diff_pr_fixture(&state).await;
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "diff.snapshots",
+                json!({ "base": base_snap.0.clone(), "head": head_snap.0.clone() }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let files = body["result"]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0]["path"], "a.txt");
+        assert_eq!(files[1]["path"], "b.txt");
+        assert_eq!(files[2]["path"], "c.txt");
+
+        // Same snapshot on both sides: no changes.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "diff.snapshots",
+                json!({ "base": base_snap.0.clone(), "head": base_snap.0.clone() }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["result"]["files"].as_array().unwrap().is_empty());
+
+        // An unknown side names that side.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "diff.snapshots",
+                json!({ "base": base_snap.0.clone(), "head": "noa_unknown" }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS);
+        assert_eq!(body["error"]["data"]["http_status"], 404);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("head snapshot"),
+            "{body}"
+        );
+    }
+
+    /// All six browse methods are Read: a reader token reaches the handler
+    /// (the fixture ids are absent on purpose, so the answer must be the
+    /// handler's typed 404/result, never the guard's AUTH_ERROR).
+    #[tokio::test]
+    async fn every_browse_method_is_read_capability() {
+        let (_tmp, app, reader) = service().await;
+        let missing_hash = "0".repeat(64);
+        let calls = [
+            ("me", json!({})),
+            ("snapshots.get", json!({ "id": "noa_missing" })),
+            ("tree.list", json!({ "hash": missing_hash.clone() })),
+            ("blob.get", json!({ "hash": missing_hash.clone() })),
+            ("diff.pr", json!({ "number": 999 })),
+            (
+                "diff.snapshots",
+                json!({ "base": "noa_a", "head": "noa_b" }),
+            ),
+        ];
+        for (method, params) in calls {
+            let (status, body) = post(&app, RPC_PATH, call(method, params), Some(&reader)).await;
+            assert_eq!(status, StatusCode::OK, "{method}: {body}");
+            assert_ne!(
+                body["error"]["code"],
+                error_codes::AUTH_ERROR,
+                "{method} refused a reader: {body}"
+            );
+            if method == "me" {
+                assert_eq!(body["result"]["role"], "reader", "{method}: {body}");
+            } else {
+                assert_eq!(
+                    body["error"]["code"],
+                    error_codes::INVALID_PARAMS,
+                    "{method}: {body}"
+                );
+                assert_eq!(
+                    body["error"]["data"]["http_status"], 404,
+                    "{method}: {body}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_reader_is_refused_a_write_method_by_the_guard() {
         let (_tmp, app, reader) = service().await;
@@ -954,6 +1967,18 @@ mod tests {
         assert_eq!(required_capability("prs.list"), Capability::Read);
         assert_eq!(required_capability("prs.create"), Capability::Write);
         assert_eq!(required_capability("users.list"), Capability::Admin);
+        // The browse/diff group is part of the read surface: a reader may
+        // browse and diff, which is the whole point of the console's read side.
+        for method in [
+            "me",
+            "snapshots.get",
+            "tree.list",
+            "blob.get",
+            "diff.pr",
+            "diff.snapshots",
+        ] {
+            assert_eq!(required_capability(method), Capability::Read, "{method}");
+        }
     }
 
     /// A caller cannot widen its budget by rotating proxy headers: the key
@@ -1054,6 +2079,12 @@ mod tests {
             "mirror.jobs.list",
             "github.config",
             "github.installations",
+            "me",
+            "snapshots.get",
+            "tree.list",
+            "blob.get",
+            "diff.pr",
+            "diff.snapshots",
         ];
         expected.sort_unstable();
         assert_eq!(names, expected);
