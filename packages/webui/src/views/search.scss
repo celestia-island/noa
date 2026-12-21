@@ -1,0 +1,10 @@
+// Search results: one card per result kind, stacked on the page rhythm. The
+// cards and tables are hikari's; this sheet only owns the group gap. Tokens
+// only, no literals.
+
+.noa-search-groups {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-20, 1.25rem);
+  min-width: 0;
+}

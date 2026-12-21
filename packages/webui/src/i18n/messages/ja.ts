@@ -1,0 +1,271 @@
+// The Japanese (ja) message table — a translation of the user-visible
+// string in the noa console. Keys are flat and namespaced with `noa::`
+// because they are merged into hikari's own flat locale context
+// (`mergeMessages`): one message table per language, one `t()` for the
+// whole surface, and the same shape the Rust `hikari-i18n` crate consumes
+// when this view layer moves to hikari's tairitsu mirror.
+//
+// Rules:
+//   * every key here exists in EVERY locale file (i18n/parity.test.ts pins it),
+//   * `{name}` holes are substituted by `tp()` in i18n/index.ts — keep the
+//     placeholders identical across languages,
+//   * no user-visible literal may bypass this table (the shell, the pages and
+//     every error/empty state read from here).
+
+const messages: Record<string, string> = {
+  // ── app ───────────────────────────────────────────────────────────
+  "noa::app.name": "noa",
+  "noa::app.documentTitle": "{page} · noa",
+
+  // ── shell navigation ──────────────────────────────────────────────
+  "noa::nav.title": "ナビゲーション",
+  "noa::nav.group.overview": "概要",
+  "noa::nav.group.code": "コード",
+  "noa::nav.group.mergeRequests": "マージリクエスト",
+  "noa::nav.group.pipelines": "パイプライン",
+  "noa::nav.group.mirror": "ミラー",
+  "noa::nav.group.access": "アクセス",
+  "noa::nav.group.settings": "設定",
+  "noa::nav.dashboard": "ダッシュボード",
+  "noa::nav.activity": "アクティビティ",
+  "noa::nav.projects": "プロジェクト",
+  "noa::nav.search": "検索",
+  "noa::nav.reviews": "レビューキュー",
+  "noa::nav.runs": "実行",
+  "noa::nav.mirrorJobs": "ミラージョブ",
+  "noa::nav.githubBridge": "GitHub ブリッジ",
+  "noa::nav.users": "ユーザー",
+  "noa::nav.roles": "ロール",
+
+  // ── header ────────────────────────────────────────────────────────
+  "noa::header.project": "プロジェクト",
+  "noa::header.projectPicker": "プロジェクトを選択",
+  "noa::header.allProjects": "すべてのプロジェクト",
+  "noa::header.language": "言語",
+  "noa::header.settings": "設定",
+  "noa::header.connected": "接続済み",
+  "noa::header.disconnected": "未接続",
+
+  // ── footer (status band) ──────────────────────────────────────────
+  "noa::footer.engine": "サーバー",
+  "noa::footer.docs": "ドキュメント",
+
+  // ── shared actions / labels ───────────────────────────────────────
+  "noa::common.cancel": "キャンセル",
+  "noa::common.back": "戻る",
+  "noa::common.retry": "再試行",
+  "noa::common.search": "検索",
+  "noa::common.filter": "絞り込み",
+  "noa::common.copy": "コピー",
+  "noa::common.copied": "コピーしました",
+  "noa::common.none": "なし",
+  "noa::common.status": "ステータス",
+  "noa::common.author": "作成者",
+  "noa::common.created": "作成日時",
+  "noa::common.repository": "リポジトリ",
+  "noa::common.snapshot": "スナップショット",
+  "noa::common.loading": "読み込み中…",
+  "noa::common.showing": "{count} 件を表示",
+
+  // ── states ───────────────────────────────────────────────────────
+  "noa::state.open": "オープン",
+  "noa::state.merged": "マージ済み",
+  "noa::state.closed": "クローズ済み",
+  "noa::state.queued": "待機中",
+  "noa::state.running": "実行中",
+  "noa::state.success": "成功",
+  "noa::state.failure": "失敗",
+  "noa::state.cancelled": "キャンセル済み",
+  "noa::state.unknown": "不明",
+
+  // ── empty / error states ─────────────────────────────────────────
+  "noa::empty.title": "まだ何もありません",
+  "noa::empty.description": "表示できるデータができると、ここに表示されます。",
+  "noa::error.title": "このビューを読み込めませんでした",
+  "noa::error.description": "サーバーが想定どおりに応答しませんでした。",
+  "noa::error.unauthorized.title": "サインインが必要です",
+  "noa::error.unauthorized.description": "このサーバーを読み取るには、有効なアクセストークンを指定してください。",
+  "noa::error.forbidden.title": "権限がありません",
+  "noa::error.forbidden.description": "このビューへのアクセス権があなたのロールにありません。",
+  "noa::error.notFound.title": "見つかりません",
+  "noa::error.notFound.description": "要求されたリソースはこのサーバーに存在しません。",
+  "noa::error.network.title": "サーバーに接続できません",
+  "noa::error.network.description": "コンソールはサーバーに接続できませんでした。アドレスを確認して再試行してください。",
+  "noa::error.server.title": "サーバーエラー",
+  "noa::error.server.description": "サーバーはこのリクエストの処理中にエラーを報告しました。",
+
+  // ── dashboard ────────────────────────────────────────────────────
+  "noa::dashboard.title": "ダッシュボード",
+  "noa::dashboard.subtitle": "このサーバー全体のプロジェクト、レビュー負荷、パイプラインの状態。",
+  "noa::dashboard.kpi.projects": "プロジェクト",
+  "noa::dashboard.kpi.openMergeRequests": "オープン中のマージリクエスト",
+  "noa::dashboard.kpi.users": "ユーザー",
+  "noa::dashboard.kpi.snapshots": "スナップショット",
+  "noa::dashboard.section.openMergeRequests": "レビュー待ち",
+  "noa::dashboard.section.projects": "プロジェクト",
+  "noa::dashboard.section.server": "サーバー",
+  "noa::dashboard.server.repos": "登録済みリポジトリ",
+  "noa::dashboard.empty.mergeRequests": "レビュー待ちのマージリクエストはありません。",
+  "noa::dashboard.empty.projects": "このサーバーにはまだプロジェクトが登録されていません。",
+
+  // ── projects ─────────────────────────────────────────────────────
+  "noa::projects.title": "プロジェクト",
+  "noa::projects.subtitle": "このサーバーでホストされているすべてのリポジトリ。",
+  "noa::projects.new": "新規プロジェクト",
+  "noa::projects.empty.title": "プロジェクトがありません",
+  "noa::projects.empty.description": "リポジトリを登録するか、このサーバーにプッシュすると最初のプロジェクトが作成されます。",
+  "noa::projects.col.name": "プロジェクト",
+  "noa::projects.col.description": "説明",
+  "noa::projects.col.defaultBranch": "デフォルトブランチ",
+  "noa::projects.col.origin": "取得元",
+  "noa::projects.col.updated": "登録日時",
+  "noa::projects.origin.mirror": "ミラー",
+  "noa::projects.origin.manual": "手動",
+  "noa::projects.new.title": "新規プロジェクト",
+  "noa::projects.new.name": "リポジトリ名",
+  "noa::projects.new.nameHelp": "小文字の英字、数字、ハイフンを使用し、最大 64 文字です。",
+  "noa::projects.new.description": "説明",
+  "noa::projects.new.defaultBranch": "デフォルトブランチ",
+  "noa::projects.new.submit": "プロジェクトを登録",
+  "noa::projects.new.creating": "登録中…",
+
+  // ── project overview + code ──────────────────────────────────────
+  "noa::project.tab.overview": "概要",
+  "noa::project.tab.mergeRequests": "マージリクエスト",
+  "noa::project.tab.runs": "実行",
+  "noa::project.overview.clone": "クローン URL",
+  "noa::commits.col.sha": "スナップショット",
+  "noa::commits.col.message": "メッセージ",
+  "noa::commits.col.author": "作成者",
+  "noa::commits.col.date": "日時",
+
+  // ── merge requests ───────────────────────────────────────────────
+  "noa::mr.title": "マージリクエスト",
+  "noa::mr.subtitle": "このサーバー上のすべての変更リクエスト。",
+  "noa::mr.new": "新規マージリクエスト",
+  "noa::mr.empty.title": "マージリクエストがありません",
+  "noa::mr.empty.description": "ワークスペースを開いて変更を加え、マージリクエストを作成するとここに表示されます。",
+  "noa::mr.filter.all": "すべて",
+  "noa::mr.filter.open": "オープン",
+  "noa::mr.filter.merged": "マージ済み",
+  "noa::mr.filter.closed": "クローズ済み",
+  "noa::mr.filter.review": "レビューキュー",
+  "noa::mr.col.number": "番号",
+  "noa::mr.col.title": "タイトル",
+  "noa::mr.col.state": "状態",
+  "noa::mr.col.source": "ソース",
+  "noa::mr.col.target": "ターゲット",
+  "noa::mr.col.author": "作成者",
+  "noa::mr.col.created": "作成日時",
+  "noa::mr.detail.tab.commits": "コミット",
+  "noa::mr.detail.noBody": "説明はありません。",
+  "noa::mr.detail.base": "ベース",
+  "noa::mr.detail.head": "HEAD",
+  "noa::mr.detail.mergeSnapshot": "マージスナップショット",
+  "noa::mr.detail.mergeSquash": "マージ（スカッシュ）",
+  "noa::mr.detail.merging": "マージ中…",
+  "noa::mr.detail.close": "マージリクエストをクローズ",
+  "noa::mr.detail.commits.empty": "このブランチとベースの間に、差分となるコミットはありません。",
+  "noa::mr.new.title": "新規マージリクエスト",
+  "noa::mr.new.field.title": "タイトル",
+  "noa::mr.new.field.body": "説明",
+  "noa::mr.new.field.source": "ソースワークスペース",
+  "noa::mr.new.field.target": "ターゲットワークスペース",
+  "noa::mr.new.submit": "マージリクエストを作成",
+  "noa::mr.new.creating": "作成中…",
+
+  // ── runs ─────────────────────────────────────────────────────────
+  "noa::runs.title": "実行",
+  "noa::runs.subtitle": "このサーバーに報告されたパイプライン実行の記録。",
+  "noa::runs.col.number": "実行",
+  "noa::runs.col.repo": "プロジェクト",
+  "noa::runs.col.kind": "パイプライン",
+  "noa::runs.col.status": "ステータス",
+  "noa::runs.col.head": "HEAD",
+  "noa::runs.col.actor": "実行者",
+  "noa::runs.col.started": "開始日時",
+  "noa::runs.col.duration": "所要時間",
+  "noa::runs.empty.title": "実行はまだありません",
+  "noa::runs.empty.description": "このサーバーに報告されたパイプラインがここに表示されます。",
+
+  // ── users / access ───────────────────────────────────────────────
+  "noa::users.title": "ユーザー",
+  "noa::users.subtitle": "このサーバーにアクセスできるアカウント。",
+  "noa::users.col.name": "ユーザー",
+  "noa::users.col.role": "ロール",
+  "noa::users.col.created": "作成日時",
+  "noa::users.role.admin": "管理者",
+  "noa::users.role.operator": "オペレーター",
+  "noa::users.role.reader": "参照者",
+  "noa::users.empty.title": "ユーザーがいません",
+  "noa::users.empty.description": "このサーバーにはブートストラップトークンのみが存在します。",
+
+  // ── mirror ───────────────────────────────────────────────────────
+  "noa::mirror.title": "ミラージョブ",
+  "noa::mirror.subtitle": "このサーバーにミラーリングされた上流リポジトリ。",
+  "noa::mirror.col.name": "ジョブ",
+  "noa::mirror.col.upstream": "上流",
+  "noa::mirror.col.status": "ステータス",
+  "noa::mirror.col.lastRun": "最終実行",
+  "noa::mirror.empty.title": "ミラージョブはありません",
+  "noa::mirror.empty.description": "上流リポジトリを取得するには、ミラージョブを設定してください。",
+
+  // ── search / activity ────────────────────────────────────────────
+  "noa::search.title": "検索",
+  "noa::search.placeholder": "プロジェクト、マージリクエスト、コミット、実行を検索",
+  "noa::search.empty.title": "このサーバーを検索",
+  "noa::search.empty.description": "2 文字以上入力すると、プロジェクトとマージリクエストを横断して検索します。",
+  "noa::search.noResults": "「{query}」に一致するものはありません。",
+  "noa::search.group.projects": "プロジェクト",
+  "noa::search.group.mergeRequests": "マージリクエスト",
+  "noa::search.group.runs": "実行",
+  "noa::search.group.users": "ユーザー",
+  "noa::activity.title": "アクティビティ",
+  "noa::activity.empty.title": "アクティビティはまだありません",
+  "noa::activity.empty.description": "マージリクエスト、実行、プッシュがこのフィードに表示されます。",
+
+  // ── settings ─────────────────────────────────────────────────────
+  "noa::settings.title": "設定",
+  "noa::settings.subtitle": "コンソールの設定と、このコンソールが接続するサーバー。",
+  "noa::settings.section.connection": "接続",
+  "noa::settings.section.language": "言語",
+  "noa::settings.section.about": "このコンソールについて",
+  "noa::settings.serverUrl": "サーバーアドレス",
+  "noa::settings.token": "アクセストークン",
+  "noa::settings.connect": "適用",
+  "noa::settings.disconnect": "切断",
+  "noa::settings.connection.ok": "{url} に接続しました",
+  "noa::settings.connection.failed": "{url} に接続できません",
+  "noa::settings.language.description": "コンソールのすべての文字列は翻訳されています。選択内容はこのブラウザに保存されます。",
+  "noa::settings.about.version": "コンソールのバージョン",
+
+  // ── first-run connection ──────────────────────────────────────────
+  "noa::connect.title": "noa サーバーに接続",
+  "noa::connect.subtitle": "サーバーのアドレスとアクセストークンを入力してください。どちらもこのブラウザにのみ保存されます。",
+  "noa::connect.serverUrl": "サーバーアドレス",
+  "noa::connect.token": "アクセストークン",
+  "noa::connect.submit": "接続",
+  "noa::connect.connecting": "接続しています…",
+  "noa::connect.failed": "サーバーが接続を拒否しました。アドレスとトークンを確認してください。",
+  "noa::connect.help": "管理者はサーバーのユーザー管理からトークンを発行します。",
+
+  // ── roles ─────────────────────────────────────────────────────────
+  "noa::roles.title": "ロール",
+  "noa::roles.subtitle": "このサーバーが付与する 3 つのグローバルロールと、それぞれを保持するアカウント数。",
+  "noa::roles.admin.description": "完全な制御：ユーザーとそのトークンの管理、リポジトリとミラージョブの削除、サーバーデータのエクスポート。",
+  "noa::roles.operator.description": "書き込みアクセス：マージリクエストの作成、プッシュ、リポジトリの登録、実行の記録。",
+  "noa::roles.reader.description": "読み取り専用アクセス：リポジトリ、マージリクエスト、実行の閲覧。",
+  "noa::roles.accountCount": "{count} アカウント",
+
+  // ── GitHub bridge ─────────────────────────────────────────────────
+  "noa::github.subtitle": "リポジトリをミラーリングし、変更を GitHub に戻す GitHub App ブリッジ。",
+  "noa::github.configured": "ブリッジ設定済み",
+  "noa::github.installations": "インストール",
+  "noa::github.notConfigured.title": "GitHub ブリッジが設定されていません",
+  "noa::github.notConfigured.description": "このコンソールから使用する前に、サーバーでブリッジの認証情報を設定してください。",
+  "noa::mirror.col.branches": "ブランチ",
+  "noa::nav.allMergeRequests": "すべてのマージリクエスト",
+  "noa::nav.consoleSettings": "コンソール設定",
+};
+
+export default messages;

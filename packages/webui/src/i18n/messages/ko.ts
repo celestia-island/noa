@@ -1,0 +1,271 @@
+// The Korean (ko) message table — a translation of the user-visible
+// string in the noa console. Keys are flat and namespaced with `noa::`
+// because they are merged into hikari's own flat locale context
+// (`mergeMessages`): one message table per language, one `t()` for the
+// whole surface, and the same shape the Rust `hikari-i18n` crate consumes
+// when this view layer moves to hikari's tairitsu mirror.
+//
+// Rules:
+//   * every key here exists in EVERY locale file (i18n/parity.test.ts pins it),
+//   * `{name}` holes are substituted by `tp()` in i18n/index.ts — keep the
+//     placeholders identical across languages,
+//   * no user-visible literal may bypass this table (the shell, the pages and
+//     every error/empty state read from here).
+
+const messages: Record<string, string> = {
+  // ── app ───────────────────────────────────────────────────────────
+  "noa::app.name": "noa",
+  "noa::app.documentTitle": "{page} · noa",
+
+  // ── shell navigation ──────────────────────────────────────────────
+  "noa::nav.title": "탐색",
+  "noa::nav.group.overview": "개요",
+  "noa::nav.group.code": "코드",
+  "noa::nav.group.mergeRequests": "병합 요청",
+  "noa::nav.group.pipelines": "파이프라인",
+  "noa::nav.group.mirror": "미러",
+  "noa::nav.group.access": "접근 권한",
+  "noa::nav.group.settings": "설정",
+  "noa::nav.dashboard": "대시보드",
+  "noa::nav.activity": "활동",
+  "noa::nav.projects": "프로젝트",
+  "noa::nav.search": "검색",
+  "noa::nav.reviews": "검토 대기열",
+  "noa::nav.runs": "실행",
+  "noa::nav.mirrorJobs": "미러 작업",
+  "noa::nav.githubBridge": "GitHub 브리지",
+  "noa::nav.users": "사용자",
+  "noa::nav.roles": "역할",
+
+  // ── header ────────────────────────────────────────────────────────
+  "noa::header.project": "프로젝트",
+  "noa::header.projectPicker": "프로젝트 선택",
+  "noa::header.allProjects": "모든 프로젝트",
+  "noa::header.language": "언어",
+  "noa::header.settings": "설정",
+  "noa::header.connected": "연결됨",
+  "noa::header.disconnected": "연결 끊김",
+
+  // ── footer (status band) ──────────────────────────────────────────
+  "noa::footer.engine": "서버",
+  "noa::footer.docs": "문서",
+
+  // ── shared actions / labels ───────────────────────────────────────
+  "noa::common.cancel": "취소",
+  "noa::common.back": "뒤로",
+  "noa::common.retry": "다시 시도",
+  "noa::common.search": "검색",
+  "noa::common.filter": "필터",
+  "noa::common.copy": "복사",
+  "noa::common.copied": "복사됨",
+  "noa::common.none": "없음",
+  "noa::common.status": "상태",
+  "noa::common.author": "작성자",
+  "noa::common.created": "생성일",
+  "noa::common.repository": "저장소",
+  "noa::common.snapshot": "스냅샷",
+  "noa::common.loading": "불러오는 중…",
+  "noa::common.showing": "{count}개 표시",
+
+  // ── states ───────────────────────────────────────────────────────
+  "noa::state.open": "열림",
+  "noa::state.merged": "병합됨",
+  "noa::state.closed": "닫힘",
+  "noa::state.queued": "대기 중",
+  "noa::state.running": "실행 중",
+  "noa::state.success": "성공",
+  "noa::state.failure": "실패",
+  "noa::state.cancelled": "취소됨",
+  "noa::state.unknown": "알 수 없음",
+
+  // ── empty / error states ─────────────────────────────────────────
+  "noa::empty.title": "아직 아무것도 없습니다",
+  "noa::empty.description": "표시할 데이터가 생기면 여기에 나타납니다.",
+  "noa::error.title": "이 보기를 불러오지 못했습니다",
+  "noa::error.description": "서버가 예상대로 응답하지 않았습니다.",
+  "noa::error.unauthorized.title": "로그인이 필요합니다",
+  "noa::error.unauthorized.description": "이 서버를 읽으려면 유효한 액세스 토큰을 입력하세요.",
+  "noa::error.forbidden.title": "권한 없음",
+  "noa::error.forbidden.description": "역할에 이 보기에 대한 접근 권한이 없습니다.",
+  "noa::error.notFound.title": "찾을 수 없음",
+  "noa::error.notFound.description": "요청한 리소스가 이 서버에 없습니다.",
+  "noa::error.network.title": "서버에 연결할 수 없음",
+  "noa::error.network.description": "콘솔이 서버에 연결하지 못했습니다. 주소를 확인하고 다시 시도하세요.",
+  "noa::error.server.title": "서버 오류",
+  "noa::error.server.description": "서버가 요청을 처리하는 중 오류를 보고했습니다.",
+
+  // ── dashboard ────────────────────────────────────────────────────
+  "noa::dashboard.title": "대시보드",
+  "noa::dashboard.subtitle": "이 서버 전반의 프로젝트, 검토 부하, 파이프라인 상태.",
+  "noa::dashboard.kpi.projects": "프로젝트",
+  "noa::dashboard.kpi.openMergeRequests": "열린 병합 요청",
+  "noa::dashboard.kpi.users": "사용자",
+  "noa::dashboard.kpi.snapshots": "스냅샷",
+  "noa::dashboard.section.openMergeRequests": "검토 대기",
+  "noa::dashboard.section.projects": "프로젝트",
+  "noa::dashboard.section.server": "서버",
+  "noa::dashboard.server.repos": "등록된 저장소",
+  "noa::dashboard.empty.mergeRequests": "검토를 기다리는 병합 요청이 없습니다.",
+  "noa::dashboard.empty.projects": "이 서버에 등록된 프로젝트가 없습니다.",
+
+  // ── projects ─────────────────────────────────────────────────────
+  "noa::projects.title": "프로젝트",
+  "noa::projects.subtitle": "이 서버에서 호스팅되는 모든 저장소.",
+  "noa::projects.new": "새 프로젝트",
+  "noa::projects.empty.title": "아직 프로젝트가 없습니다",
+  "noa::projects.empty.description": "저장소를 등록하거나 이 서버로 푸시하면 첫 프로젝트가 만들어집니다.",
+  "noa::projects.col.name": "프로젝트",
+  "noa::projects.col.description": "설명",
+  "noa::projects.col.defaultBranch": "기본 브랜치",
+  "noa::projects.col.origin": "출처",
+  "noa::projects.col.updated": "등록일",
+  "noa::projects.origin.mirror": "미러",
+  "noa::projects.origin.manual": "수동",
+  "noa::projects.new.title": "새 프로젝트",
+  "noa::projects.new.name": "저장소 이름",
+  "noa::projects.new.nameHelp": "소문자, 숫자, 하이픈을 사용하며 최대 64자입니다.",
+  "noa::projects.new.description": "설명",
+  "noa::projects.new.defaultBranch": "기본 브랜치",
+  "noa::projects.new.submit": "프로젝트 등록",
+  "noa::projects.new.creating": "등록 중…",
+
+  // ── project overview + code ──────────────────────────────────────
+  "noa::project.tab.overview": "개요",
+  "noa::project.tab.mergeRequests": "병합 요청",
+  "noa::project.tab.runs": "실행",
+  "noa::project.overview.clone": "복제 URL",
+  "noa::commits.col.sha": "스냅샷",
+  "noa::commits.col.message": "메시지",
+  "noa::commits.col.author": "작성자",
+  "noa::commits.col.date": "날짜",
+
+  // ── merge requests ───────────────────────────────────────────────
+  "noa::mr.title": "병합 요청",
+  "noa::mr.subtitle": "이 서버의 모든 변경 요청.",
+  "noa::mr.new": "새 병합 요청",
+  "noa::mr.empty.title": "병합 요청이 없습니다",
+  "noa::mr.empty.description": "워크스페이스를 열어 변경한 뒤 병합 요청을 만들면 여기에 표시됩니다.",
+  "noa::mr.filter.all": "전체",
+  "noa::mr.filter.open": "열림",
+  "noa::mr.filter.merged": "병합됨",
+  "noa::mr.filter.closed": "닫힘",
+  "noa::mr.filter.review": "검토 대기열",
+  "noa::mr.col.number": "번호",
+  "noa::mr.col.title": "제목",
+  "noa::mr.col.state": "상태",
+  "noa::mr.col.source": "소스",
+  "noa::mr.col.target": "대상",
+  "noa::mr.col.author": "작성자",
+  "noa::mr.col.created": "생성일",
+  "noa::mr.detail.tab.commits": "커밋",
+  "noa::mr.detail.noBody": "설명이 없습니다.",
+  "noa::mr.detail.base": "기준",
+  "noa::mr.detail.head": "HEAD",
+  "noa::mr.detail.mergeSnapshot": "병합 스냅샷",
+  "noa::mr.detail.mergeSquash": "병합(스쿼시)",
+  "noa::mr.detail.merging": "병합 중…",
+  "noa::mr.detail.close": "병합 요청 닫기",
+  "noa::mr.detail.commits.empty": "이 브랜치와 기준 사이에 다른 커밋이 없습니다.",
+  "noa::mr.new.title": "새 병합 요청",
+  "noa::mr.new.field.title": "제목",
+  "noa::mr.new.field.body": "설명",
+  "noa::mr.new.field.source": "소스 워크스페이스",
+  "noa::mr.new.field.target": "대상 워크스페이스",
+  "noa::mr.new.submit": "병합 요청 만들기",
+  "noa::mr.new.creating": "만드는 중…",
+
+  // ── runs ─────────────────────────────────────────────────────────
+  "noa::runs.title": "실행",
+  "noa::runs.subtitle": "이 서버에 보고된 파이프라인 실행 기록.",
+  "noa::runs.col.number": "실행",
+  "noa::runs.col.repo": "프로젝트",
+  "noa::runs.col.kind": "파이프라인",
+  "noa::runs.col.status": "상태",
+  "noa::runs.col.head": "HEAD",
+  "noa::runs.col.actor": "수행자",
+  "noa::runs.col.started": "시작일",
+  "noa::runs.col.duration": "소요 시간",
+  "noa::runs.empty.title": "아직 실행이 없습니다",
+  "noa::runs.empty.description": "이 서버에 보고된 파이프라인이 여기에 표시됩니다.",
+
+  // ── users / access ───────────────────────────────────────────────
+  "noa::users.title": "사용자",
+  "noa::users.subtitle": "이 서버에 접근할 수 있는 계정.",
+  "noa::users.col.name": "사용자",
+  "noa::users.col.role": "역할",
+  "noa::users.col.created": "생성일",
+  "noa::users.role.admin": "관리자",
+  "noa::users.role.operator": "운영자",
+  "noa::users.role.reader": "읽기 전용 사용자",
+  "noa::users.empty.title": "사용자가 없습니다",
+  "noa::users.empty.description": "이 서버에는 부트스트랩 토큰만 있습니다.",
+
+  // ── mirror ───────────────────────────────────────────────────────
+  "noa::mirror.title": "미러 작업",
+  "noa::mirror.subtitle": "이 서버로 미러링된 업스트림 저장소.",
+  "noa::mirror.col.name": "작업",
+  "noa::mirror.col.upstream": "업스트림",
+  "noa::mirror.col.status": "상태",
+  "noa::mirror.col.lastRun": "마지막 실행",
+  "noa::mirror.empty.title": "미러 작업이 없습니다",
+  "noa::mirror.empty.description": "업스트림 저장소를 가져오려면 미러 작업을 설정하세요.",
+
+  // ── search / activity ────────────────────────────────────────────
+  "noa::search.title": "검색",
+  "noa::search.placeholder": "프로젝트, 병합 요청, 커밋, 실행 검색",
+  "noa::search.empty.title": "이 서버 검색",
+  "noa::search.empty.description": "두 글자 이상 입력하면 프로젝트와 병합 요청 전체를 검색합니다.",
+  "noa::search.noResults": "“{query}”와 일치하는 항목이 없습니다.",
+  "noa::search.group.projects": "프로젝트",
+  "noa::search.group.mergeRequests": "병합 요청",
+  "noa::search.group.runs": "실행",
+  "noa::search.group.users": "사용자",
+  "noa::activity.title": "활동",
+  "noa::activity.empty.title": "아직 활동이 없습니다",
+  "noa::activity.empty.description": "병합 요청, 실행, 푸시가 이 피드에 표시됩니다.",
+
+  // ── settings ─────────────────────────────────────────────────────
+  "noa::settings.title": "설정",
+  "noa::settings.subtitle": "콘솔 환경 설정과 이 콘솔이 연결하는 서버.",
+  "noa::settings.section.connection": "연결",
+  "noa::settings.section.language": "언어",
+  "noa::settings.section.about": "정보",
+  "noa::settings.serverUrl": "서버 주소",
+  "noa::settings.token": "액세스 토큰",
+  "noa::settings.connect": "적용",
+  "noa::settings.disconnect": "연결 해제",
+  "noa::settings.connection.ok": "{url}에 연결되었습니다",
+  "noa::settings.connection.failed": "{url}에 연결할 수 없습니다",
+  "noa::settings.language.description": "콘솔의 모든 문자열이 번역됩니다. 선택은 이 브라우저에 저장됩니다.",
+  "noa::settings.about.version": "콘솔 버전",
+
+  // ── first-run connection ──────────────────────────────────────────
+  "noa::connect.title": "noa 서버에 연결",
+  "noa::connect.subtitle": "서버 주소와 액세스 토큰을 입력하세요. 둘 다 이 브라우저에만 저장됩니다.",
+  "noa::connect.serverUrl": "서버 주소",
+  "noa::connect.token": "액세스 토큰",
+  "noa::connect.submit": "연결",
+  "noa::connect.connecting": "연결하는 중…",
+  "noa::connect.failed": "서버가 연결을 거부했습니다. 주소와 토큰을 확인하세요.",
+  "noa::connect.help": "관리자는 서버의 사용자 관리에서 토큰을 발급합니다.",
+
+  // ── roles ─────────────────────────────────────────────────────────
+  "noa::roles.title": "역할",
+  "noa::roles.subtitle": "이 서버가 부여하는 세 가지 전역 역할과 각 역할을 보유한 계정 수입니다.",
+  "noa::roles.admin.description": "완전한 제어: 사용자와 토큰 관리, 저장소 및 미러 작업 삭제, 서버 데이터 내보내기.",
+  "noa::roles.operator.description": "쓰기 액세스: 병합 요청 생성, 푸시, 저장소 등록, 실행 기록.",
+  "noa::roles.reader.description": "읽기 전용 액세스: 저장소, 병합 요청, 실행 탐색.",
+  "noa::roles.accountCount": "계정 {count}개",
+
+  // ── GitHub bridge ─────────────────────────────────────────────────
+  "noa::github.subtitle": "저장소를 미러링하고 변경 사항을 GitHub로 다시 보내는 GitHub App 브리지.",
+  "noa::github.configured": "브리지 구성됨",
+  "noa::github.installations": "설치",
+  "noa::github.notConfigured.title": "GitHub 브리지가 구성되지 않았습니다",
+  "noa::github.notConfigured.description": "이 콘솔에서 사용하기 전에 서버에서 브리지 자격 증명을 설정하세요.",
+  "noa::mirror.col.branches": "브랜치",
+  "noa::nav.allMergeRequests": "모든 병합 요청",
+  "noa::nav.consoleSettings": "콘솔 설정",
+};
+
+export default messages;

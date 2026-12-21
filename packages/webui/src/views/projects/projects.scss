@@ -1,0 +1,32 @@
+// The project pages' own layer: the create dialog's field rhythm and the
+// clone row inside the facts rail. Everything else on these pages is hikari
+// geometry; only tokens below (never colour or size literals).
+
+.noa-project-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16, 1rem);
+  min-width: 0;
+}
+
+// The clone URL is one long unbreakable token beside a button: the row may
+// never widen the facts rail, so the text truncates and the button keeps its
+// natural size.
+.noa-project-clone {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 0.5rem);
+  min-width: 0;
+}
+
+.noa-project-clone-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+  min-width: 0;
+}
+
+.noa-project-clone-url {
+  flex: 1 1 auto;
+  min-width: 0;
+}

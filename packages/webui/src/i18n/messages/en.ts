@@ -1,0 +1,271 @@
+// The English message table — the SOURCE OF TRUTH for every user-visible
+// string in the noa console. Keys are flat and namespaced with `noa::`
+// because they are merged into hikari's own flat locale context
+// (`mergeMessages`): one message table per language, one `t()` for the
+// whole surface, and the same shape the Rust `hikari-i18n` crate consumes
+// when this view layer moves to hikari's tairitsu mirror.
+//
+// Rules:
+//   * every key here exists in EVERY locale file (i18n/parity.test.ts pins it),
+//   * `{name}` holes are substituted by `tp()` in i18n/index.ts — keep the
+//     placeholders identical across languages,
+//   * no user-visible literal may bypass this table (the shell, the pages and
+//     every error/empty state read from here).
+
+const messages: Record<string, string> = {
+  // ── app ───────────────────────────────────────────────────────────
+  "noa::app.name": "noa",
+  "noa::app.documentTitle": "{page} · noa",
+
+  // ── shell navigation ──────────────────────────────────────────────
+  "noa::nav.title": "Navigation",
+  "noa::nav.group.overview": "Overview",
+  "noa::nav.group.code": "Code",
+  "noa::nav.group.mergeRequests": "Merge requests",
+  "noa::nav.group.pipelines": "Pipelines",
+  "noa::nav.group.mirror": "Mirror",
+  "noa::nav.group.access": "Access",
+  "noa::nav.group.settings": "Settings",
+  "noa::nav.dashboard": "Dashboard",
+  "noa::nav.activity": "Activity",
+  "noa::nav.projects": "Projects",
+  "noa::nav.search": "Search",
+  "noa::nav.reviews": "Review queue",
+  "noa::nav.runs": "Runs",
+  "noa::nav.mirrorJobs": "Mirror jobs",
+  "noa::nav.githubBridge": "GitHub bridge",
+  "noa::nav.users": "Users",
+  "noa::nav.roles": "Roles",
+
+  // ── header ────────────────────────────────────────────────────────
+  "noa::header.project": "Project",
+  "noa::header.projectPicker": "Select a project",
+  "noa::header.allProjects": "All projects",
+  "noa::header.language": "Language",
+  "noa::header.settings": "Settings",
+  "noa::header.connected": "Connected",
+  "noa::header.disconnected": "Disconnected",
+
+  // ── footer (status band) ──────────────────────────────────────────
+  "noa::footer.engine": "Server",
+  "noa::footer.docs": "Documentation",
+
+  // ── shared actions / labels ───────────────────────────────────────
+  "noa::common.cancel": "Cancel",
+  "noa::common.back": "Back",
+  "noa::common.retry": "Retry",
+  "noa::common.search": "Search",
+  "noa::common.filter": "Filter",
+  "noa::common.copy": "Copy",
+  "noa::common.copied": "Copied",
+  "noa::common.none": "None",
+  "noa::common.status": "Status",
+  "noa::common.author": "Author",
+  "noa::common.created": "Created",
+  "noa::common.repository": "Repository",
+  "noa::common.snapshot": "Snapshot",
+  "noa::common.loading": "Loading…",
+  "noa::common.showing": "Showing {count}",
+
+  // ── states ───────────────────────────────────────────────────────
+  "noa::state.open": "Open",
+  "noa::state.merged": "Merged",
+  "noa::state.closed": "Closed",
+  "noa::state.queued": "Queued",
+  "noa::state.running": "Running",
+  "noa::state.success": "Succeeded",
+  "noa::state.failure": "Failed",
+  "noa::state.cancelled": "Cancelled",
+  "noa::state.unknown": "Unknown",
+
+  // ── empty / error states ─────────────────────────────────────────
+  "noa::empty.title": "Nothing here yet",
+  "noa::empty.description": "Once there is data to show, it will appear here.",
+  "noa::error.title": "This view could not load",
+  "noa::error.description": "The server did not answer as expected.",
+  "noa::error.unauthorized.title": "Sign-in required",
+  "noa::error.unauthorized.description": "Provide a valid access token to read this server.",
+  "noa::error.forbidden.title": "Not allowed",
+  "noa::error.forbidden.description": "Your role does not grant access to this view.",
+  "noa::error.notFound.title": "Not found",
+  "noa::error.notFound.description": "The resource you asked for does not exist on this server.",
+  "noa::error.network.title": "Server unreachable",
+  "noa::error.network.description": "The console could not reach the server. Check the address and try again.",
+  "noa::error.server.title": "Server error",
+  "noa::error.server.description": "The server reported an error while handling this request.",
+
+  // ── dashboard ────────────────────────────────────────────────────
+  "noa::dashboard.title": "Dashboard",
+  "noa::dashboard.subtitle": "Projects, review load and pipeline health across this server.",
+  "noa::dashboard.kpi.projects": "Projects",
+  "noa::dashboard.kpi.openMergeRequests": "Open merge requests",
+  "noa::dashboard.kpi.users": "Users",
+  "noa::dashboard.kpi.snapshots": "Snapshots",
+  "noa::dashboard.section.openMergeRequests": "Awaiting review",
+  "noa::dashboard.section.projects": "Projects",
+  "noa::dashboard.section.server": "Server",
+  "noa::dashboard.server.repos": "Registered repositories",
+  "noa::dashboard.empty.mergeRequests": "No merge request is waiting for review.",
+  "noa::dashboard.empty.projects": "No project has been registered on this server.",
+
+  // ── projects ─────────────────────────────────────────────────────
+  "noa::projects.title": "Projects",
+  "noa::projects.subtitle": "Every repository hosted on this server.",
+  "noa::projects.new": "New project",
+  "noa::projects.empty.title": "No projects yet",
+  "noa::projects.empty.description": "Register a repository or push to this server to create the first project.",
+  "noa::projects.col.name": "Project",
+  "noa::projects.col.description": "Description",
+  "noa::projects.col.defaultBranch": "Default branch",
+  "noa::projects.col.origin": "Origin",
+  "noa::projects.col.updated": "Registered",
+  "noa::projects.origin.mirror": "Mirror",
+  "noa::projects.origin.manual": "Manual",
+  "noa::projects.new.title": "New project",
+  "noa::projects.new.name": "Repository name",
+  "noa::projects.new.nameHelp": "Lowercase letters, digits and dashes, up to 64 characters.",
+  "noa::projects.new.description": "Description",
+  "noa::projects.new.defaultBranch": "Default branch",
+  "noa::projects.new.submit": "Register project",
+  "noa::projects.new.creating": "Registering…",
+
+  // ── project overview + code ──────────────────────────────────────
+  "noa::project.tab.overview": "Overview",
+  "noa::project.tab.mergeRequests": "Merge requests",
+  "noa::project.tab.runs": "Runs",
+  "noa::project.overview.clone": "Clone URL",
+  "noa::commits.col.sha": "Snapshot",
+  "noa::commits.col.message": "Message",
+  "noa::commits.col.author": "Author",
+  "noa::commits.col.date": "Date",
+
+  // ── merge requests ───────────────────────────────────────────────
+  "noa::mr.title": "Merge requests",
+  "noa::mr.subtitle": "Every change request on this server.",
+  "noa::mr.new": "New merge request",
+  "noa::mr.empty.title": "No merge requests",
+  "noa::mr.empty.description": "Open a workspace, change something and create a merge request to see it here.",
+  "noa::mr.filter.all": "All",
+  "noa::mr.filter.open": "Open",
+  "noa::mr.filter.merged": "Merged",
+  "noa::mr.filter.closed": "Closed",
+  "noa::mr.filter.review": "Review queue",
+  "noa::mr.col.number": "Number",
+  "noa::mr.col.title": "Title",
+  "noa::mr.col.state": "State",
+  "noa::mr.col.source": "Source",
+  "noa::mr.col.target": "Target",
+  "noa::mr.col.author": "Author",
+  "noa::mr.col.created": "Opened",
+  "noa::mr.detail.tab.commits": "Commits",
+  "noa::mr.detail.noBody": "No description was provided.",
+  "noa::mr.detail.base": "Base",
+  "noa::mr.detail.head": "Head",
+  "noa::mr.detail.mergeSnapshot": "Merge snapshot",
+  "noa::mr.detail.mergeSquash": "Merge (squash)",
+  "noa::mr.detail.merging": "Merging…",
+  "noa::mr.detail.close": "Close merge request",
+  "noa::mr.detail.commits.empty": "No commits distinguish this branch from its base.",
+  "noa::mr.new.title": "New merge request",
+  "noa::mr.new.field.title": "Title",
+  "noa::mr.new.field.body": "Description",
+  "noa::mr.new.field.source": "Source workspace",
+  "noa::mr.new.field.target": "Target workspace",
+  "noa::mr.new.submit": "Create merge request",
+  "noa::mr.new.creating": "Creating…",
+
+  // ── runs ─────────────────────────────────────────────────────────
+  "noa::runs.title": "Runs",
+  "noa::runs.subtitle": "Pipeline run records reported to this server.",
+  "noa::runs.col.number": "Run",
+  "noa::runs.col.repo": "Project",
+  "noa::runs.col.kind": "Pipeline",
+  "noa::runs.col.status": "Status",
+  "noa::runs.col.head": "Head",
+  "noa::runs.col.actor": "Actor",
+  "noa::runs.col.started": "Started",
+  "noa::runs.col.duration": "Duration",
+  "noa::runs.empty.title": "No runs yet",
+  "noa::runs.empty.description": "A pipeline reported to this server shows up here.",
+
+  // ── users / access ───────────────────────────────────────────────
+  "noa::users.title": "Users",
+  "noa::users.subtitle": "Accounts allowed to talk to this server.",
+  "noa::users.col.name": "User",
+  "noa::users.col.role": "Role",
+  "noa::users.col.created": "Created",
+  "noa::users.role.admin": "Administrator",
+  "noa::users.role.operator": "Operator",
+  "noa::users.role.reader": "Reader",
+  "noa::users.empty.title": "No users",
+  "noa::users.empty.description": "Only the bootstrap token exists on this server.",
+
+  // ── mirror ───────────────────────────────────────────────────────
+  "noa::mirror.title": "Mirror jobs",
+  "noa::mirror.subtitle": "Upstream repositories mirrored into this server.",
+  "noa::mirror.col.name": "Job",
+  "noa::mirror.col.upstream": "Upstream",
+  "noa::mirror.col.status": "Status",
+  "noa::mirror.col.lastRun": "Last run",
+  "noa::mirror.empty.title": "No mirror jobs",
+  "noa::mirror.empty.description": "Configure a mirror job to pull an upstream repository.",
+
+  // ── search / activity ────────────────────────────────────────────
+  "noa::search.title": "Search",
+  "noa::search.placeholder": "Search projects, merge requests, commits and runs",
+  "noa::search.empty.title": "Search this server",
+  "noa::search.empty.description": "Type at least two characters to search across projects and merge requests.",
+  "noa::search.noResults": "Nothing matched “{query}”.",
+  "noa::search.group.projects": "Projects",
+  "noa::search.group.mergeRequests": "Merge requests",
+  "noa::search.group.runs": "Runs",
+  "noa::search.group.users": "Users",
+  "noa::activity.title": "Activity",
+  "noa::activity.empty.title": "No activity yet",
+  "noa::activity.empty.description": "Merge requests, runs and pushes will appear in this feed.",
+
+  // ── settings ─────────────────────────────────────────────────────
+  "noa::settings.title": "Settings",
+  "noa::settings.subtitle": "Console preferences and the server this console talks to.",
+  "noa::settings.section.connection": "Connection",
+  "noa::settings.section.language": "Language",
+  "noa::settings.section.about": "About",
+  "noa::settings.serverUrl": "Server address",
+  "noa::settings.token": "Access token",
+  "noa::settings.connect": "Apply",
+  "noa::settings.disconnect": "Disconnect",
+  "noa::settings.connection.ok": "Connected to {url}",
+  "noa::settings.connection.failed": "Cannot reach {url}",
+  "noa::settings.language.description": "Every console string is translated; the choice is remembered in this browser.",
+  "noa::settings.about.version": "Console version",
+
+  // ── first-run connection ──────────────────────────────────────────
+  "noa::connect.title": "Connect to a noa server",
+  "noa::connect.subtitle": "Enter the server address and an access token. Both stay in this browser.",
+  "noa::connect.serverUrl": "Server address",
+  "noa::connect.token": "Access token",
+  "noa::connect.submit": "Connect",
+  "noa::connect.connecting": "Connecting…",
+  "noa::connect.failed": "The server refused the connection. Check the address and the token.",
+  "noa::connect.help": "An administrator issues tokens from the server's user management.",
+
+  // ── roles ─────────────────────────────────────────────────────────
+  "noa::roles.title": "Roles",
+  "noa::roles.subtitle": "The three global roles this server grants, and how many accounts hold each.",
+  "noa::roles.admin.description": "Full control: manage users and their tokens, delete repositories and mirror jobs, export server data.",
+  "noa::roles.operator.description": "Write access: open merge requests, push, register repositories and record runs.",
+  "noa::roles.reader.description": "Read-only access: browse repositories, merge requests and runs.",
+  "noa::roles.accountCount": "{count} accounts",
+
+  // ── GitHub bridge ─────────────────────────────────────────────────
+  "noa::github.subtitle": "The GitHub App bridge that mirrors repositories and flows changes back to GitHub.",
+  "noa::github.configured": "Bridge configured",
+  "noa::github.installations": "Installations",
+  "noa::github.notConfigured.title": "The GitHub bridge is not configured",
+  "noa::github.notConfigured.description": "Set the bridge credentials on the server before using it from this console.",
+  "noa::mirror.col.branches": "Branches",
+  "noa::nav.allMergeRequests": "All merge requests",
+  "noa::nav.consoleSettings": "Console settings",
+};
+
+export default messages;

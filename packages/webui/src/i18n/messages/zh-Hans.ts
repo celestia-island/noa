@@ -1,0 +1,271 @@
+// The Simplified Chinese (zh-Hans) message table — a translation of the user-visible
+// string in the noa console. Keys are flat and namespaced with `noa::`
+// because they are merged into hikari's own flat locale context
+// (`mergeMessages`): one message table per language, one `t()` for the
+// whole surface, and the same shape the Rust `hikari-i18n` crate consumes
+// when this view layer moves to hikari's tairitsu mirror.
+//
+// Rules:
+//   * every key here exists in EVERY locale file (i18n/parity.test.ts pins it),
+//   * `{name}` holes are substituted by `tp()` in i18n/index.ts — keep the
+//     placeholders identical across languages,
+//   * no user-visible literal may bypass this table (the shell, the pages and
+//     every error/empty state read from here).
+
+const messages: Record<string, string> = {
+  // ── app ───────────────────────────────────────────────────────────
+  "noa::app.name": "noa",
+  "noa::app.documentTitle": "{page} · noa",
+
+  // ── shell navigation ──────────────────────────────────────────────
+  "noa::nav.title": "导航",
+  "noa::nav.group.overview": "概览",
+  "noa::nav.group.code": "代码",
+  "noa::nav.group.mergeRequests": "合并请求",
+  "noa::nav.group.pipelines": "流水线",
+  "noa::nav.group.mirror": "镜像",
+  "noa::nav.group.access": "访问权限",
+  "noa::nav.group.settings": "设置",
+  "noa::nav.dashboard": "仪表盘",
+  "noa::nav.activity": "动态",
+  "noa::nav.projects": "项目",
+  "noa::nav.search": "搜索",
+  "noa::nav.reviews": "评审队列",
+  "noa::nav.runs": "运行",
+  "noa::nav.mirrorJobs": "镜像任务",
+  "noa::nav.githubBridge": "GitHub 桥接",
+  "noa::nav.users": "用户",
+  "noa::nav.roles": "角色",
+
+  // ── header ────────────────────────────────────────────────────────
+  "noa::header.project": "项目",
+  "noa::header.projectPicker": "选择项目",
+  "noa::header.allProjects": "所有项目",
+  "noa::header.language": "语言",
+  "noa::header.settings": "设置",
+  "noa::header.connected": "已连接",
+  "noa::header.disconnected": "未连接",
+
+  // ── footer (status band) ──────────────────────────────────────────
+  "noa::footer.engine": "服务器",
+  "noa::footer.docs": "文档",
+
+  // ── shared actions / labels ───────────────────────────────────────
+  "noa::common.cancel": "取消",
+  "noa::common.back": "返回",
+  "noa::common.retry": "重试",
+  "noa::common.search": "搜索",
+  "noa::common.filter": "筛选",
+  "noa::common.copy": "复制",
+  "noa::common.copied": "已复制",
+  "noa::common.none": "无",
+  "noa::common.status": "状态",
+  "noa::common.author": "作者",
+  "noa::common.created": "创建于",
+  "noa::common.repository": "仓库",
+  "noa::common.snapshot": "快照",
+  "noa::common.loading": "加载中…",
+  "noa::common.showing": "显示 {count} 条",
+
+  // ── states ───────────────────────────────────────────────────────
+  "noa::state.open": "开放",
+  "noa::state.merged": "已合并",
+  "noa::state.closed": "已关闭",
+  "noa::state.queued": "排队中",
+  "noa::state.running": "运行中",
+  "noa::state.success": "成功",
+  "noa::state.failure": "失败",
+  "noa::state.cancelled": "已取消",
+  "noa::state.unknown": "未知",
+
+  // ── empty / error states ─────────────────────────────────────────
+  "noa::empty.title": "这里还没有内容",
+  "noa::empty.description": "一旦有数据可展示，就会出现在这里。",
+  "noa::error.title": "此视图无法加载",
+  "noa::error.description": "服务器的响应不符合预期。",
+  "noa::error.unauthorized.title": "需要登录",
+  "noa::error.unauthorized.description": "请提供有效的访问令牌以读取此服务器。",
+  "noa::error.forbidden.title": "无权访问",
+  "noa::error.forbidden.description": "你的角色未被授予此视图的访问权限。",
+  "noa::error.notFound.title": "未找到",
+  "noa::error.notFound.description": "所请求的资源在此服务器上不存在。",
+  "noa::error.network.title": "无法连接服务器",
+  "noa::error.network.description": "控制台无法连接服务器。请检查地址后重试。",
+  "noa::error.server.title": "服务器错误",
+  "noa::error.server.description": "服务器在处理此请求时报告了一个错误。",
+
+  // ── dashboard ────────────────────────────────────────────────────
+  "noa::dashboard.title": "仪表盘",
+  "noa::dashboard.subtitle": "此服务器上的项目、评审负载和流水线状况。",
+  "noa::dashboard.kpi.projects": "项目",
+  "noa::dashboard.kpi.openMergeRequests": "开放的合并请求",
+  "noa::dashboard.kpi.users": "用户",
+  "noa::dashboard.kpi.snapshots": "快照",
+  "noa::dashboard.section.openMergeRequests": "待评审",
+  "noa::dashboard.section.projects": "项目",
+  "noa::dashboard.section.server": "服务器",
+  "noa::dashboard.server.repos": "已注册仓库",
+  "noa::dashboard.empty.mergeRequests": "没有待评审的合并请求。",
+  "noa::dashboard.empty.projects": "此服务器上尚未注册任何项目。",
+
+  // ── projects ─────────────────────────────────────────────────────
+  "noa::projects.title": "项目",
+  "noa::projects.subtitle": "此服务器上托管的所有仓库。",
+  "noa::projects.new": "新建项目",
+  "noa::projects.empty.title": "还没有项目",
+  "noa::projects.empty.description": "注册一个仓库或向此服务器推送，即可创建第一个项目。",
+  "noa::projects.col.name": "项目",
+  "noa::projects.col.description": "描述",
+  "noa::projects.col.defaultBranch": "默认分支",
+  "noa::projects.col.origin": "来源",
+  "noa::projects.col.updated": "注册时间",
+  "noa::projects.origin.mirror": "镜像",
+  "noa::projects.origin.manual": "手动",
+  "noa::projects.new.title": "新建项目",
+  "noa::projects.new.name": "仓库名称",
+  "noa::projects.new.nameHelp": "小写字母、数字和连字符，最多 64 个字符。",
+  "noa::projects.new.description": "描述",
+  "noa::projects.new.defaultBranch": "默认分支",
+  "noa::projects.new.submit": "注册项目",
+  "noa::projects.new.creating": "正在注册…",
+
+  // ── project overview + code ──────────────────────────────────────
+  "noa::project.tab.overview": "概览",
+  "noa::project.tab.mergeRequests": "合并请求",
+  "noa::project.tab.runs": "运行",
+  "noa::project.overview.clone": "克隆地址",
+  "noa::commits.col.sha": "快照",
+  "noa::commits.col.message": "说明",
+  "noa::commits.col.author": "作者",
+  "noa::commits.col.date": "日期",
+
+  // ── merge requests ───────────────────────────────────────────────
+  "noa::mr.title": "合并请求",
+  "noa::mr.subtitle": "此服务器上的所有变更请求。",
+  "noa::mr.new": "新建合并请求",
+  "noa::mr.empty.title": "没有合并请求",
+  "noa::mr.empty.description": "打开一个工作区、做点改动并创建合并请求，就会在这里看到它。",
+  "noa::mr.filter.all": "全部",
+  "noa::mr.filter.open": "开放",
+  "noa::mr.filter.merged": "已合并",
+  "noa::mr.filter.closed": "已关闭",
+  "noa::mr.filter.review": "评审队列",
+  "noa::mr.col.number": "编号",
+  "noa::mr.col.title": "标题",
+  "noa::mr.col.state": "状态",
+  "noa::mr.col.source": "源",
+  "noa::mr.col.target": "目标",
+  "noa::mr.col.author": "作者",
+  "noa::mr.col.created": "创建于",
+  "noa::mr.detail.tab.commits": "提交",
+  "noa::mr.detail.noBody": "未提供描述。",
+  "noa::mr.detail.base": "基准",
+  "noa::mr.detail.head": "HEAD",
+  "noa::mr.detail.mergeSnapshot": "合并快照",
+  "noa::mr.detail.mergeSquash": "合并（压缩）",
+  "noa::mr.detail.merging": "正在合并…",
+  "noa::mr.detail.close": "关闭合并请求",
+  "noa::mr.detail.commits.empty": "此分支与其基准之间没有提交差异。",
+  "noa::mr.new.title": "新建合并请求",
+  "noa::mr.new.field.title": "标题",
+  "noa::mr.new.field.body": "描述",
+  "noa::mr.new.field.source": "源工作区",
+  "noa::mr.new.field.target": "目标工作区",
+  "noa::mr.new.submit": "创建合并请求",
+  "noa::mr.new.creating": "正在创建…",
+
+  // ── runs ─────────────────────────────────────────────────────────
+  "noa::runs.title": "运行",
+  "noa::runs.subtitle": "上报到此服务器的流水线运行记录。",
+  "noa::runs.col.number": "运行",
+  "noa::runs.col.repo": "项目",
+  "noa::runs.col.kind": "流水线",
+  "noa::runs.col.status": "状态",
+  "noa::runs.col.head": "HEAD",
+  "noa::runs.col.actor": "操作者",
+  "noa::runs.col.started": "开始于",
+  "noa::runs.col.duration": "耗时",
+  "noa::runs.empty.title": "还没有运行",
+  "noa::runs.empty.description": "上报到此服务器的流水线会显示在这里。",
+
+  // ── users / access ───────────────────────────────────────────────
+  "noa::users.title": "用户",
+  "noa::users.subtitle": "允许访问此服务器的账户。",
+  "noa::users.col.name": "用户",
+  "noa::users.col.role": "角色",
+  "noa::users.col.created": "创建于",
+  "noa::users.role.admin": "管理员",
+  "noa::users.role.operator": "操作员",
+  "noa::users.role.reader": "只读用户",
+  "noa::users.empty.title": "没有用户",
+  "noa::users.empty.description": "此服务器上只存在初始令牌。",
+
+  // ── mirror ───────────────────────────────────────────────────────
+  "noa::mirror.title": "镜像任务",
+  "noa::mirror.subtitle": "已镜像到此服务器中的上游仓库。",
+  "noa::mirror.col.name": "任务",
+  "noa::mirror.col.upstream": "上游",
+  "noa::mirror.col.status": "状态",
+  "noa::mirror.col.lastRun": "上次运行",
+  "noa::mirror.empty.title": "没有镜像任务",
+  "noa::mirror.empty.description": "配置一个镜像任务即可拉取上游仓库。",
+
+  // ── search / activity ────────────────────────────────────────────
+  "noa::search.title": "搜索",
+  "noa::search.placeholder": "搜索项目、合并请求、提交和运行",
+  "noa::search.empty.title": "搜索此服务器",
+  "noa::search.empty.description": "输入至少两个字符即可跨项目和合并请求搜索。",
+  "noa::search.noResults": "没有与“{query}”匹配的结果。",
+  "noa::search.group.projects": "项目",
+  "noa::search.group.mergeRequests": "合并请求",
+  "noa::search.group.runs": "运行",
+  "noa::search.group.users": "用户",
+  "noa::activity.title": "动态",
+  "noa::activity.empty.title": "还没有动态",
+  "noa::activity.empty.description": "合并请求、运行和推送会出现在此信息流中。",
+
+  // ── settings ─────────────────────────────────────────────────────
+  "noa::settings.title": "设置",
+  "noa::settings.subtitle": "控制台偏好设置，以及此控制台连接的服务器。",
+  "noa::settings.section.connection": "连接",
+  "noa::settings.section.language": "语言",
+  "noa::settings.section.about": "关于",
+  "noa::settings.serverUrl": "服务器地址",
+  "noa::settings.token": "访问令牌",
+  "noa::settings.connect": "应用",
+  "noa::settings.disconnect": "断开连接",
+  "noa::settings.connection.ok": "已连接到 {url}",
+  "noa::settings.connection.failed": "无法连接 {url}",
+  "noa::settings.language.description": "控制台的每个字符串都有翻译；选择会保存在此浏览器中。",
+  "noa::settings.about.version": "控制台版本",
+
+  // ── first-run connection ──────────────────────────────────────────
+  "noa::connect.title": "连接 noa 服务器",
+  "noa::connect.subtitle": "输入服务器地址和访问令牌。两者都只保存在此浏览器中。",
+  "noa::connect.serverUrl": "服务器地址",
+  "noa::connect.token": "访问令牌",
+  "noa::connect.submit": "连接",
+  "noa::connect.connecting": "正在连接…",
+  "noa::connect.failed": "服务器拒绝了连接。请检查地址和令牌。",
+  "noa::connect.help": "管理员可在服务器的用户管理中签发令牌。",
+
+  // ── roles ─────────────────────────────────────────────────────────
+  "noa::roles.title": "角色",
+  "noa::roles.subtitle": "此服务器授予的三种全局角色，以及每种角色下的账户数量。",
+  "noa::roles.admin.description": "完全控制：管理用户及其令牌、删除仓库和镜像任务、导出服务器数据。",
+  "noa::roles.operator.description": "写权限：创建合并请求、推送、注册仓库并记录运行。",
+  "noa::roles.reader.description": "只读权限：浏览仓库、合并请求和运行。",
+  "noa::roles.accountCount": "{count} 个账户",
+
+  // ── GitHub bridge ─────────────────────────────────────────────────
+  "noa::github.subtitle": "GitHub App 桥接，用于镜像仓库并将变更回传至 GitHub。",
+  "noa::github.configured": "桥接已配置",
+  "noa::github.installations": "安装",
+  "noa::github.notConfigured.title": "GitHub 桥接尚未配置",
+  "noa::github.notConfigured.description": "请先在服务器上配置桥接凭据，再从此控制台使用。",
+  "noa::mirror.col.branches": "分支",
+  "noa::nav.allMergeRequests": "全部合并请求",
+  "noa::nav.consoleSettings": "控制台设置",
+};
+
+export default messages;
