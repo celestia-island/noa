@@ -85,6 +85,32 @@ impl RateLimiter {
     }
 }
 
+/// The rate-limit key of a request: the peer address the server observed
+/// when it has one, else the proxy headers a reverse proxy sets, else a
+/// single shared bucket. ONE definition for both lanes (REST middleware and
+/// the RPC mount) so a caller cannot buy a second budget by switching lanes,
+/// and so a client-supplied header can never mint fresh buckets when the
+/// server already knows the peer — only the proxy's view is trusted, and
+/// only when there is no peer address to trust more.
+pub(crate) fn rate_limit_key(req: &Request) -> String {
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip().to_string())
+        .unwrap_or_else(|| {
+            req.headers()
+                .get("x-forwarded-for")
+                .or_else(|| req.headers().get("x-real-ip"))
+                .and_then(|v| v.to_str().ok())
+                .map(|s| {
+                    s.split(',')
+                        .next()
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default()
+                })
+                .unwrap_or_else(|| "unknown".to_string())
+        })
+}
+
 async fn auth_middleware(
     axum::extract::State(state): axum::extract::State<AppState>,
     mut req: Request,
@@ -104,25 +130,7 @@ async fn auth_middleware(
         // Rate limit FIRST (W2c review): identity resolution scans the user
         // table per attempt, so bad-token requests must be throttled too —
         // they are exactly the traffic an attacker can generate cheaply.
-        let key = req
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|c| c.0.ip().to_string())
-            .unwrap_or_else(|| {
-                req.headers()
-                    .get("x-forwarded-for")
-                    .or_else(|| req.headers().get("x-real-ip"))
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| {
-                        s.split(',')
-                            .next()
-                            .map(|s| s.trim().to_string())
-                            .unwrap_or_default()
-                    })
-                    .unwrap_or_else(|| "unknown".to_string())
-            });
-
-        if !state.rate_limiter.check(&key).await {
+        if !state.rate_limiter.check(&rate_limit_key(&req)).await {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
     }

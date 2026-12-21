@@ -59,12 +59,15 @@ GET 仅 admin。
 ## rpc — PLANA 服务面（控制台车道）
 
 `/api/rpc`：一条路径同时接受 **WebSocket 升级**与 **HTTP POST 回退**，封包是 PLANA
-服务面（`plana` 的严格 JSON-RPC 2.0 方言：`kind` 帧、`op` 通道、事件协商）。方法与下表
-一一回放 REST 的业务实现——两辆车，一套逻辑。
+服务面（`plana` 的 JSON-RPC 2.0 方言；本车道跑 **dual** 线模式：老形状与 `kind` 帧都收，
+对声明了 `kind` 的对端才发 `kind` 帧。`op` 延迟通道与事件总线**尚未**挂载——方法表里
+没有会延迟的调用）。方法与下表一一回放 REST 的业务实现——两辆车，一套逻辑。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
-（浏览器 WebSocket 唯一可用的承载）。ootstrap token 与用户 token 走同一条判定（常量时间），
-失败按 `-32005` 返回；认证尝试与 REST 共用同一 IP 限流桶。
+（浏览器 WebSocket 唯一可用的承载）。bootstrap token 与用户 token 走同一条判定（常量时间），
+失败按 `-32005` 返回；限流与 REST 共用同一把尺子——键 = 服务端观测到的对端地址（有
+`ConnectInfo` 时），否则才信代理头，所以换 `X-Forwarded-For` 换不来新额度。⚠️ `?token=` 会
+出现在反代的 `$request` 日志里：边缘 vhost 对 `/api/rpc` 须改用不含 query 的日志格式。
 
 **按方法的能力表**（未知方法名一律按 admin 兜底 = 失败即关闭；`github.token` 与
 `admin.export` 刻意**不**暴露：前者会签发活的 GitHub 凭据，后者的延迟操作 UX 未定）：
@@ -89,8 +92,9 @@ GET 仅 admin。
 `packages/webui/src/bindings/`（每类型一文件）。改了 Rust 结构而不提交生成的 TS，CI 会红。
 
 **探针**：`GET /api/health` 不需鉴权（服务面把探针豁免于 RPC/鉴权之外），返回
-`{"status":"ok","service":"noa-server","version":"…","auth":"ok|unconfigured"}`，
+`{"status":"ok","service":"noa-server","version":"…","auth":"token|unconfigured"}`，
 供负载均衡与客户端轮询层使用。
+
 ## 通用约定
 
 - 所有列表端点的 `limit` 缺省 50、上限 1000（`limit=0` → 400）；

@@ -56,6 +56,10 @@ struct ServerApp {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Server-side warnings (a rejected PLANA_RPC_* value, an auth refusal,
+    // a mirror failure) are the operator's only window into this process:
+    // without a subscriber they are dropped on the floor.
+    let _ = tracing_subscriber::fmt().try_init();
     let app = ServerApp::parse();
 
     if let Some(parent) = std::path::Path::new(&app.db_path).parent() {

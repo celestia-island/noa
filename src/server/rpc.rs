@@ -81,9 +81,12 @@ use super::{
 pub const RPC_PATH: &str = "/api/rpc";
 
 /// The largest handler body this lane will buffer before mapping it to a JSON
-/// value. Control-plane JSON only: bulk artifact payloads stay on /api/v1
-/// (the profile's frame budget is 1 MiB, and blobs are not RPC material).
-const MAX_REPLAY_BODY: usize = 8 * 1024 * 1024;
+/// value: the profile's default `max_message_bytes` (4 MiB). A body past
+/// it could never fit a reply frame anyway, and control-plane JSON is far
+/// smaller — bulk artifact payloads stay on /api/v1 (blobs are not RPC
+/// material). A body that cannot be read whole is an ERROR, never a
+/// silently truncated result.
+const MAX_REPLAY_BODY: usize = 4 * 1024 * 1024;
 
 /// The connection identity established by the auth hook.
 ///
@@ -213,18 +216,13 @@ pub fn mount(state: AppState) -> RpcMount {
                 .and_then(|value| value.strip_prefix("Bearer "))
                 .map(|value| value.trim().to_owned())
                 .or_else(|| query_token(uri));
-            // The hook sees no ConnectInfo, so the rate-limit key comes from
-            // the proxy headers exactly as the REST middleware falls back to
-            // them. Shared with the REST lane on purpose: an attacker must
-            // not get a second budget by switching lanes, and identifying a
-            // token walks the user table per attempt.
-            let rate_key = headers
-                .get("x-forwarded-for")
-                .or_else(|| headers.get("x-real-ip"))
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.split(',').next())
-                .map(|value| value.trim().to_owned())
-                .unwrap_or_else(|| "unknown".to_owned());
+            // The rate limit is NOT applied here: this hook sees neither the
+            // peer address nor a trustworthy client identity, so a key
+            // derived from headers alone would let a caller mint a fresh
+            // budget per request (and, with no headers at all, collapse
+            // everyone into one bucket). The limiter runs one layer out, on
+            // the request, keyed exactly like the REST lane — see
+            // `rate_limit_rpc`.
             async move {
                 // Parity with the REST middleware, fail closed: an
                 // instance without a configured API token accepts no
@@ -234,12 +232,6 @@ pub fn mount(state: AppState) -> RpcMount {
                     return Err(JsonRpcError::new(
                         error_codes::AUTH_ERROR,
                         "this server has no API token configured",
-                    ));
-                }
-                if !state.rate_limiter.check(&rate_key).await {
-                    return Err(JsonRpcError::new(
-                        error_codes::AUTH_ERROR,
-                        "rate limited: too many authentication attempts, retry shortly",
                     ));
                 }
                 let Some(token) = presented.filter(|token| !token.is_empty()) else {
@@ -529,9 +521,50 @@ pub fn mount(state: AppState) -> RpcMount {
         hub: server.hub(),
     };
     RpcMount {
-        router: server.mount_at(RPC_PATH),
+        // The limiter rides the request, ahead of the upgrade / POST dispatch,
+        // keyed by the peer address when the server has one — the same key
+        // the REST middleware derives — so both lanes share one budget and a
+        // client-supplied proxy header cannot widen it.
+        router: server
+            .mount_at(RPC_PATH)
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                rate_limit_rpc,
+            )),
         handles,
     }
+}
+
+/// Rate-limit the RPC lane exactly like the REST middleware: the same key
+/// derivation (`rate_limit_key`), the same limiter, hence the same budget.
+/// An authentication attempt walks the user table, so this runs before any
+/// credential is looked at. A refused request answers HTTP 429 with a
+/// JSON-RPC error body, the shape the profile uses for admission refusals.
+pub async fn rate_limit_rpc(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if state
+        .rate_limiter
+        .check(&crate::server::rate_limit_key(&req))
+        .await
+    {
+        return next.run(req).await;
+    }
+    // A standalone error object in the legacy envelope: no dispatch has
+    // happened, so there is no request id to echo.
+    let error = JsonRpcError::new(
+        error_codes::AUTH_ERROR,
+        "rate limited: too many requests, retry shortly",
+    );
+    let body = json!({ "jsonrpc": "2.0", "id": null, "error": error }).to_string();
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
 }
 
 /// repos.get params.
@@ -659,8 +692,25 @@ async fn finish_response(response: Response) -> Result<Value, JsonRpcError> {
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), MAX_REPLAY_BODY)
         .await
-        .unwrap_or_default();
-    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        .map_err(|error| {
+            JsonRpcError::new(
+                error_codes::INTERNAL_ERROR,
+                format!("handler body could not be read whole: {error}"),
+            )
+        })?;
+    // A 204 (or any empty success) answers `null`; anything else must be
+    // JSON, or the handler and this lane disagree about the wire and the
+    // caller must hear that rather than a fabricated empty result.
+    let body: Value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).map_err(|error| {
+            JsonRpcError::new(
+                error_codes::INTERNAL_ERROR,
+                format!("handler body was not JSON: {error}"),
+            )
+        })?
+    };
     if status.is_success() {
         Ok(body)
     } else {
@@ -688,8 +738,10 @@ where
 mod tests {
     use super::*;
     use crate::server::router_with_rpc;
+    use axum::extract::ConnectInfo;
     use axum::Router;
     use serde_json::Value as JsonValue;
+    use std::net::SocketAddr;
     use tower::ServiceExt;
 
     const TOKEN: &str = "test-token-rpc";
@@ -883,5 +935,130 @@ mod tests {
         assert_eq!(required_capability("prs.list"), Capability::Read);
         assert_eq!(required_capability("prs.create"), Capability::Write);
         assert_eq!(required_capability("users.list"), Capability::Admin);
+    }
+
+    /// A caller cannot widen its budget by rotating proxy headers: the key
+    /// is the peer address the server observed, exactly as the REST lane
+    /// derives it, so both requests below land in ONE bucket.
+    #[tokio::test]
+    async fn rotating_proxy_headers_do_not_mint_fresh_rate_budgets() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = Arc::new(
+            redb::Database::builder()
+                .create(tmp.path().join("rpc.redb"))
+                .unwrap(),
+        );
+        let state = AppState::new(db)
+            .with_api_token(TOKEN.to_string())
+            .with_rate_limit(1, 60);
+        let (app, _mount) = router_with_rpc(state);
+        let peer = SocketAddr::from(([127, 0, 0, 1], 40000));
+        let send = |forwarded: &'static str| {
+            let mut builder = HttpRequest::builder()
+                .method("POST")
+                .uri(RPC_PATH)
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", forwarded)
+                .header("authorization", format!("Bearer {TOKEN}"));
+            builder = builder.extension(ConnectInfo(peer));
+            builder
+        };
+        let first = app
+            .clone()
+            .oneshot(
+                send("203.0.113.1")
+                    .body(Body::from(call("system.health", json!({}))))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = app
+            .clone()
+            .oneshot(
+                send("203.0.113.2")
+                    .body(Body::from(call("system.health", json!({}))))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        let bytes = axum::body::to_bytes(second.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: JsonValue = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], error_codes::AUTH_ERROR);
+    }
+
+    /// A handler that rejects at the extractor level (400 from a bad limit)
+    /// must surface as a TYPED RPC error carrying the HTTP status — never as
+    /// a fabricated success.
+    #[tokio::test]
+    async fn a_replayed_extractor_error_is_a_typed_rpc_error() {
+        let (_tmp, app, _reader) = service().await;
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("snapshots.list", json!({ "limit": 0 })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS);
+        assert_eq!(body["error"]["data"]["http_status"], 400);
+        assert!(body.get("result").is_none());
+    }
+
+    /// The table is not just "some" methods: it is exactly the console's
+    /// surface, by name, so dropping one (fail-closed to admin) is caught.
+    #[test]
+    fn the_table_names_exactly_the_console_surface() {
+        let mut names: Vec<&str> = METHOD_TABLE.iter().map(|(name, _)| *name).collect();
+        names.sort_unstable();
+        let mut expected = [
+            "system.health",
+            "repos.list",
+            "repos.get",
+            "repos.register",
+            "prs.list",
+            "prs.get",
+            "prs.create",
+            "prs.merge",
+            "prs.close",
+            "snapshots.list",
+            "workspaces.list",
+            "users.list",
+            "runs.list",
+            "mirror.jobs.list",
+            "github.config",
+        ];
+        expected.sort_unstable();
+        assert_eq!(names, expected);
+    }
+
+    /// The generated contract is whole and numeric: every binding file is
+    /// re-exported by the barrel, and no i64/u64 leaked ts-rs's `bigint`
+    /// default (JSON numbers are `number` on the wire).
+    #[test]
+    fn every_generated_binding_is_exported_and_stays_numeric() {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("packages/webui/src/bindings");
+        let barrel = std::fs::read_to_string(dir.join("index.ts")).unwrap();
+        let mut files: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".ts") && name != "index.ts")
+            .collect();
+        files.sort();
+        assert!(files.len() >= 17, "bindings missing: {files:?}");
+        for file in &files {
+            let stem = file.trim_end_matches(".ts");
+            assert!(
+                barrel.contains(&format!("./{stem}")),
+                "index.ts does not re-export {file}"
+            );
+            let source = std::fs::read_to_string(dir.join(file)).unwrap();
+            assert!(!source.contains("bigint"), "{file} leaks a bigint");
+        }
     }
 }
