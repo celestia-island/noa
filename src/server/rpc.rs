@@ -29,6 +29,7 @@
 //! | runs.list | GET /api/v1/repos/{name}/runs | read |
 //! | mirror.jobs.list | GET /api/v1/mirror/jobs | read |
 //! | github.config | GET /api/v1/github/config | read |
+//! | github.installations | GET /api/v1/github/installations | read |
 //! | users.list | GET /api/v1/users | admin |
 //!
 //! Deliberately NOT exposed: github.token (it mints a live GitHub
@@ -132,7 +133,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 15] = [
+pub const METHOD_TABLE: [(&str, Capability); 16] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -147,6 +148,7 @@ pub const METHOD_TABLE: [(&str, Capability); 15] = [
     ("runs.list", Capability::Read),
     ("mirror.jobs.list", Capability::Read),
     ("github.config", Capability::Read),
+    ("github.installations", Capability::Read),
     ("users.list", Capability::Admin),
 ];
 
@@ -482,6 +484,24 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                     // Already a Json body: the handler answers the explicit
                     // disconnected shape when no broker is configured.
                     Ok(github_broker::config(State(state)).await.0)
+                }
+            }
+        })
+        .method_ctx("github.installations", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    no_params(&ctx.params)?;
+                    // GitHub's own installation payload, verbatim. The REST
+                    // handler answers a BARE status when it refuses (503 with
+                    // no bridge configured, 502 when GitHub would not list):
+                    // replayed as the same status, so the typed error carries
+                    // the HTTP evidence and no fabricated message.
+                    match github_broker::installations(State(state)).await {
+                        Ok(body) => Ok(body.0),
+                        Err(status) => finish_response(status.into_response()).await,
+                    }
                 }
             }
         })
@@ -1033,9 +1053,32 @@ mod tests {
             "runs.list",
             "mirror.jobs.list",
             "github.config",
+            "github.installations",
         ];
         expected.sort_unstable();
         assert_eq!(names, expected);
+    }
+
+    /// The console's GitHub bridge page reads the installation list over
+    /// RPC; a server without a broker must hear the handler's own 503 as a
+    /// typed error carrying the status, never as a success or a transport
+    /// failure.
+    #[tokio::test]
+    async fn github_installations_without_a_bridge_is_a_typed_503() {
+        let (_tmp, app, reader) = service().await;
+        // Read capability: a reader reaches the handler (the REST lane lets
+        // any authenticated identity list installations too).
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("github.installations", json!({})),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["error"]["code"], error_codes::INTERNAL_ERROR);
+        assert_eq!(body["error"]["data"]["http_status"], 503);
+        assert!(body.get("result").is_none());
     }
 
     /// The generated contract is whole and numeric: every binding file is

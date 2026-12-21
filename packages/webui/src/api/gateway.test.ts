@@ -1,0 +1,295 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import { RpcError } from "@celestia-island/plana-rpc-client";
+
+import {
+  classifyFailure,
+  createRpcGateway,
+  gateway,
+  setRpcClientFactory,
+  setServerConfig,
+  setUnauthorizedHandler,
+  withUnauthorizedSuppressed,
+} from "./gateway";
+import { GatewayError } from "./types";
+import {
+  FakeRpcHub,
+  canned,
+  guardRefusal,
+  internalRefusal,
+  statusRefusal,
+  unauthorizedLane,
+} from "@/test/rpcFake";
+
+// The RPC adapter, pinned on its own: every NoaGateway call against the
+// METHOD names and named params the server table declares (server::rpc), the
+// envelope unwraps the pages rely on, the error mapping per JSON-RPC code,
+// the 401 hook firing exactly once per failure, and the client lifecycle the
+// session store drives (rebind / follow / disconnect).
+
+const MR = { number: 7, repo: "demo", title: "Add feature", body: "body", state: "open", base: "main", head: "work", base_snapshot: "abc", author: "ada", created_at: 1_700_000_000 };
+const USER = { name: "u", role: "reader", created_us: 1 };
+
+describe("rpc gateway adapter", () => {
+  let hub: FakeRpcHub;
+
+  beforeEach(() => {
+    hub = new FakeRpcHub();
+    setRpcClientFactory(hub.factory);
+    window.localStorage.setItem("noa.server_base_url", "http://noa.test");
+    window.localStorage.setItem("noa.server_token", "secret");
+  });
+
+  afterEach(() => {
+    void gateway.disconnect();
+  });
+
+  it("sends each gateway call to its method with the named params the server parses", async () => {
+    const rpc = createRpcGateway("http://noa.test");
+    await rpc.probe();
+    await rpc.listProjects();
+    await rpc.getProject("demo");
+    await rpc.registerProject({ name: "new", description: "d" });
+    await rpc.listMergeRequests();
+    await rpc.listMergeRequests({ repo: "demo", state: "open" });
+    await rpc.getMergeRequest(7);
+    await rpc.createMergeRequest({ title: "t", body: "b", base: "main", head: "work", author: "ada", repo: "demo" });
+    await rpc.mergeMergeRequest(7, true);
+    await rpc.closeMergeRequest(7);
+    await rpc.listSnapshots();
+    await rpc.listWorkspaces();
+    await rpc.listUsers();
+    await rpc.listRuns("demo");
+    await rpc.listMirrorJobs();
+    await rpc.getGithubConfig();
+    await rpc.listGithubInstallations();
+    expect(hub.latest.calls).toEqual([
+      { method: "system.health", params: {} },
+      { method: "repos.list", params: {} },
+      { method: "repos.get", params: { name: "demo" } },
+      // The create-only lane: the server's RegisterRepoBody carries the flag top level.
+      { method: "repos.register", params: { name: "new", description: "d", initialize_empty: true } },
+      // No filters means no members (an empty string is not a filter either).
+      { method: "prs.list", params: {} },
+      { method: "prs.list", params: { repo: "demo", state: "open" } },
+      { method: "prs.get", params: { number: 7 } },
+      { method: "prs.create", params: { title: "t", body: "b", base: "main", head: "work", author: "ada", repo: "demo" } },
+      { method: "prs.merge", params: { number: 7, squash: true } },
+      { method: "prs.close", params: { number: 7 } },
+      { method: "snapshots.list", params: {} },
+      { method: "workspaces.list", params: {} },
+      { method: "users.list", params: {} },
+      { method: "runs.list", params: { repo: "demo" } },
+      { method: "mirror.jobs.list", params: {} },
+      { method: "github.config", params: {} },
+      { method: "github.installations", params: {} },
+    ]);
+    expect(hub.clients).toHaveLength(1);
+  });
+
+  it("drops absent filters instead of sending them", async () => {
+    await createRpcGateway("http://noa.test").listMergeRequests({ repo: "", base: undefined, state: "merged" });
+    expect(hub.latest.calls).toEqual([{ method: "prs.list", params: { state: "merged" } }]);
+  });
+
+  it("dials /api/rpc with the push lane on localhost too, reading the token per call", async () => {
+    await createRpcGateway("http://127.0.0.1:3000").probe();
+    const { baseUrl, rpcPath, local, getToken } = hub.latest.constructedWith;
+    expect({ baseUrl, rpcPath, local }).toEqual({ baseUrl: "http://127.0.0.1:3000", rpcPath: "/api/rpc", local: false });
+    expect(getToken()).toBe("secret");
+    setServerConfig("http://noa.test", "rotated");
+    expect(getToken()).toBe("rotated");
+    expect(hub.latest.connectCalls).toBe(1);
+  });
+
+  it("unwraps the server's { repos } envelope", async () => {
+    hub.respond = canned({ "repos.list": { repos: [{ name: "a" }] } });
+    await expect(createRpcGateway("http://noa.test").listProjects()).resolves.toEqual([{ name: "a" }]);
+  });
+
+  it("unwraps the server's { users } envelope", async () => {
+    hub.respond = canned({ "users.list": { users: [USER] } });
+    await expect(createRpcGateway("http://noa.test").listUsers()).resolves.toEqual([USER]);
+  });
+
+  it("passes arrays and objects through verbatim, installations as a list", async () => {
+    hub.respond = canned({ "prs.list": [MR], "github.config": { configured: true }, "github.installations": { id: 1 } });
+    const rpc = createRpcGateway("http://noa.test");
+    await expect(rpc.listMergeRequests()).resolves.toEqual([MR]);
+    await expect(rpc.getGithubConfig()).resolves.toEqual({ configured: true });
+    await expect(rpc.listGithubInstallations()).resolves.toEqual([{ id: 1 }]);
+  });
+
+  it("maps each refusal onto the console's error kind, keeping the status as evidence", async () => {
+    const cases: Array<[unknown, Record<string, unknown>]> = [
+      // -32005 with the handler's status: a rejected credential vs. a refused role.
+      [statusRefusal(401, "unknown token")("users.list"), { kind: "unauthorized", status: 401, message: "unknown token" }],
+      [statusRefusal(403, "role reader may not list users")("users.list"), { kind: "forbidden", status: 403 }],
+      // -32005 without a status: the guard's refusal (its REST twin answered 403).
+      [guardRefusal("users.list"), { kind: "forbidden", status: 0 }],
+      [statusRefusal(404, "PR not found: #9")("prs.get"), { kind: "notFound", status: 404 }],
+      // -32602: a client fault the copy cannot name, the message and conflicts kept.
+      [statusRefusal(409, "name taken")("repos.register"), { kind: "unknown", status: 409, message: "name taken" }],
+      [statusRefusal(409, "merge conflicts", ["a.ts", "b.ts"])("prs.merge"), { kind: "unknown", status: 409, conflicts: ["a.ts", "b.ts"] }],
+      [statusRefusal(422, "bad")("prs.create"), { kind: "unknown", status: 422 }],
+      // 5xx and the internal code are the server's.
+      [statusRefusal(503, "request rejected")("github.installations"), { kind: "server", status: 503 }],
+      [internalRefusal("prs.list"), { kind: "server", status: 0 }],
+      [new RpcError("rpc", "noa.nope", "Method not found", -32601), { kind: "unknown", status: 0, message: "Method not found" }],
+      [new RpcError("rpc", "system.health", "rate limited: too many requests", -32050), { kind: "unknown", status: 0 }],
+      // The client's own kinds: link failures, and its `HTTP <status>` verdicts.
+      [new RpcError("transport", "prs.list", "HTTP 429"), { kind: "unknown", status: 429 }],
+      [new RpcError("transport", "prs.list", "HTTP 502"), { kind: "server", status: 502 }],
+      [new RpcError("transport", "prs.list", "Failed to fetch"), { kind: "network", status: 0 }],
+      [new RpcError("timeout", "prs.list", "rpc call 'prs.list' timed out"), { kind: "network", status: 0 }],
+      // Its HTTP-401 lane: a code-less `forbidden`.
+      [unauthorizedLane("system.health"), { kind: "unauthorized", status: 401 }],
+      // Anything else a loader threw.
+      [new Error("boom"), { kind: "unknown", status: 0, message: "boom" }],
+    ];
+    for (const [thrown, expected] of cases) {
+      hub.respond = () => {
+        throw thrown;
+      };
+      await expect(createRpcGateway("http://noa.test").probe(), JSON.stringify(expected)).rejects.toMatchObject(expected);
+    }
+  });
+
+  it("carries the conflicts only when the server sent them", async () => {
+    hub.respond = () => {
+      throw statusRefusal(409, "merge conflicts", ["src/a.ts"])("prs.merge");
+    };
+    const failure = await createRpcGateway("http://noa.test").mergeMergeRequest(7, true).catch((caught: unknown) => caught);
+    expect(failure).toBeInstanceOf(GatewayError);
+    expect((failure as GatewayError).conflicts).toEqual(["src/a.ts"]);
+    hub.respond = () => {
+      throw statusRefusal(409, "name taken")("repos.register");
+    };
+    const bare = await createRpcGateway("http://noa.test").registerProject({ name: "x" }).catch((caught: unknown) => caught);
+    expect((bare as GatewayError).conflicts).toBeUndefined();
+  });
+
+  it("fires the unauthorized handler once on the client's own 401 lane", async () => {
+    const seen: string[] = [];
+    const restore = setUnauthorizedHandler(() => seen.push("hook"));
+    try {
+      // The fake replays the real order: onAuthLost fires, then the call rejects.
+      hub.respond = () => {
+        throw unauthorizedLane("system.health");
+      };
+      await expect(createRpcGateway("http://noa.test").probe()).rejects.toMatchObject({ kind: "unauthorized" });
+    } finally {
+      setUnauthorizedHandler(restore);
+    }
+    expect(seen).toEqual(["hook"]);
+  });
+
+  it("fires it once on a 401-mapped RPC error the client did not report", async () => {
+    const seen: string[] = [];
+    const restore = setUnauthorizedHandler(() => seen.push("hook"));
+    try {
+      hub.respond = () => {
+        throw statusRefusal(401, "unknown token")("users.list");
+      };
+      await expect(createRpcGateway("http://noa.test").listUsers()).rejects.toMatchObject({ kind: "unauthorized" });
+    } finally {
+      setUnauthorizedHandler(restore);
+    }
+    expect(seen).toEqual(["hook"]);
+  });
+
+  it("drives the hook from onAuthLost alone (a background lane's 401)", () => {
+    const seen: string[] = [];
+    const restore = setUnauthorizedHandler(() => seen.push("hook"));
+    try {
+      void createRpcGateway("http://noa.test").probe();
+      hub.latest.loseAuth();
+      expect(seen).toEqual(["hook"]);
+    } finally {
+      setUnauthorizedHandler(restore);
+    }
+  });
+
+  it("never fires the handler on a 403 or under the suppression wrapper", async () => {
+    const seen: string[] = [];
+    const restore = setUnauthorizedHandler(() => seen.push("hook"));
+    const rpc = createRpcGateway("http://noa.test");
+    try {
+      hub.respond = () => {
+        throw guardRefusal("users.list");
+      };
+      await expect(rpc.listUsers()).rejects.toMatchObject({ kind: "forbidden" });
+      hub.respond = () => {
+        throw unauthorizedLane("system.health");
+      };
+      await expect(withUnauthorizedSuppressed(() => rpc.probe())).rejects.toMatchObject({ kind: "unauthorized" });
+    } finally {
+      setUnauthorizedHandler(restore);
+    }
+    expect(seen).toEqual([]);
+  });
+
+  it("rebinds a fresh client per (address, token) and drops the previous one", async () => {
+    const rpc = createRpcGateway("http://noa.test");
+    await rpc.probe();
+    const first = hub.latest;
+    const rebound = rpc.rebind("http://other.test");
+    const second = hub.latest;
+    expect(rebound).toBe(second);
+    expect(hub.clients).toHaveLength(2);
+    expect(second.constructedWith.baseUrl).toBe("http://other.test");
+    expect(second.connectCalls).toBe(1);
+    expect(rpc.client()).toBe(second);
+    expect(first.disconnectCalls).toBe(1);
+  });
+
+  it("follows the stored address and the installed factory (the app's singleton)", async () => {
+    await gateway.probe();
+    const first = hub.latest;
+    expect(first.constructedWith.baseUrl).toBe("http://noa.test");
+    window.localStorage.setItem("noa.server_base_url", "http://moved.test");
+    await gateway.probe();
+    expect(hub.latest.constructedWith.baseUrl).toBe("http://moved.test");
+    expect(first.disconnectCalls).toBe(1);
+    // A replaced factory is the tests' seam: the next call dials through it.
+    const other = new FakeRpcHub();
+    setRpcClientFactory(other.factory);
+    await gateway.probe();
+    expect(other.clients).toHaveLength(1);
+    expect(gateway.client()).toBe(other.latest);
+  });
+
+  it("keeps one client while the stored address and the factory stand", async () => {
+    await gateway.listProjects();
+    await gateway.listUsers();
+    expect(hub.clients).toHaveLength(1);
+    expect(hub.latest.calls.map((call) => call.method)).toEqual(["repos.list", "users.list"]);
+  });
+
+  it("forwards the live client's lifecycle to subscribers across rebinds", async () => {
+    const seen: string[] = [];
+    const rpc = createRpcGateway("http://noa.test");
+    const unsubscribe = rpc.onState((event) => seen.push(`${event.state}:${event.transportTier ?? "-"}`));
+    await rpc.probe();
+    hub.latest.emit({ state: "reconnecting", retryIn: 2, transportTier: "poll" });
+    rpc.rebind("http://other.test");
+    hub.latest.emit({ state: "connected", transportTier: "ws" });
+    // The rebind dials, so the fresh client reports connected on its own
+    // before the event the test pushes.
+    expect(seen).toEqual(["connected:ws", "reconnecting:poll", "connected:ws", "connected:ws"]);
+    unsubscribe();
+    hub.latest.emit({ state: "disconnected" });
+    expect(seen).toHaveLength(4);
+  });
+
+  it("disconnect drops the client; the next call binds a fresh one", async () => {
+    await gateway.probe();
+    const first = hub.latest;
+    await gateway.disconnect();
+    expect(gateway.client()).toBeNull();
+    expect(first.disconnectCalls).toBe(1);
+    await gateway.probe();
+    expect(hub.clients).toHaveLength(2);
+    expect(gateway.client()).toBe(hub.latest);
+  });
+});

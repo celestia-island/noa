@@ -17,6 +17,8 @@ import { NOA_MESSAGES } from "./i18n/messages";
 //   * every sidebar route exists in the router table,
 //   * views read data through the gateway only — never `fetch` (MUT: M15) —
 //     so the PLANA transport swap touches one adapter and no page.
+//   * the adapter itself carries no REST either: its one transport is the
+//     PLANA RPC client on `/api/rpc`, so the console has a single lane.
 //
 // Source text comes through Vite's glob (the same mechanism the family's
 // other source-contract tests use), so the file needs no Node typings.
@@ -86,6 +88,17 @@ describe("console chrome contracts", () => {
     for (const [path, source] of VIEW_ENTRIES) {
       expect(source, path).not.toMatch(/\bfetch\s*\(/);
     }
+  });
+
+  it("carries one transport: the gateway speaks the PLANA RPC client, not REST", () => {
+    const gateway = RAW["./api/gateway.ts"] ?? "";
+    expect(gateway).not.toMatch(/\bfetch\s*\(/);
+    expect(gateway).not.toContain("/api/v1");
+    expect(gateway).toContain('from "@celestia-island/plana-rpc-client"');
+    expect(gateway).toContain('const RPC_PATH = "/api/rpc"');
+    expect(gateway).toContain("local: false");
+    // No REST adapter left beside it.
+    expect(ENTRIES.map(([path]) => path).filter((path) => /rest/i.test(path))).toEqual([]);
   });
 
   it("declares page actions in the canonical slots", () => {

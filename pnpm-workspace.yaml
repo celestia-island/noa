@@ -26,6 +26,10 @@ minimumReleaseAgeExclude:
   - "@celestia-island/hikari@0.55.585"
   # hikari 0.55.186+ rides the unified tairitsu-transport ^0.2 (2026-10-17).
   - '@celestia-island/tairitsu-transport'
+  # The console's one transport (2026-12-22): the PLANA RPC client on
+  # /api/rpc; bare name for resolution, exact pin as the same-day double cover.
+  - '@celestia-island/plana-rpc-client'
+  - '@celestia-island/plana-rpc-client@0.2.0'
 
 overrides:
   typescript: ~6.0

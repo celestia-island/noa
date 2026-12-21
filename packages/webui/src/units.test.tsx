@@ -1,120 +1,85 @@
 import { mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { gateway, setRpcClientFactory } from "./api/gateway";
 import { GatewayError } from "./api/types";
-import { createRestGateway, setUnauthorizedHandler } from "./api/gateway";
 import { PageState } from "./components/PageState";
 import { interpolate, normalizeLocale, useRelativeTime } from "./i18n";
 import { useSessionStore } from "./stores/session";
+import { FakeRpcHub, sequenced, unauthorizedLane } from "@/test/rpcFake";
 
 // Unit pins for the seams the views rely on. Each one exists because a
 // mutation survived the page tests: a probe here goes red on exactly the
-// regression it names.
+// regression it names. (The gateway adapter's own pins — method names and
+// params, envelopes, the error mapping, the 401 hook — live beside it in
+// api/gateway.test.ts.)
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
-}
-
-describe("gateway", () => {
-  beforeEach(() => {
-    vi.stubGlobal("fetch", vi.fn());
-    window.localStorage.setItem("noa.server_base_url", "http://noa.test");
-    window.localStorage.setItem("noa.server_token", "secret");
-  });
-
-  it("unwraps the server's { repos } envelope", async () => {
-    vi.mocked(fetch).mockResolvedValue(jsonResponse({ repos: [{ name: "a" }] }));
-    await expect(createRestGateway().listProjects()).resolves.toEqual([{ name: "a" }]);
-  });
-
-  it("unwraps the server's { users } envelope", async () => {
-    vi.mocked(fetch).mockResolvedValue(jsonResponse({ users: [{ name: "u", role: "reader", created_us: 1 }] }));
-    await expect(createRestGateway().listUsers()).resolves.toEqual([{ name: "u", role: "reader", created_us: 1 }]);
-  });
-
-  it("sends the bearer token on every call", async () => {
-    vi.mocked(fetch).mockResolvedValue(jsonResponse({ repos: [] }));
-    await createRestGateway().listProjects();
-    const init = vi.mocked(fetch).mock.calls[0]?.[1] as RequestInit;
-    expect((init.headers as Record<string, string>).Authorization).toBe("Bearer secret");
-  });
-
-  it("registers a project through the create-only lane", async () => {
-    vi.mocked(fetch).mockResolvedValue(jsonResponse({ name: "new" }, 201));
-    await createRestGateway().registerProject({ name: "new" });
-    const init = vi.mocked(fetch).mock.calls[0]?.[1] as RequestInit;
-    expect(JSON.parse(String(init.body))).toMatchObject({ name: "new", initialize_empty: true });
-  });
-
-  it("maps HTTP statuses to error kinds and surfaces the structured message", async () => {
-    vi.mocked(fetch).mockResolvedValue(jsonResponse({ error: "name taken" }, 409));
-    await expect(createRestGateway().registerProject({ name: "x" })).rejects.toMatchObject({
-      kind: "unknown",
-      status: 409,
-      message: "name taken",
-    });
-  });
-
-  it("fires the unauthorized handler on a 401 and not on a 403", async () => {
-    const seen: number[] = [];
-    const restore = setUnauthorizedHandler(() => seen.push(401));
-    try {
-      vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({}, 401));
-      await expect(createRestGateway().listProjects()).rejects.toMatchObject({ kind: "unauthorized" });
-      vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({}, 403));
-      await expect(createRestGateway().listProjects()).rejects.toMatchObject({ kind: "forbidden" });
-    } finally {
-      setUnauthorizedHandler(restore);
-    }
-    expect(seen).toEqual([401]);
-  });
-});
+const HEALTH = { status: "ok", service: "noa-server" };
 
 describe("session connect flow", () => {
+  let hub: FakeRpcHub;
+
   beforeEach(() => {
     setActivePinia(createPinia());
     window.localStorage.removeItem("noa.server_token");
-    vi.stubGlobal("fetch", vi.fn());
+    hub = new FakeRpcHub();
+    setRpcClientFactory(hub.factory);
+  });
+
+  afterEach(() => {
+    void gateway.disconnect();
   });
 
   it("stays unconfigured when the server rejects the token", async () => {
-    vi.mocked(fetch).mockResolvedValue(jsonResponse({}, 401));
+    hub.respond = () => {
+      throw unauthorizedLane("system.health");
+    };
     const session = useSessionStore();
     expect(session.configured).toBe(false);
     expect(await session.connect("http://noa.test", "wrong")).toBe(false);
     expect(session.configured).toBe(false);
     expect(session.state).toBe("disconnected");
     expect(window.localStorage.getItem("noa.server_token")).toBeNull();
+    // The refused pair keeps no client behind: the one that dialled it is dropped.
+    expect(gateway.client()).toBeNull();
+    expect(hub.latest.disconnectCalls).toBe(1);
   });
 
   it("becomes configured only after the server accepts the token", async () => {
-    vi.mocked(fetch).mockResolvedValue(jsonResponse({ repos: [] }));
+    hub.respond = () => HEALTH;
     const session = useSessionStore();
     expect(await session.connect("http://noa.test", "right")).toBe(true);
     expect(session.configured).toBe(true);
     expect(session.state).toBe("connected");
+    // One client for the accepted pair, built with the token getter that
+    // reads the stored credential, probed over system.health.
+    expect(hub.clients).toHaveLength(1);
+    expect(hub.latest.constructedWith.baseUrl).toBe("http://noa.test");
+    expect(hub.latest.constructedWith.getToken()).toBe("right");
+    expect(hub.latest.calls).toEqual([{ method: "system.health", params: {} }]);
   });
 
   it("keeps a working session when a later apply is refused (401 hook armed)", async () => {
-    // The hook that ends a session on a rejected token IS armed here, exactly
-    // as in the app: the explicit connect probe must mute it, or a typo in
-    // Settings ejects the user and destroys a good token.
-    vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({ repos: [] }));
+    hub.respond = sequenced([HEALTH, unauthorizedLane("system.health"), HEALTH]);
     const session = useSessionStore();
     const unregister = session.watchUnauthorized();
     try {
       await session.connect("http://noa.test", "right");
       // The refused re-apply points at ANOTHER address with ANOTHER token: both
       // must be rolled back, and the session must read connected again.
-      vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({}, 401));
-      vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({ repos: [] }));
       expect(await session.connect("http://other.test", "typo")).toBe(false);
       expect(session.configured).toBe(true);
       expect(session.state).toBe("connected");
       expect(session.serverUrl).toBe("http://noa.test");
       expect(window.localStorage.getItem("noa.server_token")).toBe("right");
       expect(window.localStorage.getItem("noa.server_base_url")).toBe("http://noa.test");
+      // Three clients — accepted, refused, restored — each bound to its own pair.
+      expect(hub.clients.map((client) => client.constructedWith.baseUrl)).toEqual([
+        "http://noa.test",
+        "http://other.test",
+        "http://noa.test",
+      ]);
     } finally {
       unregister();
     }
@@ -122,15 +87,69 @@ describe("session connect flow", () => {
 
   it("stays unconfigured for the whole probe, not just at its end", async () => {
     // A slow server: the connect card must stay mounted until the verdict.
-    let release!: (response: Response) => void;
-    vi.mocked(fetch).mockReturnValueOnce(new Promise<Response>((resolve) => { release = resolve; }));
+    let release!: (value: unknown) => void;
+    hub.respond = () => new Promise((resolve) => {
+      release = resolve;
+    });
     const session = useSessionStore();
     const pending = session.connect("http://noa.test", "maybe");
     await Promise.resolve();
     expect(session.configured).toBe(false);
-    release(jsonResponse({ repos: [] }));
+    release(HEALTH);
     expect(await pending).toBe(true);
     expect(session.configured).toBe(true);
+  });
+
+  it("lets the client's lifecycle drive the light once the server accepted the credential", async () => {
+    hub.respond = () => HEALTH;
+    const session = useSessionStore();
+    const unregister = session.watchUnauthorized();
+    try {
+      await session.connect("http://noa.test", "right");
+      hub.latest.emit({ state: "reconnecting", retryIn: 2, transportTier: "poll" });
+      expect(session.state).toBe("reconnecting");
+      expect(session.transportTier).toBe("poll");
+      hub.latest.emit({ state: "connected", transportTier: "ws" });
+      expect(session.state).toBe("connected");
+      expect(session.transportTier).toBe("ws");
+      hub.latest.emit({ state: "failed" });
+      expect(session.state).toBe("disconnected");
+    } finally {
+      unregister();
+    }
+  });
+
+  it("ignores the client's green light while the credential is unproven", async () => {
+    hub.respond = () => {
+      throw unauthorizedLane("system.health");
+    };
+    const session = useSessionStore();
+    const unregister = session.watchUnauthorized();
+    try {
+      expect(await session.connect("http://noa.test", "wrong")).toBe(false);
+      // The client did report `connected` while dialling (a poll tier comes
+      // up on the unauthenticated health probe)…
+      expect(hub.clients).toHaveLength(1);
+      expect(hub.clients[0]!.connectCalls).toBe(1);
+      // …and the session never wore it.
+      expect(session.state).toBe("disconnected");
+      expect(session.configured).toBe(false);
+    } finally {
+      unregister();
+    }
+  });
+
+  it("forgets the token: drops the client and returns to idle", async () => {
+    hub.respond = () => HEALTH;
+    const session = useSessionStore();
+    await session.connect("http://noa.test", "right");
+    expect(gateway.client()).toBe(hub.latest);
+    session.forgetToken();
+    expect(gateway.client()).toBeNull();
+    expect(hub.latest.disconnectCalls).toBe(1);
+    expect(session.state).toBe("idle");
+    expect(session.configured).toBe(false);
+    expect(window.localStorage.getItem("noa.server_token")).toBeNull();
   });
 });
 

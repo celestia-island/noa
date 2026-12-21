@@ -1,46 +1,49 @@
 import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { defineComponent, h, nextTick, ref } from "vue";
 import { createMemoryHistory, createRouter, type Router } from "vue-router";
 
 import { provideActionBar, useDataFreshness } from "@celestia-island/hikari";
 
 import App from "./App";
-import { gateway } from "./api/gateway";
+import { gateway, setRpcClientFactory } from "./api/gateway";
 import { useAsyncData } from "./composables/useAsyncData";
 import { installNoaI18n } from "./i18n";
 import { router } from "./router";
 import DashboardView from "./views/DashboardView";
 import ProjectOverviewView from "./views/projects/ProjectOverviewView";
 import UsersView from "./views/access/UsersView";
+import { FakeRpcHub, guardRefusal, internalRefusal, unauthorizedLane, type Responder } from "@/test/rpcFake";
 
 // Behaviour pins that each exist because a mutation survived everything
 // else. They are kept together because they share one harness: the real
-// dashboard (or the real app) against a switchable `fetch`, with fake
+// dashboard (or the real app) against a switchable RPC responder, with fake
 // timers where the 30 s poll itself is under test.
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
-}
 
 const PROJECT = { name: "demo", description: "Demo project", default_branch: "main", origin: "manual", created_us: 1_700_000_000_000_000 };
 const MR = { number: 7, repo: "demo", title: "Add feature", body: "body", state: "open", base: "main", head: "work", base_snapshot: "abc", author: "ada", created_at: 1_700_000_000 };
 
-type FetchHandler = (input: RequestInfo | URL) => Promise<Response>;
-let handler: FetchHandler;
-const fetchMock = vi.fn(async (input: RequestInfo | URL) => handler(input));
-const okHandler: FetchHandler = async (input) => {
-  const url = String(input);
-  if (url.endsWith("/api/v1/repos")) return jsonResponse({ repos: [PROJECT] });
-  if (url.includes("/api/v1/prs")) return jsonResponse([MR]);
-  if (url.endsWith("/api/v1/users")) return jsonResponse({ users: [] });
-  return jsonResponse([]);
+let hub: FakeRpcHub;
+const okHandler: Responder = (call) => {
+  switch (call.method) {
+    case "repos.list":
+      return { repos: [PROJECT] };
+    case "prs.list":
+      return [MR];
+    case "users.list":
+      return { users: [] };
+    default:
+      return [];
+  }
 };
-const forbiddenUsers: FetchHandler = async (input) =>
-  String(input).endsWith("/api/v1/users") ? jsonResponse({}, 403) : okHandler(input);
-const count = (suffix: string) =>
-  fetchMock.mock.calls.filter((call) => String(call[0]).endsWith(suffix)).length;
+// The admin-only read as a reader hears it over RPC: the guard's -32005,
+// which the REST twin answered with 403.
+const forbiddenUsers: Responder = (call) => {
+  if (call.method === "users.list") throw guardRefusal(call.method);
+  return okHandler(call);
+};
+const count = (method: string) => hub.count(method);
 
 function makeRouter(): Router {
   return createRouter({ history: createMemoryHistory(), routes: [{ path: "/", component: { render: () => null } }] });
@@ -76,23 +79,22 @@ async function mountApp() {
 
 describe("lane behaviour pins", () => {
   beforeEach(() => {
-    handler = okHandler;
-    fetchMock.mockClear();
+    hub = new FakeRpcHub();
+    setRpcClientFactory(hub.factory);
+    hub.respond = okHandler;
     setActivePinia(createPinia());
     installNoaI18n();
     window.localStorage.setItem("noa.server_base_url", "http://noa.test");
     window.localStorage.setItem("noa.server_token", "test-token");
-    vi.stubGlobal("fetch", fetchMock);
-  });
-  afterEach(() => {
-    vi.unstubAllGlobals();
   });
 
   it("unmounting the app unregisters the 401 hook (a stale store cannot clear a live token)", async () => {
     const wrapper = await mountApp();
     wrapper.unmount();
     setActivePinia(createPinia());
-    handler = async () => jsonResponse({}, 401);
+    hub.respond = (call) => {
+      throw unauthorizedLane(call.method);
+    };
     await expect(gateway.probe()).rejects.toMatchObject({ kind: "unauthorized" });
     expect(window.localStorage.getItem("noa.server_token")).toBe("test-token");
   });
@@ -109,14 +111,14 @@ describe("lane behaviour pins", () => {
   });
 
   it("a 403 on the admin-only read pauses the lane: no re-poll, lane out of the light", async () => {
-    handler = forbiddenUsers;
+    hub.respond = forbiddenUsers;
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const wrapper = await mountDashboard();
-      expect(count("/api/v1/users")).toBe(1);
+      expect(count("users.list")).toBe(1);
       await vi.advanceTimersByTimeAsync(30_000);
       await flushPromises();
-      expect(count("/api/v1/users")).toBe(1);
+      expect(count("users.list")).toBe(1);
       const freshness = useDataFreshness();
       expect(freshness.lanes.value.map((lane) => lane.label)).not.toContain("Users");
       expect(freshness.state.value).not.toBe("stale");
@@ -127,7 +129,7 @@ describe("lane behaviour pins", () => {
   });
 
   it("a 403 on the admin-only read hides its counter", async () => {
-    handler = forbiddenUsers;
+    hub.respond = forbiddenUsers;
     const wrapper = await mountDashboard();
     try {
       expect(wrapper.text()).not.toContain("Users");
@@ -141,7 +143,9 @@ describe("lane behaviour pins", () => {
     try {
       const wrapper = await mountDashboard();
       expect(wrapper.text()).toContain("Add feature");
-      handler = async () => jsonResponse({}, 500);
+      hub.respond = (call) => {
+        throw internalRefusal(call.method);
+      };
       await vi.advanceTimersByTimeAsync(30_000);
       await flushPromises();
       expect(wrapper.text()).toContain("Add feature");
@@ -154,8 +158,10 @@ describe("lane behaviour pins", () => {
   });
 
   it("a merge-request read that never loaded is a hard error even with projects on screen", async () => {
-    handler = async (input) =>
-      String(input).includes("/api/v1/prs") ? jsonResponse({}, 500) : okHandler(input);
+    hub.respond = (call) => {
+      if (call.method === "prs.list") throw internalRefusal(call.method);
+      return okHandler(call);
+    };
     const wrapper = await mountDashboard();
     try {
       // The whole body gives way to the error state (with its retry) — it
@@ -188,7 +194,9 @@ describe("lane behaviour pins", () => {
       await nextTick();
       await flushPromises();
       expect(wrapper.text()).toContain("/git/demo");
-      handler = async () => jsonResponse({}, 500);
+      hub.respond = (call) => {
+        throw internalRefusal(call.method);
+      };
       await vi.advanceTimersByTimeAsync(30_000);
       await flushPromises();
       expect(wrapper.text()).toContain("/git/demo");
@@ -199,7 +207,7 @@ describe("lane behaviour pins", () => {
   });
 
   it("the users page stops asking after a 403", async () => {
-    handler = forbiddenUsers;
+    hub.respond = forbiddenUsers;
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const pageRouter = makeRouter();
@@ -213,10 +221,10 @@ describe("lane behaviour pins", () => {
       });
       const wrapper = mount(Host, { global: { plugins: [createPinia(), pageRouter] } });
       await flushPromises();
-      expect(count("/api/v1/users")).toBe(1);
+      expect(count("users.list")).toBe(1);
       await vi.advanceTimersByTimeAsync(30_000);
       await flushPromises();
-      expect(count("/api/v1/users")).toBe(1);
+      expect(count("users.list")).toBe(1);
       wrapper.unmount();
     } finally {
       vi.useRealTimers();

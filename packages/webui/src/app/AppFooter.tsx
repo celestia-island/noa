@@ -63,7 +63,7 @@ export const AppFooter = defineComponent({
             version={__APP_VERSION__}
             connectionStatus={session.state}
             latencyMs={session.latencyMs ?? undefined}
-            transportTier="http"
+            transportTier={session.transportTier}
             extraDetails={[
               {
                 key: "server",
