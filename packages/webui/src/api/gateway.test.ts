@@ -3,7 +3,6 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { RpcError } from "@celestia-island/plana-rpc-client";
 
 import {
-  classifyFailure,
   createRpcGateway,
   gateway,
   setRpcClientFactory,
@@ -66,7 +65,8 @@ describe("rpc gateway adapter", () => {
     await rpc.me();
     await rpc.getSnapshot({ id: "noa_snap1" });
     // The root listing carries no path member at all (the server reads an
-    // absent member as None; an empty string would be a different request).
+    // absent member and an empty string alike as the root, so the member is
+    // pruned rather than sent empty).
     await rpc.listTree({ hash: "tree-1" });
     await rpc.listTree({ hash: "tree-1", path: "" });
     await rpc.listTree({ hash: "tree-1", path: "src" });

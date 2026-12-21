@@ -10,11 +10,20 @@ import App from "./App";
 import { setRpcClientFactory } from "./api/gateway";
 import { installNoaI18n } from "./i18n";
 import { router } from "./router";
+import { useSessionStore } from "./stores/session";
 import SnapshotDetailView from "./views/browse/SnapshotDetailView";
 import SnapshotsView from "./views/browse/SnapshotsView";
 import MergeRequestDetailView from "./views/merge/MergeRequestDetailView";
 import { MAX_TEXT_BYTES, decodeBlobText } from "./views/browse/blobText";
-import { FakeRpcHub, canned, guardRefusal, type RecordedCall, type Responder } from "@/test/rpcFake";
+import {
+  FakeRpcHub,
+  canned,
+  guardRefusal,
+  internalRefusal,
+  statusRefusal,
+  type RecordedCall,
+  type Responder,
+} from "@/test/rpcFake";
 
 // Slice 3b's four surfaces, on the real views over the recording RPC fake:
 //
@@ -253,6 +262,73 @@ describe("merge request sections", () => {
     }
   });
 
+  it("a deleted path adopts no read still in flight for an earlier file", async () => {
+    // The reader opens a file whose blob read is slow, then a deleted path:
+    // the late body belongs to a file the reader left, and must not land
+    // under the deleted path's title.
+    const immediate = hub.respond;
+    let release!: (value: unknown) => void;
+    hub.respond = (call) =>
+      call.method === "blob.get"
+        ? new Promise((resolve) => {
+            release = resolve;
+          })
+        : immediate(call);
+    const { wrapper } = await mountPage(MergeRequestDetailView, "/merge-requests/7?tab=changes");
+    try {
+      const row = (name: string) => wrapper.findAll("button").find((button) => button.text() === name)!;
+      await row("src/a.ts").trigger("click");
+      await settle(3);
+      // The walk reached the blob read, which the fake is holding.
+      expect(release).toBeTruthy();
+      expect(document.body.textContent).toContain("Loading…");
+      await row("old.txt").trigger("click");
+      await settle();
+      expect(document.body.textContent).toContain("Removed in this change.");
+      release(BLOB);
+      await settle(3);
+      expect(document.body.textContent).toContain("Removed in this change.");
+      expect(document.body.textContent).not.toContain(FILE_TEXT);
+      expect(document.querySelector(".noa-file-view")).toBeNull();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("registers no section strip while the request is missing", async () => {
+    hub.respond = (call) => {
+      if (call.method === "prs.get") throw statusRefusal(404, "PR not found: #9")("prs.get");
+      return mrResponder()(call);
+    };
+    const { wrapper } = await mountPage(MergeRequestDetailView, "/merge-requests/9");
+    try {
+      // The page rendered its not-found state, and the footer zone stayed
+      // empty: a missing request has no sections to switch between, so a
+      // dead switcher would be a lie.
+      expect(wrapper.text()).toContain("Not found");
+      expect(wrapper.find(".test-footer").text()).toBe("");
+      expect(wrapper.findAll(".test-footer [role=tab]")).toHaveLength(0);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("a failed commits read is an error, not an empty verdict", async () => {
+    hub.respond = (call) => {
+      if (call.method === "snapshots.list") throw internalRefusal("snapshots.list");
+      return mrResponder()(call);
+    };
+    const { wrapper } = await mountPage(MergeRequestDetailView, "/merge-requests/7?tab=commits");
+    try {
+      const text = wrapper.text();
+      expect(text).toContain("Server error");
+      expect(text).not.toContain("No commits distinguish this branch from its base.");
+      expect(wrapper.findAll("button").some((button) => button.text() === "Retry")).toBe(true);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it("a merged request is honest about comparing its merge snapshot", async () => {
     hub.respond = (call) => (call.method === "prs.get" ? MERGED_MR : mrResponder("merge-snapshot")(call));
     const { wrapper } = await mountPage(MergeRequestDetailView, "/merge-requests/7?tab=changes");
@@ -324,6 +400,44 @@ describe("snapshot browser", () => {
       wrapper.unmount();
     }
   });
+
+  it("a slow deeper listing never lands over the root the reader returned to", async () => {
+    // Descend into `src` (slow), jump back to the root crumb (fast), then
+    // the `src` answer arrives: the rows must stay the root's.
+    const immediate = hub.respond;
+    let release!: (value: unknown) => void;
+    hub.respond = (call) =>
+      call.method === "tree.list" && (call.params as { path?: string }).path === "src"
+        ? new Promise((resolve) => {
+            release = resolve;
+          })
+        : immediate(call);
+    const { wrapper } = await mountPage(SnapshotDetailView, "/snapshots/noa_snap1");
+    try {
+      const button = (label: string) =>
+        wrapper.findAll("button").find((candidate) => candidate.text() === label)!;
+      await button("src").trigger("click");
+      await settle();
+      expect(release).toBeTruthy();
+      await button("Repository root").trigger("click");
+      await settle();
+      expect(wrapper.text()).toContain("README.md");
+      release({
+        path: "src",
+        entries: [{ name: "a.ts", kind: "blob", id: "blob-a", path: "src/a.ts" }],
+      });
+      await settle(3);
+      expect(wrapper.text()).toContain("README.md");
+      expect(wrapper.text()).not.toContain("a.ts");
+      expect(hub.calls("tree.list").map((call) => call.params)).toEqual([
+        { hash: "tree-1" },
+        { hash: "tree-1", path: "src" },
+        { hash: "tree-1" },
+      ]);
+    } finally {
+      wrapper.unmount();
+    }
+  });
 });
 
 describe("blob text decoding", () => {
@@ -343,6 +457,16 @@ describe("blob text decoding", () => {
     expect(
       decodeBlobText({ hash: "h", encoding: "base64", content: btoa(big), size: big.length }),
     ).toEqual({ kind: "unavailable" });
+    // A LYING size cannot smuggle it past the cap: the decoded length is
+    // the backstop's own check.
+    expect(
+      decodeBlobText({ hash: "h", encoding: "base64", content: btoa(big), size: 1 }),
+    ).toEqual({ kind: "unavailable" });
+    // BOM-less UTF-16LE (`hi`) is valid UTF-8 -- into NUL-laden mojibake.
+    // A NUL byte in the decoded text is binary, not text.
+    expect(
+      decodeBlobText({ hash: "h", encoding: "base64", content: btoa("h\0i\0"), size: 4 }),
+    ).toEqual({ kind: "unavailable" });
   });
 });
 
@@ -358,23 +482,24 @@ describe("identity", () => {
     setRpcClientFactory(hub.factory);
   });
 
+  const appBase = canned({
+    "system.health": { status: "ok" },
+    "repos.list": { repos: [] },
+    "prs.list": [],
+    "snapshots.list": [],
+    "users.list": { users: [] },
+    "mirror.jobs.list": [],
+    "workspaces.list": [],
+  }, []);
+
+  /** The `me` lane: an identity, or the server's refusal of it. */
+  function identityOrRefusal(identity: unknown): unknown {
+    if (identity === null) throw guardRefusal("me");
+    return identity;
+  }
+
   function appResponder(identity: unknown): Responder {
-    const base = canned({
-      "system.health": { status: "ok" },
-      "repos.list": { repos: [] },
-      "prs.list": [],
-      "snapshots.list": [],
-      "users.list": { users: [] },
-      "mirror.jobs.list": [],
-      "workspaces.list": [],
-    }, []);
-    return (call) => {
-      if (call.method === "me") {
-        if (identity === null) throw guardRefusal("me");
-        return identity;
-      }
-      return base(call);
-    };
+    return (call) => (call.method === "me" ? identityOrRefusal(identity) : appBase(call));
   }
 
   async function mountApp(path: string) {
@@ -427,6 +552,31 @@ describe("identity", () => {
     hub.respond = appResponder(null);
     const wrapper = await mountApp("/");
     try {
+      expect(wrapper.find(".noa-identity").exists()).toBe(false);
+      const rows = sidebarRows(wrapper);
+      expect(rows.some((row) => row.includes("Users"))).toBe(true);
+      expect(rows.some((row) => row.includes("Roles"))).toBe(true);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("drops the previous identity on a credential switch whose me() refuses", async () => {
+    let identity: unknown = { name: "robin", role: "reader" };
+    hub.respond = (call) => (call.method === "me" ? identityOrRefusal(identity) : appBase(call));
+    const wrapper = await mountApp("/");
+    try {
+      expect(wrapper.find(".noa-identity").text()).toContain("robin");
+      expect(sidebarRows(wrapper).some((row) => row.includes("Users"))).toBe(false);
+      // Settings → Apply with another server whose `me` refuses: the header
+      // must not keep wearing robin, and the admin rows come back -- an
+      // unknown identity hides nothing (the server still enforces the role).
+      identity = null;
+      expect(await useSessionStore().connect("http://other.test", "bob-token")).toBe(true);
+      await flushPromises();
+      await nextTick();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      await flushPromises();
       expect(wrapper.find(".noa-identity").exists()).toBe(false);
       const rows = sidebarRows(wrapper);
       expect(rows.some((row) => row.includes("Users"))).toBe(true);

@@ -6,6 +6,8 @@
 // ancestor is a jump back). A file row opens the shared viewer dialog; its
 // blob id comes straight from the listing, so reading a file is exactly one
 // `blob.get` -- the tree walk happened in the listing already.
+// A listing the reader has already left (a deeper directory answering after
+// the root crumb) lands nowhere: `useAsyncData` keeps only the newest read.
 
 import { Fragment, computed, defineComponent, ref, watch } from "vue";
 import { useRoute } from "vue-router";

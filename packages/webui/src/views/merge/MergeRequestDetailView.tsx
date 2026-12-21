@@ -3,8 +3,9 @@
 // The section strip is this page's SUBJECT SWITCHER, so it lives in the
 // shell footer's centre band (useActionBar().setFooterCenter) — never as a
 // strip above the content it re-renders — and the chosen section is carried
-// in the route query (`?tab=commits`): a deep link lands on the same
-// section and back/forward moves between them.
+// in the route query (`?tab=commits`): a deep link lands on the same section.
+// Switching REPLACES the entry (the console's convention, like every other
+// tab query), so Back leaves the page rather than walking the sections.
 //
 //   overview — the request's own record: description + facts rail,
 //   commits  — the DERIVED commit list: the server has no per-workspace
@@ -126,16 +127,26 @@ export default defineComponent({
       void router.replace({ query });
     }
 
-    bar.setFooterCenter(() => [
-      <HkAdaptiveTabs
-        key="mr-tabs"
-        modelValue={activeTab.value}
-        tabs={tabItems.value}
-        ariaLabel={t("mr.detail.tabsAria")}
-        placement="top-center"
-        onUpdate:modelValue={(value: string) => setTab(normalizeTab(value))}
-      />,
-    ]);
+    // The strip switches between a RECORD's sections: it registers once the
+    // request is on screen and clears when it is gone (a 404 or a still-
+    // loading request has no sections, and the zone stays empty rather than
+    // carrying a dead switcher).
+    watch(mergeRequest, (record, before) => {
+      if (record && !before) {
+        bar.setFooterCenter(() => [
+          <HkAdaptiveTabs
+            key="mr-tabs"
+            modelValue={activeTab.value}
+            tabs={tabItems.value}
+            ariaLabel={t("mr.detail.tabsAria")}
+            placement="top-center"
+            onUpdate:modelValue={(value: string) => setTab(normalizeTab(value))}
+          />,
+        ]);
+      } else if (!record && before) {
+        bar.clearFooterCenter();
+      }
+    }, { immediate: true });
 
     // The COMMITS section is derived, not invented: the branch's own
     // snapshots are the merge request's commits. One read, filtered
@@ -327,6 +338,10 @@ export default defineComponent({
         <HkCard title={t("mr.detail.tab.commits")}>
           {snapshots.loading.value && snapshots.data.value === null ? (
             <p class="noa-muted">{t("common.loading")}</p>
+          ) : snapshots.error.value ? (
+            // A failed read is a failure, not a verdict: the empty copy
+            // would claim the branch has no commits.
+            <PageState error={snapshots.error.value} onRetry={() => void snapshots.reload()} />
           ) : commits.value.length > 0 ? (
             <HkTable
               columns={commitColumns.value}

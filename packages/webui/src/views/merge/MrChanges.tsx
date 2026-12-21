@@ -115,10 +115,14 @@ export const MrChanges = defineComponent({
     const viewerPath = ref("");
     const viewerState = ref<FileViewerState>({ kind: "loading" });
     const viewerFile = ref<ChangesRow | null>(null);
-    /** Bumped per open: a slow read must not overwrite a newer file's body. */
+    /** Bumped per open, BEFORE anything is written: a slow read must not
+     *  overwrite a newer file's body -- and a deleted path, which reads
+     *  nothing, must still bump it, so an earlier read in flight is already
+     *  stale when it lands. */
     let viewerSeq = 0;
 
     async function openFile(file: ChangesRow): Promise<void> {
+      const seq = ++viewerSeq;
       viewerFile.value = file;
       viewerPath.value = file.path;
       viewerOpen.value = true;
@@ -127,7 +131,6 @@ export const MrChanges = defineComponent({
         viewerState.value = { kind: "deleted" };
         return;
       }
-      const seq = ++viewerSeq;
       viewerState.value = { kind: "loading" };
       const head = diff.data.value?.head;
       try {

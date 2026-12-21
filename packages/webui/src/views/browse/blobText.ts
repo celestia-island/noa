@@ -3,10 +3,12 @@
 // the same way.
 //
 // A blob is arbitrary bytes. The viewer only shows TEXT, and only a readable
-// amount of it: above the cap, or with bytes that are not valid UTF-8, the
-// answer is the same "binary or too large" copy instead of a wall of decoded
-// noise. The server has its own transport cap on `blob.get`; this one is the
-// PAGE's, so the console never depends on a server constant to stay usable.
+// amount of it: above the cap, with bytes that are not valid UTF-8, or with
+// a NUL byte in the decoded text (a BOM-less UTF-16 file decodes as valid
+// UTF-8 into NUL-laden mojibake), the answer is the same "binary or too
+// large" copy instead of a wall of decoded noise. The server has its own
+// transport cap on `blob.get`; this one is the PAGE's, so the console never
+// depends on a server constant to stay usable.
 
 import type { BlobGetResult } from "@/bindings";
 
@@ -35,7 +37,11 @@ export function decodeBlobText(blob: BlobGetResult): DecodedBlob {
   for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
   try {
     const decoder = new TextDecoder("utf-8", { fatal: true });
-    return { kind: "text", text: decoder.decode(bytes) };
+    const text = decoder.decode(bytes);
+    // Valid UTF-8 is not enough: a BOM-less UTF-16 file passes the fatal
+    // decode and reads as a NUL between every character.
+    if (text.includes("\0")) return { kind: "unavailable" };
+    return { kind: "text", text };
   } catch {
     return { kind: "unavailable" };
   }

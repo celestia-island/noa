@@ -80,6 +80,12 @@ export const useSessionStore = defineStore("session", {
       const previous = { base: serverBaseUrl(), token: serverToken() };
       setServerConfig(base.trim(), token.trim());
       this.serverUrl = serverBaseUrl();
+      // A new credential is a new identity: the header must not keep wearing
+      // the previous server's `me` while this pair is probed, and a server
+      // that refuses or cannot answer `me` keeps none -- an unknown identity
+      // hides no admin row (see navGroupsFor). The restore branch below
+      // re-probes, and that `connected` edge re-reads the restored identity.
+      this.identity = null;
       // A new credential is a new client: the old socket authenticated as the
       // previous token, and a new address is not even its server.
       gateway.rebind(this.serverUrl);
