@@ -21,6 +21,12 @@ export interface NavItem {
   labelKey: string;
   icon: Component;
   route: string;
+  /** The server's guard admits ONE role here (the users/roles reads answer
+   *  403 to every other role), so the row is hidden for a known non-admin.
+   *  While the identity is unknown nothing is hidden: the row must not
+   *  disappear before `me` has answered (and a server that never answers it
+   *  keeps today's menu). */
+  adminOnly?: boolean;
 }
 
 export interface NavGroup {
@@ -34,6 +40,7 @@ export interface NavGroup {
 const dashboardIcon = iconByName("LayoutDashboard");
 const activityIcon = iconByName("Activity");
 const projectsIcon = iconByName("FolderOpen");
+const snapshotsIcon = iconByName("History");
 const searchIcon = iconByName("Search");
 const mergeRequestsIcon = iconByName("Network");
 const reviewsIcon = iconByName("Shield");
@@ -58,6 +65,7 @@ export const NAV_GROUPS: NavGroup[] = [
     labelKey: "nav.group.code",
     items: [
       { key: "projects", labelKey: "nav.projects", icon: projectsIcon, route: "/projects" },
+      { key: "snapshots", labelKey: "nav.snapshots", icon: snapshotsIcon, route: "/snapshots" },
       { key: "search", labelKey: "nav.search", icon: searchIcon, route: "/search" },
     ],
   },
@@ -88,8 +96,10 @@ export const NAV_GROUPS: NavGroup[] = [
     id: "access",
     labelKey: "nav.group.access",
     items: [
-      { key: "users", labelKey: "nav.users", icon: usersIcon, route: "/users" },
-      { key: "roles", labelKey: "nav.roles", icon: rolesIcon, route: "/roles" },
+      // Both reads are admin-only on the server (`Capability::Admin`):
+      // the rows are hidden for a known non-admin identity.
+      { key: "users", labelKey: "nav.users", icon: usersIcon, route: "/users", adminOnly: true },
+      { key: "roles", labelKey: "nav.roles", icon: rolesIcon, route: "/roles", adminOnly: true },
     ],
   },
   {
@@ -100,6 +110,18 @@ export const NAV_GROUPS: NavGroup[] = [
     ],
   },
 ];
+
+/** The groups this identity may see. `null` means NOT KNOWN YET: nothing
+ *  is hidden until `me` answers, so the menu never flickers rows away on
+ *  boot and a server that never answers `me` keeps today's menu. A group
+ *  left with no visible row is dropped with its rows. */
+export function navGroupsFor(identityRole: string | null): NavGroup[] {
+  if (identityRole === null || identityRole === "admin") return NAV_GROUPS;
+  return NAV_GROUPS.map((group) => ({
+    ...group,
+    items: group.items.filter((item) => item.adminOnly !== true),
+  })).filter((group) => group.items.length > 0);
+}
 
 export interface RouteMeta {
   /** i18n key for the page title shown in the header and document title. */
@@ -116,6 +138,8 @@ export const ROUTE_META: Record<string, RouteMeta> = {
   activity: { titleKey: "activity.title", navKey: "activity" },
   projects: { titleKey: "projects.title", navKey: "projects" },
   project: { titleKey: "project.tab.overview", navKey: "projects" },
+  snapshots: { titleKey: "snapshots.title", navKey: "snapshots" },
+  snapshot: { titleKey: "snapshots.detailTitle", navKey: "snapshots" },
   projectMergeRequests: { titleKey: "mr.title", navKey: "merge-requests" },
   projectMergeRequest: { titleKey: "mr.title", navKey: "merge-requests" },
   projectRuns: { titleKey: "runs.title", navKey: "runs" },

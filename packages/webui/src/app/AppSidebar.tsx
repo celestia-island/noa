@@ -5,6 +5,7 @@ import { HkMenu, HkSidebar, type HkMenuItem } from "@celestia-island/hikari";
 
 import { useT } from "@/i18n";
 import { useProjectsStore } from "@/stores/projects";
+import { useSessionStore } from "@/stores/session";
 
 import {
   NAV_GROUPS,
@@ -12,6 +13,7 @@ import {
   PROJECT_TAB_BY_ROUTE,
   ROUTE_META,
   activeNavKey,
+  navGroupsFor,
 } from "./navigation";
 
 /**
@@ -45,6 +47,7 @@ export const AppSidebar = defineComponent({
     const router = useRouter();
     const { t } = useT();
     const projects = useProjectsStore();
+    const session = useSessionStore();
 
     const projectName = computed(() => {
       const fromRoute = route.params["project"];
@@ -64,7 +67,10 @@ export const AppSidebar = defineComponent({
     // collapsible group grammar (expanded by default, fold remembered per
     // sidebar generation).
     const items = computed<HkMenuItem[]>(() => {
-      const groups: HkMenuItem[] = NAV_GROUPS.map((group) => ({
+      // The identity gates the admin-only rows (users / roles): a known
+      // non-admin does not see a page the server would 403, and an unknown
+      // identity hides nothing (see navGroupsFor).
+      const groups: HkMenuItem[] = navGroupsFor(session.identity?.role ?? null).map((group) => ({
         key: `group:${group.id}`,
         label: t(group.labelKey),
         children: group.items.map((item) => ({
