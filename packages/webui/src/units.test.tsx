@@ -4,10 +4,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { gateway, setRpcClientFactory } from "./api/gateway";
 import { GatewayError } from "./api/types";
+import { useAsyncData } from "./composables/useAsyncData";
 import { PageState } from "./components/PageState";
 import { interpolate, normalizeLocale, useRelativeTime } from "./i18n";
 import { useSessionStore } from "./stores/session";
-import { FakeRpcHub, sequenced, unauthorizedLane } from "@/test/rpcFake";
+import { navGroupsFor } from "./app/navigation";
+import { FakeRpcHub, guardRefusal, sequenced, unauthorizedLane } from "@/test/rpcFake";
 
 // Unit pins for the seams the views rely on. Each one exists because a
 // mutation survived the page tests: a probe here goes red on exactly the
@@ -190,6 +192,68 @@ describe("session connect flow", () => {
     expect(session.state).toBe("idle");
     expect(session.configured).toBe(false);
     expect(window.localStorage.getItem("noa.server_token")).toBeNull();
+  });
+
+  it("drops the previous identity on a credential switch", async () => {
+    let identity: unknown = { name: "alice", role: "admin" };
+    hub.respond = (call) => {
+      if (call.method === "me") {
+        if (identity === null) throw guardRefusal("me");
+        return identity;
+      }
+      return HEALTH;
+    };
+    const session = useSessionStore();
+    expect(await session.connect("http://noa.test", "alice")).toBe(true);
+    await session.loadIdentity();
+    expect(session.identity).toEqual({ name: "alice", role: "admin" });
+    // Another server, another token: the identity the previous credential
+    // earned is gone at once, before the new `me` even answers.
+    identity = null;
+    expect(await session.connect("http://other.test", "bob")).toBe(true);
+    expect(session.identity).toBeNull();
+    // A refused `me` leaves it gone -- and an unknown identity hides no
+    // admin row (the server still enforces the role).
+    await session.loadIdentity();
+    expect(session.identity).toBeNull();
+    expect(navGroupsFor(session.identity?.role ?? null).some((group) => group.id === "access")).toBe(true);
+  });
+});
+
+describe("useAsyncData", () => {
+  it("lets only the newest read write; a superseded one clears no flag", async () => {
+    const pending: Array<{ resolve: (value: string) => void; reject: (error: unknown) => void }> = [];
+    const lane = useAsyncData(
+      () => new Promise<string>((resolve, reject) => { pending.push({ resolve, reject }); }),
+      { immediate: false },
+    );
+    const first = lane.reload();
+    const second = lane.reload();
+    expect(lane.loading.value).toBe(true);
+    // The first read answers while the second is still in flight: it owns
+    // neither the data nor the loading flag.
+    pending[0]!.resolve("old");
+    await first;
+    expect(lane.data.value).toBeNull();
+    expect(lane.loading.value).toBe(true);
+    expect(lane.settled.value).toBe(false);
+    pending[1]!.resolve("new");
+    await second;
+    expect(lane.data.value).toBe("new");
+    expect(lane.loading.value).toBe(false);
+    expect(lane.settled.value).toBe(true);
+    // A superseded FAILURE writes no error either.
+    const third = lane.reload();
+    const fourth = lane.reload();
+    pending[2]!.reject(new Error("late"));
+    await third;
+    expect(lane.error.value).toBeNull();
+    expect(lane.data.value).toBe("new");
+    expect(lane.loading.value).toBe(true);
+    pending[3]!.resolve("newer");
+    await fourth;
+    expect(lane.data.value).toBe("newer");
+    expect(lane.loading.value).toBe(false);
   });
 });
 

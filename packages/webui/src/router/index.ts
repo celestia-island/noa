@@ -17,6 +17,10 @@ const routes: RouteRecordRaw[] = [
   { path: "/projects/:project/merge-requests/:number", name: "projectMergeRequest", component: () => import("@/views/merge/MergeRequestDetailView") },
   { path: "/projects/:project/runs", name: "projectRuns", component: () => import("@/views/runs/RunsView") },
 
+  // The snapshot browser: the list, then one snapshot's facts and its tree.
+  { path: "/snapshots", name: "snapshots", component: () => import("@/views/browse/SnapshotsView") },
+  { path: "/snapshots/:id", name: "snapshot", component: () => import("@/views/browse/SnapshotDetailView") },
+
   { path: "/merge-requests", name: "mergeRequests", component: () => import("@/views/merge/MergeRequestsView") },
   { path: "/merge-requests/:number", name: "mergeRequest", component: () => import("@/views/merge/MergeRequestDetailView") },
   { path: "/reviews", name: "reviews", component: () => import("@/views/merge/ReviewsView") },
@@ -34,7 +38,6 @@ const routes: RouteRecordRaw[] = [
   { path: "/prs", redirect: "/merge-requests" },
   { path: "/prs/:number", redirect: (to) => `/merge-requests/${String(to.params["number"])}` },
   { path: "/workspaces", redirect: "/activity" },
-  { path: "/snapshots", redirect: "/activity" },
 
   { path: "/:pathMatch(.*)*", name: "notFound", component: () => import("@/views/NotFoundView") },
 ];

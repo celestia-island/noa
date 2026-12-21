@@ -4,9 +4,9 @@
 // a ts-rs export (`#[ts(export)]` in src/, written by `cargo test` into
 // packages/webui/src/bindings/, CI-red when stale). This module only gives the console its
 // own nouns — the UI says "project" and "merge request" where the wire says
-// "repo" and "pr" — and keeps the two console-only types the server does
-// not (yet) export: the error class and the tree node (the files page lands
-// with its endpoint).
+// "repo" and "pr" — and keeps the one console-only type the server does
+// not export: the error class. (The tree is not among them: the browser
+// reads the generated `TreeEntryWire` / `TreeListResult` directly.)
 
 import type { PrMetadata, PrRecord, RepoEntry, RunRecord, Snapshot, UserRecord, Workspace } from "@/bindings";
 
@@ -24,17 +24,6 @@ export type SnapshotRecord = Snapshot;
 
 /** `workspace::Workspace` — one per-agent working copy. */
 export type WorkspaceRecord = Workspace;
-
-/** A registry tree node (`handlers::get_tree`). Not yet generated: the tree
- *  endpoint has no typed export; the files page adds both together. */
-export interface TreeRecord {
-  path: string;
-  hash: string;
-  mode: string;
-  /** `file` | `dir` | `symlink`. */
-  kind: string;
-  size: number;
-}
 
 export type ErrorKind = "unauthorized" | "forbidden" | "notFound" | "network" | "server" | "unknown";
 

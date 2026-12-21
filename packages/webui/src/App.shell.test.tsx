@@ -40,6 +40,8 @@ describe("console shell (real router)", () => {
     setRpcClientFactory(hub.factory);
     hub.respond = canned({
       "system.health": { status: "ok" },
+      // The identity read every boot makes; an admin keeps the Access rows.
+      "me": { name: "ada", role: "admin" },
       "repos.list": { repos: PROJECTS },
       "prs.list": [],
       "snapshots.list": [],

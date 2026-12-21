@@ -12,6 +12,7 @@ import {
 
 import { NOA_LANGUAGE_OPTIONS, setNoaLocale, useLocale, useT } from "@/i18n";
 import { useProjectsStore } from "@/stores/projects";
+import { useSessionStore } from "@/stores/session";
 
 /**
  * The console's top bar, in the family's three-wing anatomy:
@@ -45,6 +46,7 @@ export const AppHeader = defineComponent({
     const route = useRoute();
     const router = useRouter();
     const projects = useProjectsStore();
+    const session = useSessionStore();
     const { t } = useT();
     const locale = useLocale();
     // The same size ladder every page action rides: a hard-coded 28 next to a
@@ -67,6 +69,21 @@ export const AppHeader = defineComponent({
       void router.push(value ? `/projects/${value}` : "/projects");
     }
 
+    // The account area has no menu to open (the server authenticates with a
+    // bearer token, not a login session), so the identity the connection
+    // resolved to is a muted LABEL: name + role, with the full sentence in
+    // `title`. A server that never answers `me` renders nothing here rather
+    // than a placeholder.
+    const identityLabel = computed(() => {
+      const identity = session.identity;
+      if (!identity) return null;
+      const role = t("users.role." + identity.role);
+      return {
+        text: t("header.identity", { name: identity.name, role }),
+        title: t("header.identityTitle", { name: identity.name, role }),
+      };
+    });
+
     return () => (
       <HkAdminHeader
         compact={props.compact}
@@ -81,6 +98,17 @@ export const AppHeader = defineComponent({
             currentLocale={locale.value}
             onSelect={(code: string) => setNoaLocale(code)}
           />,
+          ...(identityLabel.value !== null
+            ? [
+                <span
+                  key="identity"
+                  class="noa-identity noa-muted"
+                  title={identityLabel.value.title}
+                >
+                  {identityLabel.value.text}
+                </span>,
+              ]
+            : []),
           <HkIconButton
             key="settings"
             icon="Settings"

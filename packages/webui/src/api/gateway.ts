@@ -19,13 +19,21 @@ import {
 } from "@celestia-island/plana-rpc-client";
 
 import type {
+  BlobGetParams,
+  BlobGetResult,
   CreatePrBody,
+  DiffPrParams,
+  DiffPrResult,
   ListPrsParams,
+  MeResult,
   MergePrParams,
   PrNumberParams,
   RegisterRepoBody,
   RepoNameParams,
   RunsListParams,
+  SnapshotGetParams,
+  TreeListParams,
+  TreeListResult,
 } from "@/bindings";
 
 import {
@@ -76,6 +84,9 @@ export interface MirrorJobRecord {
 export interface NoaGateway {
   /** Cheap authenticated call used as the connection probe. */
   probe(): Promise<void>;
+  /** The identity the connection resolved to: a name and a role, never a
+   *  credential echo (`MeResult` is the whole contract). */
+  me(): Promise<MeResult>;
   listProjects(): Promise<ProjectRecord[]>;
   getProject(name: string): Promise<ProjectRecord>;
   registerProject(input: RegisterProjectInput): Promise<ProjectRecord>;
@@ -84,6 +95,18 @@ export interface NoaGateway {
   createMergeRequest(input: CreateMergeRequestInput): Promise<MergeRequestRecord>;
   mergeMergeRequest(number: number, squash: boolean): Promise<MergeRequestRecord>;
   closeMergeRequest(number: number): Promise<MergeRequestRecord>;
+  /** One snapshot record by id (`snapshots.get`) -- the typed lookup the
+   *  browse tree needs to resolve a snapshot's tree hash. */
+  getSnapshot(params: SnapshotGetParams): Promise<SnapshotRecord>;
+  /** One name-sorted directory level of a tree (`tree.list`), optionally
+   *  after walking a path; every segment must resolve to a tree entry. */
+  listTree(params: TreeListParams): Promise<TreeListResult>;
+  /** One blob's raw bytes base64-encoded (`blob.get`). The server refuses a
+   *  blob over its own cap; the console applies its text cap on top. */
+  getBlob(params: BlobGetParams): Promise<BlobGetResult>;
+  /** The changed files of a pull request (`diff.pr`): the pair that was
+   *  actually compared, named by `source`, never a guessed one. */
+  diffPr(params: DiffPrParams): Promise<DiffPrResult>;
   listSnapshots(): Promise<SnapshotRecord[]>;
   listWorkspaces(): Promise<WorkspaceRecord[]>;
   listUsers(): Promise<UserRecord[]>;
@@ -409,6 +432,7 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
     probe: async () => {
       await invoke<unknown>("system.health", {});
     },
+    me: () => invoke<MeResult>("me", {}),
     listProjects: async () => envelope<ProjectRecord>(await invoke<unknown>("repos.list", {}), "repos"),
     getProject: (name) => invoke<ProjectRecord>("repos.get", { name } satisfies RepoNameParams),
     registerProject: (input) =>
@@ -427,6 +451,13 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
     mergeMergeRequest: (number, squash) =>
       invoke<MergeRequestRecord>("prs.merge", { number, squash } satisfies MergePrParams),
     closeMergeRequest: (number) => invoke<MergeRequestRecord>("prs.close", { number } satisfies PrNumberParams),
+    getSnapshot: (params) => invoke<SnapshotRecord>("snapshots.get", params satisfies SnapshotGetParams),
+    // An absent or empty path lists the root: the server reads a missing
+    // member as None, and prune keeps "" out of the request instead.
+    listTree: (params) =>
+      invoke<TreeListResult>("tree.list", prune({ hash: params.hash, path: params.path } satisfies TreeListParams)),
+    getBlob: (params) => invoke<BlobGetResult>("blob.get", params satisfies BlobGetParams),
+    diffPr: (params) => invoke<DiffPrResult>("diff.pr", params satisfies DiffPrParams),
     listSnapshots: () => invoke<SnapshotRecord[]>("snapshots.list", {}),
     listWorkspaces: () => invoke<WorkspaceRecord[]>("workspaces.list", {}),
     listUsers: async () => envelope<UserRecord>(await invoke<unknown>("users.list", {}), "users"),

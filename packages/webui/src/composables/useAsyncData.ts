@@ -43,20 +43,33 @@ export function useAsyncData<T>(loader: () => Promise<T>, options: AsyncDataOpti
   const loading = ref(false);
   const error = shallowRef<GatewayError | null>(null);
   const settled = ref(false);
+  /** Bumped per reload: only the NEWEST read may write. A loader the
+   *  reader has already moved past (a deeper directory answering after the
+   *  root crumb) must not land over the answer that replaced it, nor clear
+   *  the flag that belongs to the read still in flight. */
+  let seq = 0;
 
   const paused = () => (typeof options.pause === "function" ? options.pause() : (options.pause?.value ?? false));
 
   async function reload(): Promise<void> {
     if (paused() && settled.value) return;
+    const mine = ++seq;
     loading.value = true;
     error.value = null;
     try {
-      data.value = await loader();
+      const next = await loader();
+      if (mine !== seq) return;
+      data.value = next;
     } catch (caught) {
+      if (mine !== seq) return;
       error.value = toGatewayError(caught);
     } finally {
-      loading.value = false;
-      settled.value = true;
+      // A superseded read owns neither flag: `loading` is the newer read's
+      // verdict to give, and the lane has not settled until THAT one lands.
+      if (mine === seq) {
+        loading.value = false;
+        settled.value = true;
+      }
     }
   }
 

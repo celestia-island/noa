@@ -21,8 +21,19 @@ import {
   withUnauthorizedSuppressed,
 } from "@/api/gateway";
 import { GatewayError, type ErrorKind } from "@/api/types";
+import type { MeResult } from "@/bindings";
 
 export type ConnectionState = "idle" | "connecting" | "connected" | "reconnecting" | "disconnected";
+
+/** The three global roles the server grants (`MeResult.role`). `me` types
+ *  the field as a plain string because the wire contract is a string; this
+ *  console narrows it, and an unknown role is never adopted. */
+export type IdentityRole = "admin" | "operator" | "reader";
+
+export interface SessionIdentity {
+  name: string;
+  role: IdentityRole;
+}
 
 interface SessionState {
   state: ConnectionState;
@@ -35,6 +46,10 @@ interface SessionState {
   /** The live client's transport tier (`ws` / `sse` / `poll`), as the
    *  footer's pill names it. */
   transportTier: string;
+  /** Who this credential is on the server (`me`), or null while the
+   *  identity is unknown -- a server that refuses or does not answer `me`
+   *  leaves the header without one and the navigation ungated. */
+  identity: SessionIdentity | null;
 }
 
 export const useSessionStore = defineStore("session", {
@@ -47,6 +62,7 @@ export const useSessionStore = defineStore("session", {
     lastOkAt: 0,
     latencyMs: null,
     transportTier: "ws",
+    identity: null,
   }),
   getters: {
     connected: (state) => state.state === "connected",
@@ -64,6 +80,12 @@ export const useSessionStore = defineStore("session", {
       const previous = { base: serverBaseUrl(), token: serverToken() };
       setServerConfig(base.trim(), token.trim());
       this.serverUrl = serverBaseUrl();
+      // A new credential is a new identity: the header must not keep wearing
+      // the previous server's `me` while this pair is probed, and a server
+      // that refuses or cannot answer `me` keeps none -- an unknown identity
+      // hides no admin row (see navGroupsFor). The restore branch below
+      // re-probes, and that `connected` edge re-reads the restored identity.
+      this.identity = null;
       // A new credential is a new client: the old socket authenticated as the
       // previous token, and a new address is not even its server.
       gateway.rebind(this.serverUrl);
@@ -137,8 +159,28 @@ export const useSessionStore = defineStore("session", {
       this.configured = false;
       this.state = "idle";
       this.serverUrl = serverBaseUrl();
+      // The identity belonged to the credential that is now gone.
+      this.identity = null;
       // No credential, no client: drop its socket and its recovery ladder.
       void gateway.disconnect();
+    },
+    /** Read the connection identity once the server has ACCEPTED the
+     *  credential. A courtesy read, not the session: a failure (or a server
+     *  too old to answer `me`) leaves the header without an identity and the
+     *  navigation ungated, and never ends a working session -- the read runs
+     *  under the same 401 suppression as the explicit probe, so a credential
+     *  Settings is still testing cannot clear a good token through a side
+     *  read. A role the console does not know is not adopted (see
+     *  normalizeIdentity): the admin rows are hidden on evidence, not on a
+     *  guess. */
+    async loadIdentity(): Promise<void> {
+      if (!this.configured) return;
+      try {
+        const identity = normalizeIdentity(await withUnauthorizedSuppressed(() => gateway.me()));
+        if (identity) this.identity = identity;
+      } catch {
+        /* no identity to show: the console renders without one */
+      }
     },
     hasToken(): boolean {
       return serverToken().length > 0;
@@ -155,4 +197,17 @@ function followConnection(session: SessionState, event: ConnectionStateEvent): v
   if (!session.configured) return;
   session.state = event.state === "failed" ? "disconnected" : event.state;
   if (event.transportTier) session.transportTier = event.transportTier;
+}
+
+/** Narrow `me`'s answer onto the console's own role union. The generated
+ *  contract spells `role` as a string (a server may add a role before this
+ *  console learns it); an unrecognised role, or a nameless answer, is NOT
+ *  adopted -- the nav gate must never hide an admin row on a guess. */
+function normalizeIdentity(result: MeResult): SessionIdentity | null {
+  const wire = result as { name?: unknown; role?: unknown };
+  const name = typeof wire.name === "string" ? wire.name.trim() : "";
+  const role = wire.role;
+  if (name.length === 0) return null;
+  if (role !== "admin" && role !== "operator" && role !== "reader") return null;
+  return { name, role };
 }
