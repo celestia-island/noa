@@ -7,7 +7,7 @@
     "build": "vue-tsc --noEmit && vite build",
     "typecheck": "vue-tsc --noEmit",
     "test": "vitest run",
-    "lint": "eslint . --ext .vue,.ts,.tsx --fix",
+    "lint": "eslint . --ext .ts,.tsx --fix",
     "serve": "python3 -m http.server 5173 -d ../../dist/webui"
   },
   "dependencies": {

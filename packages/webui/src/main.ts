@@ -1,24 +1,32 @@
 import { createPinia } from "pinia";
 import { createApp } from "vue";
 
-import { createErrorReporting } from "@celestia-island/hikari";
+import { createErrorReporting, initTheme } from "@celestia-island/hikari";
 
 import App from "./App";
-import { router } from "./router";
+import { installNoaI18n } from "./i18n";
 import { applyViewportPolicy } from "./mobileViewport";
+import { router } from "./router";
+
+import "./styles/app.scss";
 import "./mobile-ux.scss";
 
-// Mobile UX contract (hikari #325 sibling): normalize the viewport meta
-// before first paint so phones never refuse pinch zoom; the tap-highlight
-// reset ships via mobile-ux.scss.
+// Boot order matters:
+//   1. the theme engine comes up before the first paint (it seeds the CSS
+//      variables every hikari component resolves; without it every token
+//      is undefined and the console renders unstyled),
+//   2. the locale tables are merged and the stored language adopted BEFORE
+//      the app mounts, so the first frame is already translated (no flash
+//      of English),
+//   3. the viewport policy normalizes the meta tag so phones can pinch-zoom.
+initTheme();
+installNoaI18n();
 applyViewportPolicy({ allowZoomOut: true });
 
 const app = createApp(App);
 app.use(createPinia());
 app.use(router);
-// Global error reporting (hikari createErrorReporting): any uncaught
-// error — render crash, event-handler throw, uncaught window error /
-// rejection — raises the unified full-viewport error landing instead of
-// a blank pane. The UI is English-only, matching the context default.
+// Unified crash landing: an uncaught render error, a handler throw or an
+// unhandled rejection raises hikari's error landing instead of a blank pane.
 app.use(createErrorReporting());
 app.mount("#app");

@@ -1,0 +1,187 @@
+// The console's global stylesheet.
+//
+// Loaded once from main.ts. It pulls in hikari's canonical bundle FIRST —
+// the theme tokens (colours, scale, radii, z bands) every hikari component
+// resolves against, plus the `admin-tokens` shell surface (.s-status-bar,
+// .s-admin-header-*, .hk-*). A host that skips this import renders the
+// components with every token undefined, which is exactly how the previous
+// console looked unstyled.
+//
+// Everything below is noa's own layer: page anatomy helpers and the shell
+// pieces hikari deliberately leaves to the host (the three-column status
+// band's inner alignment). Component styling stays inside hikari.
+
+@use "@celestia-island/hikari/styles/index.scss";
+
+html,
+body,
+#app {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: rgb(var(--color-bg));
+  color: rgb(var(--color-text));
+  font-family: var(--font-sans);
+}
+
+// ── page anatomy ─────────────────────────────────────────────────────
+// A page is a vertical stack of sections with one rhythm; the shell owns
+// the scroll viewport and the padding, so pages never set their own.
+.noa-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-20, 1.25rem);
+  min-width: 0;
+}
+
+.noa-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12, 0.75rem);
+  min-width: 0;
+}
+
+.noa-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+  min-width: 0;
+}
+
+.noa-row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12, 0.75rem);
+  min-width: 0;
+}
+
+.noa-wrap {
+  flex-wrap: wrap;
+}
+
+.noa-grid-cards {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+}
+
+@media (max-width: 1023px) {
+  .noa-grid-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .noa-grid-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+// Detail pages: main column + a facts rail (GitHub/GitLab MR anatomy).
+.noa-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-20, 1.25rem);
+  align-items: start;
+}
+
+@media (min-width: 1024px) {
+  .noa-split {
+    grid-template-columns: minmax(0, 1fr) 280px;
+  }
+}
+
+.noa-muted {
+  color: rgb(var(--color-muted));
+}
+
+.noa-mono {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs, 0.75rem);
+}
+
+.noa-truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.noa-link {
+  color: rgb(var(--color-primary));
+  text-decoration: none;
+}
+
+.noa-link:hover {
+  text-decoration: underline;
+}
+
+// Body text that came from a merge request description (pre-wrapped
+// markdown-lite until the renderer lands).
+.noa-prose {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+  font-size: var(--text-sm, 0.875rem);
+}
+
+// ── status band ──────────────────────────────────────────────────────
+// HkFaceShell owns the fixed `.s-status-bar` band and its three zone
+// classes; this only centres the project switcher inside the middle zone
+// and keeps the right corner text from colliding with the tray.
+.noa-status-bar-center {
+  display: flex;
+  justify-content: center;
+  min-width: 0;
+}
+
+.noa-status-bar-right {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: var(--space-12, 0.75rem);
+  min-width: 0;
+}
+
+// ── sidebar ──────────────────────────────────────────────────────────
+// HkSidebar gives the panel + rail; the menu inside is HkMenu's sidebar
+// variant. Only the grouped-section rhythm is ours.
+.noa-sidebar-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 8px 16px;
+}
+
+// ── facts rail (MR sidebar / project sidebar) ────────────────────────
+.noa-facts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 0.5rem);
+  font-size: var(--text-sm, 0.875rem);
+}
+
+.noa-fact {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: var(--space-8, 0.5rem);
+  align-items: baseline;
+}
+
+.noa-fact-label {
+  color: rgb(var(--color-muted));
+}
+
+// ── mobile ───────────────────────────────────────────────────────────
+@media (max-width: 640px) {
+  .noa-page {
+    gap: var(--space-16, 1rem);
+  }
+
+  .noa-fact {
+    grid-template-columns: 84px minmax(0, 1fr);
+  }
+}

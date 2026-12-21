@@ -1,0 +1,36 @@
+// The merge-request folder's own layer: only the anatomy these pages
+// introduce. Everything shared — .noa-page, .noa-split, .noa-stack,
+// .noa-facts / .noa-fact, .noa-prose, .noa-link, .noa-mono, .noa-truncate,
+// .noa-muted — lives in src/styles/app.scss (one page rhythm for the whole
+// console) and is deliberately NOT copied here.
+//
+// Tokens only: hikari's CSS variables (var(--space-*), var(--text-*)). No
+// colour literals, no magic sizes — the theme owns every value.
+
+.noa-merge-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12, 0.75rem);
+}
+
+// Source and target are a pair (from -> to): they share one row while there
+// is room and stack below it.
+.noa-merge-form-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-12, 0.75rem);
+}
+
+// The dialog's footer buttons, in the one direction the family uses
+// (cancel left of the primary action, both flush to the end).
+.noa-merge-dialog-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-8, 0.5rem);
+}
+
+@media (max-width: 640px) {
+  .noa-merge-form-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -1,0 +1,35 @@
+// Settings page: the console's own preference forms.
+//
+// The shell owns the page rhythm and hikari owns the controls; this sheet
+// only bounds the form column (a single-line input should not stretch to
+// the width of a wide console) and lays out the action row. Every value is
+// a hikari theme token — no literal colour, radius or font.
+
+.noa-settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12, 0.75rem);
+  max-width: 560px;
+}
+
+.noa-settings-status {
+  flex-wrap: wrap;
+}
+
+.noa-settings-line {
+  font-size: var(--text-sm, 0.875rem);
+  overflow-wrap: anywhere;
+}
+
+.noa-settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+}
+
+.noa-settings-description {
+  margin: 0;
+  font-size: var(--text-sm, 0.875rem);
+  line-height: 1.55;
+}

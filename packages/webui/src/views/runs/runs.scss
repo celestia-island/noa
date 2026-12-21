@@ -1,0 +1,26 @@
+// The pipelines list: three cell types must never widen their column — a
+// head snapshot id is 40+ characters of mono, a kind or an actor name can be
+// arbitrarily long. Each truncates in place and keeps the full value on the
+// cell's hover title. Tokens only.
+
+.noa-runs-head,
+.noa-runs-truncate,
+.noa-runs-actor {
+  display: inline-block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.noa-runs-head {
+  max-width: 8rem;
+}
+
+.noa-runs-truncate {
+  max-width: 10rem;
+}
+
+.noa-runs-actor {
+  max-width: 9rem;
+}

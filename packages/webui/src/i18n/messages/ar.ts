@@ -1,0 +1,271 @@
+// The Arabic (ar) message table — a translation of the user-visible
+// string in the noa console. Keys are flat and namespaced with `noa::`
+// because they are merged into hikari's own flat locale context
+// (`mergeMessages`): one message table per language, one `t()` for the
+// whole surface, and the same shape the Rust `hikari-i18n` crate consumes
+// when this view layer moves to hikari's tairitsu mirror.
+//
+// Rules:
+//   * every key here exists in EVERY locale file (i18n/parity.test.ts pins it),
+//   * `{name}` holes are substituted by `tp()` in i18n/index.ts — keep the
+//     placeholders identical across languages,
+//   * no user-visible literal may bypass this table (the shell, the pages and
+//     every error/empty state read from here).
+
+const messages: Record<string, string> = {
+  // ── app ───────────────────────────────────────────────────────────
+  "noa::app.name": "noa",
+  "noa::app.documentTitle": "{page} · noa",
+
+  // ── shell navigation ──────────────────────────────────────────────
+  "noa::nav.title": "التنقل",
+  "noa::nav.group.overview": "نظرة عامة",
+  "noa::nav.group.code": "الشفرة",
+  "noa::nav.group.mergeRequests": "طلبات الدمج",
+  "noa::nav.group.pipelines": "خطوط الأنابيب",
+  "noa::nav.group.mirror": "المرآة",
+  "noa::nav.group.access": "الوصول",
+  "noa::nav.group.settings": "الإعدادات",
+  "noa::nav.dashboard": "لوحة المعلومات",
+  "noa::nav.activity": "النشاط",
+  "noa::nav.projects": "المشاريع",
+  "noa::nav.search": "بحث",
+  "noa::nav.reviews": "قائمة المراجعة",
+  "noa::nav.runs": "التشغيلات",
+  "noa::nav.mirrorJobs": "مهام المرآة",
+  "noa::nav.githubBridge": "جسر GitHub",
+  "noa::nav.users": "المستخدمون",
+  "noa::nav.roles": "الأدوار",
+
+  // ── header ────────────────────────────────────────────────────────
+  "noa::header.project": "المشروع",
+  "noa::header.projectPicker": "اختيار مشروع",
+  "noa::header.allProjects": "كل المشاريع",
+  "noa::header.language": "اللغة",
+  "noa::header.settings": "الإعدادات",
+  "noa::header.connected": "متصل",
+  "noa::header.disconnected": "غير متصل",
+
+  // ── footer (status band) ──────────────────────────────────────────
+  "noa::footer.engine": "الخادم",
+  "noa::footer.docs": "التوثيق",
+
+  // ── shared actions / labels ───────────────────────────────────────
+  "noa::common.cancel": "إلغاء",
+  "noa::common.back": "رجوع",
+  "noa::common.retry": "إعادة المحاولة",
+  "noa::common.search": "بحث",
+  "noa::common.filter": "تصفية",
+  "noa::common.copy": "نسخ",
+  "noa::common.copied": "تم النسخ",
+  "noa::common.none": "لا شيء",
+  "noa::common.status": "الحالة",
+  "noa::common.author": "المؤلف",
+  "noa::common.created": "تاريخ الإنشاء",
+  "noa::common.repository": "المستودع",
+  "noa::common.snapshot": "اللقطة",
+  "noa::common.loading": "جارٍ التحميل…",
+  "noa::common.showing": "عرض {count}",
+
+  // ── states ───────────────────────────────────────────────────────
+  "noa::state.open": "مفتوح",
+  "noa::state.merged": "مدمج",
+  "noa::state.closed": "مغلق",
+  "noa::state.queued": "في الانتظار",
+  "noa::state.running": "قيد التشغيل",
+  "noa::state.success": "ناجح",
+  "noa::state.failure": "فاشل",
+  "noa::state.cancelled": "ملغى",
+  "noa::state.unknown": "غير معروف",
+
+  // ── empty / error states ─────────────────────────────────────────
+  "noa::empty.title": "لا يوجد شيء هنا بعد",
+  "noa::empty.description": "حالما تتوفر بيانات للعرض، ستظهر هنا.",
+  "noa::error.title": "تعذّر تحميل هذا العرض",
+  "noa::error.description": "لم يستجب الخادم كما كان متوقعًا.",
+  "noa::error.unauthorized.title": "تسجيل الدخول مطلوب",
+  "noa::error.unauthorized.description": "قدّم رمز وصول صالحًا لقراءة هذا الخادم.",
+  "noa::error.forbidden.title": "غير مسموح",
+  "noa::error.forbidden.description": "دورك لا يمنح الوصول إلى هذا العرض.",
+  "noa::error.notFound.title": "غير موجود",
+  "noa::error.notFound.description": "المورد المطلوب غير موجود على هذا الخادم.",
+  "noa::error.network.title": "تعذّر الوصول إلى الخادم",
+  "noa::error.network.description": "لم تتمكن الواجهة من الوصول إلى الخادم. تحقق من العنوان وأعد المحاولة.",
+  "noa::error.server.title": "خطأ في الخادم",
+  "noa::error.server.description": "أبلغ الخادم عن خطأ أثناء معالجة هذا الطلب.",
+
+  // ── dashboard ────────────────────────────────────────────────────
+  "noa::dashboard.title": "لوحة المعلومات",
+  "noa::dashboard.subtitle": "المشاريع وحمل المراجعة وحالة خطوط الأنابيب على هذا الخادم.",
+  "noa::dashboard.kpi.projects": "المشاريع",
+  "noa::dashboard.kpi.openMergeRequests": "طلبات الدمج المفتوحة",
+  "noa::dashboard.kpi.users": "المستخدمون",
+  "noa::dashboard.kpi.snapshots": "اللقطات",
+  "noa::dashboard.section.openMergeRequests": "بانتظار المراجعة",
+  "noa::dashboard.section.projects": "المشاريع",
+  "noa::dashboard.section.server": "الخادم",
+  "noa::dashboard.server.repos": "المستودعات المسجّلة",
+  "noa::dashboard.empty.mergeRequests": "لا يوجد طلب دمج بانتظار المراجعة.",
+  "noa::dashboard.empty.projects": "لم يُسجَّل أي مشروع على هذا الخادم.",
+
+  // ── projects ─────────────────────────────────────────────────────
+  "noa::projects.title": "المشاريع",
+  "noa::projects.subtitle": "كل المستودعات المستضافة على هذا الخادم.",
+  "noa::projects.new": "مشروع جديد",
+  "noa::projects.empty.title": "لا توجد مشاريع بعد",
+  "noa::projects.empty.description": "سجّل مستودعًا أو ادفع إلى هذا الخادم لإنشاء أول مشروع.",
+  "noa::projects.col.name": "المشروع",
+  "noa::projects.col.description": "الوصف",
+  "noa::projects.col.defaultBranch": "الفرع الافتراضي",
+  "noa::projects.col.origin": "المصدر",
+  "noa::projects.col.updated": "تاريخ التسجيل",
+  "noa::projects.origin.mirror": "مرآة",
+  "noa::projects.origin.manual": "يدوي",
+  "noa::projects.new.title": "مشروع جديد",
+  "noa::projects.new.name": "اسم المستودع",
+  "noa::projects.new.nameHelp": "أحرف لاتينية صغيرة وأرقام وشرطات، بحد أقصى 64 حرفًا.",
+  "noa::projects.new.description": "الوصف",
+  "noa::projects.new.defaultBranch": "الفرع الافتراضي",
+  "noa::projects.new.submit": "تسجيل المشروع",
+  "noa::projects.new.creating": "جارٍ التسجيل…",
+
+  // ── project overview + code ──────────────────────────────────────
+  "noa::project.tab.overview": "نظرة عامة",
+  "noa::project.tab.mergeRequests": "طلبات الدمج",
+  "noa::project.tab.runs": "التشغيلات",
+  "noa::project.overview.clone": "رابط الاستنساخ",
+  "noa::commits.col.sha": "اللقطة",
+  "noa::commits.col.message": "الرسالة",
+  "noa::commits.col.author": "المؤلف",
+  "noa::commits.col.date": "التاريخ",
+
+  // ── merge requests ───────────────────────────────────────────────
+  "noa::mr.title": "طلبات الدمج",
+  "noa::mr.subtitle": "كل طلبات التغيير على هذا الخادم.",
+  "noa::mr.new": "طلب دمج جديد",
+  "noa::mr.empty.title": "لا توجد طلبات دمج",
+  "noa::mr.empty.description": "افتح مساحة عمل وأجرِ تغييرًا وأنشئ طلب دمج ليظهر هنا.",
+  "noa::mr.filter.all": "الكل",
+  "noa::mr.filter.open": "مفتوح",
+  "noa::mr.filter.merged": "مدمج",
+  "noa::mr.filter.closed": "مغلق",
+  "noa::mr.filter.review": "قائمة المراجعة",
+  "noa::mr.col.number": "الرقم",
+  "noa::mr.col.title": "العنوان",
+  "noa::mr.col.state": "الحالة",
+  "noa::mr.col.source": "المصدر",
+  "noa::mr.col.target": "الهدف",
+  "noa::mr.col.author": "المؤلف",
+  "noa::mr.col.created": "فُتح في",
+  "noa::mr.detail.tab.commits": "الالتزامات",
+  "noa::mr.detail.noBody": "لم يُقدَّم أي وصف.",
+  "noa::mr.detail.base": "الأساس",
+  "noa::mr.detail.head": "الرأس",
+  "noa::mr.detail.mergeSnapshot": "لقطة الدمج",
+  "noa::mr.detail.mergeSquash": "الدمج (ضغط الالتزامات)",
+  "noa::mr.detail.merging": "جارٍ الدمج…",
+  "noa::mr.detail.close": "إغلاق طلب الدمج",
+  "noa::mr.detail.commits.empty": "لا توجد التزامات تميّز هذا الفرع عن أساسه.",
+  "noa::mr.new.title": "طلب دمج جديد",
+  "noa::mr.new.field.title": "العنوان",
+  "noa::mr.new.field.body": "الوصف",
+  "noa::mr.new.field.source": "مساحة العمل المصدر",
+  "noa::mr.new.field.target": "مساحة العمل الهدف",
+  "noa::mr.new.submit": "إنشاء طلب الدمج",
+  "noa::mr.new.creating": "جارٍ الإنشاء…",
+
+  // ── runs ─────────────────────────────────────────────────────────
+  "noa::runs.title": "التشغيلات",
+  "noa::runs.subtitle": "سجلات تشغيل خطوط الأنابيب المُبلَّغة إلى هذا الخادم.",
+  "noa::runs.col.number": "التشغيل",
+  "noa::runs.col.repo": "المشروع",
+  "noa::runs.col.kind": "خط الأنابيب",
+  "noa::runs.col.status": "الحالة",
+  "noa::runs.col.head": "الرأس",
+  "noa::runs.col.actor": "المُنفِّذ",
+  "noa::runs.col.started": "بدأ في",
+  "noa::runs.col.duration": "المدة",
+  "noa::runs.empty.title": "لا توجد تشغيلات بعد",
+  "noa::runs.empty.description": "يظهر هنا أي خط أنابيب يُبلَّغ بهذا الخادم.",
+
+  // ── users / access ───────────────────────────────────────────────
+  "noa::users.title": "المستخدمون",
+  "noa::users.subtitle": "الحسابات المسموح لها بالتعامل مع هذا الخادم.",
+  "noa::users.col.name": "المستخدم",
+  "noa::users.col.role": "الدور",
+  "noa::users.col.created": "تاريخ الإنشاء",
+  "noa::users.role.admin": "مسؤول",
+  "noa::users.role.operator": "مُشغِّل",
+  "noa::users.role.reader": "قارئ",
+  "noa::users.empty.title": "لا يوجد مستخدمون",
+  "noa::users.empty.description": "لا يوجد على هذا الخادم سوى رمز التهيئة الأولي.",
+
+  // ── mirror ───────────────────────────────────────────────────────
+  "noa::mirror.title": "مهام المرآة",
+  "noa::mirror.subtitle": "المستودعات الأصلية المنسوخة إلى هذا الخادم.",
+  "noa::mirror.col.name": "المهمة",
+  "noa::mirror.col.upstream": "المصدر",
+  "noa::mirror.col.status": "الحالة",
+  "noa::mirror.col.lastRun": "آخر تشغيل",
+  "noa::mirror.empty.title": "لا توجد مهام مرآة",
+  "noa::mirror.empty.description": "اضبط مهمة مرآة لسحب مستودع أصلي.",
+
+  // ── search / activity ────────────────────────────────────────────
+  "noa::search.title": "بحث",
+  "noa::search.placeholder": "ابحث في المشاريع وطلبات الدمج والالتزامات والتشغيلات",
+  "noa::search.empty.title": "البحث في هذا الخادم",
+  "noa::search.empty.description": "أدخل حرفين على الأقل للبحث في المشاريع وطلبات الدمج.",
+  "noa::search.noResults": "لا شيء يطابق «{query}».",
+  "noa::search.group.projects": "المشاريع",
+  "noa::search.group.mergeRequests": "طلبات الدمج",
+  "noa::search.group.runs": "التشغيلات",
+  "noa::search.group.users": "المستخدمون",
+  "noa::activity.title": "النشاط",
+  "noa::activity.empty.title": "لا يوجد نشاط بعد",
+  "noa::activity.empty.description": "ستظهر طلبات الدمج والتشغيلات والدفعات في هذا التدفق.",
+
+  // ── settings ─────────────────────────────────────────────────────
+  "noa::settings.title": "الإعدادات",
+  "noa::settings.subtitle": "تفضيلات الواجهة والخادم الذي تتصل به هذه الواجهة.",
+  "noa::settings.section.connection": "الاتصال",
+  "noa::settings.section.language": "اللغة",
+  "noa::settings.section.about": "حول",
+  "noa::settings.serverUrl": "عنوان الخادم",
+  "noa::settings.token": "رمز الوصول",
+  "noa::settings.connect": "تطبيق",
+  "noa::settings.disconnect": "قطع الاتصال",
+  "noa::settings.connection.ok": "متصل بـ {url}",
+  "noa::settings.connection.failed": "تعذّر الوصول إلى {url}",
+  "noa::settings.language.description": "كل نص في الواجهة مترجم؛ ويُحفظ الاختيار في هذا المتصفح.",
+  "noa::settings.about.version": "إصدار الواجهة",
+
+  // ── first-run connection ──────────────────────────────────────────
+  "noa::connect.title": "الاتصال بخادم noa",
+  "noa::connect.subtitle": "أدخل عنوان الخادم ورمز الوصول. يبقى كلاهما في هذا المتصفح.",
+  "noa::connect.serverUrl": "عنوان الخادم",
+  "noa::connect.token": "رمز الوصول",
+  "noa::connect.submit": "اتصال",
+  "noa::connect.connecting": "جارٍ الاتصال…",
+  "noa::connect.failed": "رفض الخادم الاتصال. تحقق من العنوان والرمز.",
+  "noa::connect.help": "يصدر المسؤول الرموز من إدارة المستخدمين على الخادم.",
+
+  // ── roles ─────────────────────────────────────────────────────────
+  "noa::roles.title": "الأدوار",
+  "noa::roles.subtitle": "الأدوار العالمية الثلاثة التي يمنحها هذا الخادم، وعدد الحسابات في كل دور.",
+  "noa::roles.admin.description": "تحكم كامل: إدارة المستخدمين ورموزهم، وحذف المستودعات ومهام المرآة، وتصدير بيانات الخادم.",
+  "noa::roles.operator.description": "وصول كتابة: فتح طلبات الدمج، والدفع، وتسجيل المستودعات، وتسجيل التشغيلات.",
+  "noa::roles.reader.description": "وصول للقراءة فقط: تصفح المستودعات وطلبات الدمج والتشغيلات.",
+  "noa::roles.accountCount": "الحسابات: {count}",
+
+  // ── GitHub bridge ─────────────────────────────────────────────────
+  "noa::github.subtitle": "جسر GitHub App الذي ينسخ المستودعات إلى المرآة ويعيد التغييرات إلى GitHub.",
+  "noa::github.configured": "تم إعداد الجسر",
+  "noa::github.installations": "عمليات التثبيت",
+  "noa::github.notConfigured.title": "جسر GitHub غير مُعدّ",
+  "noa::github.notConfigured.description": "اضبط بيانات اعتماد الجسر على الخادم قبل استخدامه من هذه الواجهة.",
+  "noa::mirror.col.branches": "الفروع",
+  "noa::nav.allMergeRequests": "كل طلبات الدمج",
+  "noa::nav.consoleSettings": "إعدادات الواجهة",
+};
+
+export default messages;

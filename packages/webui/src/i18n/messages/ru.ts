@@ -1,0 +1,271 @@
+// The Russian (ru) message table — a translation of the user-visible
+// string in the noa console. Keys are flat and namespaced with `noa::`
+// because they are merged into hikari's own flat locale context
+// (`mergeMessages`): one message table per language, one `t()` for the
+// whole surface, and the same shape the Rust `hikari-i18n` crate consumes
+// when this view layer moves to hikari's tairitsu mirror.
+//
+// Rules:
+//   * every key here exists in EVERY locale file (i18n/parity.test.ts pins it),
+//   * `{name}` holes are substituted by `tp()` in i18n/index.ts — keep the
+//     placeholders identical across languages,
+//   * no user-visible literal may bypass this table (the shell, the pages and
+//     every error/empty state read from here).
+
+const messages: Record<string, string> = {
+  // ── app ───────────────────────────────────────────────────────────
+  "noa::app.name": "noa",
+  "noa::app.documentTitle": "{page} · noa",
+
+  // ── shell navigation ──────────────────────────────────────────────
+  "noa::nav.title": "Навигация",
+  "noa::nav.group.overview": "Обзор",
+  "noa::nav.group.code": "Код",
+  "noa::nav.group.mergeRequests": "Запросы на слияние",
+  "noa::nav.group.pipelines": "Конвейеры",
+  "noa::nav.group.mirror": "Зеркало",
+  "noa::nav.group.access": "Доступ",
+  "noa::nav.group.settings": "Настройки",
+  "noa::nav.dashboard": "Панель",
+  "noa::nav.activity": "Активность",
+  "noa::nav.projects": "Проекты",
+  "noa::nav.search": "Поиск",
+  "noa::nav.reviews": "Очередь проверки",
+  "noa::nav.runs": "Запуски",
+  "noa::nav.mirrorJobs": "Задания зеркалирования",
+  "noa::nav.githubBridge": "Шлюз GitHub",
+  "noa::nav.users": "Пользователи",
+  "noa::nav.roles": "Роли",
+
+  // ── header ────────────────────────────────────────────────────────
+  "noa::header.project": "Проект",
+  "noa::header.projectPicker": "Выбрать проект",
+  "noa::header.allProjects": "Все проекты",
+  "noa::header.language": "Язык",
+  "noa::header.settings": "Настройки",
+  "noa::header.connected": "Подключено",
+  "noa::header.disconnected": "Не подключено",
+
+  // ── footer (status band) ──────────────────────────────────────────
+  "noa::footer.engine": "Сервер",
+  "noa::footer.docs": "Документация",
+
+  // ── shared actions / labels ───────────────────────────────────────
+  "noa::common.cancel": "Отмена",
+  "noa::common.back": "Назад",
+  "noa::common.retry": "Повторить",
+  "noa::common.search": "Поиск",
+  "noa::common.filter": "Фильтр",
+  "noa::common.copy": "Копировать",
+  "noa::common.copied": "Скопировано",
+  "noa::common.none": "Нет",
+  "noa::common.status": "Статус",
+  "noa::common.author": "Автор",
+  "noa::common.created": "Создано",
+  "noa::common.repository": "Репозиторий",
+  "noa::common.snapshot": "Снимок",
+  "noa::common.loading": "Загрузка…",
+  "noa::common.showing": "Показано: {count}",
+
+  // ── states ───────────────────────────────────────────────────────
+  "noa::state.open": "Открыт",
+  "noa::state.merged": "Слит",
+  "noa::state.closed": "Закрыт",
+  "noa::state.queued": "В очереди",
+  "noa::state.running": "Выполняется",
+  "noa::state.success": "Успешно",
+  "noa::state.failure": "Сбой",
+  "noa::state.cancelled": "Отменено",
+  "noa::state.unknown": "Неизвестно",
+
+  // ── empty / error states ─────────────────────────────────────────
+  "noa::empty.title": "Здесь пока ничего нет",
+  "noa::empty.description": "Когда появятся данные, они отобразятся здесь.",
+  "noa::error.title": "Не удалось загрузить это представление",
+  "noa::error.description": "Сервер ответил не так, как ожидалось.",
+  "noa::error.unauthorized.title": "Требуется вход",
+  "noa::error.unauthorized.description": "Укажите действующий токен доступа, чтобы читать этот сервер.",
+  "noa::error.forbidden.title": "Доступ запрещён",
+  "noa::error.forbidden.description": "Ваша роль не даёт доступа к этому представлению.",
+  "noa::error.notFound.title": "Не найдено",
+  "noa::error.notFound.description": "Запрошенный ресурс на этом сервере не существует.",
+  "noa::error.network.title": "Сервер недоступен",
+  "noa::error.network.description": "Консоль не смогла связаться с сервером. Проверьте адрес и повторите попытку.",
+  "noa::error.server.title": "Ошибка сервера",
+  "noa::error.server.description": "Сервер сообщил об ошибке при обработке этого запроса.",
+
+  // ── dashboard ────────────────────────────────────────────────────
+  "noa::dashboard.title": "Панель",
+  "noa::dashboard.subtitle": "Проекты, нагрузка проверок и состояние конвейеров на этом сервере.",
+  "noa::dashboard.kpi.projects": "Проекты",
+  "noa::dashboard.kpi.openMergeRequests": "Открытые запросы на слияние",
+  "noa::dashboard.kpi.users": "Пользователи",
+  "noa::dashboard.kpi.snapshots": "Снимки",
+  "noa::dashboard.section.openMergeRequests": "Ожидают проверки",
+  "noa::dashboard.section.projects": "Проекты",
+  "noa::dashboard.section.server": "Сервер",
+  "noa::dashboard.server.repos": "Зарегистрированные репозитории",
+  "noa::dashboard.empty.mergeRequests": "Нет запросов на слияние, ожидающих проверки.",
+  "noa::dashboard.empty.projects": "На этом сервере не зарегистрировано ни одного проекта.",
+
+  // ── projects ─────────────────────────────────────────────────────
+  "noa::projects.title": "Проекты",
+  "noa::projects.subtitle": "Все репозитории, размещённые на этом сервере.",
+  "noa::projects.new": "Новый проект",
+  "noa::projects.empty.title": "Проектов пока нет",
+  "noa::projects.empty.description": "Зарегистрируйте репозиторий или отправьте изменения на этот сервер, чтобы создать первый проект.",
+  "noa::projects.col.name": "Проект",
+  "noa::projects.col.description": "Описание",
+  "noa::projects.col.defaultBranch": "Ветка по умолчанию",
+  "noa::projects.col.origin": "Источник",
+  "noa::projects.col.updated": "Зарегистрирован",
+  "noa::projects.origin.mirror": "Зеркало",
+  "noa::projects.origin.manual": "Вручную",
+  "noa::projects.new.title": "Новый проект",
+  "noa::projects.new.name": "Имя репозитория",
+  "noa::projects.new.nameHelp": "Строчные латинские буквы, цифры и дефисы, до 64 символов.",
+  "noa::projects.new.description": "Описание",
+  "noa::projects.new.defaultBranch": "Ветка по умолчанию",
+  "noa::projects.new.submit": "Зарегистрировать проект",
+  "noa::projects.new.creating": "Регистрация…",
+
+  // ── project overview + code ──────────────────────────────────────
+  "noa::project.tab.overview": "Обзор",
+  "noa::project.tab.mergeRequests": "Запросы на слияние",
+  "noa::project.tab.runs": "Запуски",
+  "noa::project.overview.clone": "URL для клонирования",
+  "noa::commits.col.sha": "Снимок",
+  "noa::commits.col.message": "Сообщение",
+  "noa::commits.col.author": "Автор",
+  "noa::commits.col.date": "Дата",
+
+  // ── merge requests ───────────────────────────────────────────────
+  "noa::mr.title": "Запросы на слияние",
+  "noa::mr.subtitle": "Все запросы на изменение на этом сервере.",
+  "noa::mr.new": "Новый запрос на слияние",
+  "noa::mr.empty.title": "Нет запросов на слияние",
+  "noa::mr.empty.description": "Откройте рабочее пространство, внесите изменения и создайте запрос на слияние — он появится здесь.",
+  "noa::mr.filter.all": "Все",
+  "noa::mr.filter.open": "Открытые",
+  "noa::mr.filter.merged": "Слитые",
+  "noa::mr.filter.closed": "Закрытые",
+  "noa::mr.filter.review": "Очередь проверки",
+  "noa::mr.col.number": "Номер",
+  "noa::mr.col.title": "Заголовок",
+  "noa::mr.col.state": "Статус",
+  "noa::mr.col.source": "Источник",
+  "noa::mr.col.target": "Цель",
+  "noa::mr.col.author": "Автор",
+  "noa::mr.col.created": "Открыт",
+  "noa::mr.detail.tab.commits": "Коммиты",
+  "noa::mr.detail.noBody": "Описание не указано.",
+  "noa::mr.detail.base": "База",
+  "noa::mr.detail.head": "Голова",
+  "noa::mr.detail.mergeSnapshot": "Снимок слияния",
+  "noa::mr.detail.mergeSquash": "Слить (сжатие коммитов)",
+  "noa::mr.detail.merging": "Слияние…",
+  "noa::mr.detail.close": "Закрыть запрос на слияние",
+  "noa::mr.detail.commits.empty": "Нет коммитов, отличающих эту ветку от её базы.",
+  "noa::mr.new.title": "Новый запрос на слияние",
+  "noa::mr.new.field.title": "Заголовок",
+  "noa::mr.new.field.body": "Описание",
+  "noa::mr.new.field.source": "Рабочее пространство-источник",
+  "noa::mr.new.field.target": "Целевое рабочее пространство",
+  "noa::mr.new.submit": "Создать запрос на слияние",
+  "noa::mr.new.creating": "Создание…",
+
+  // ── runs ─────────────────────────────────────────────────────────
+  "noa::runs.title": "Запуски",
+  "noa::runs.subtitle": "Записи о запусках конвейеров, переданные на этот сервер.",
+  "noa::runs.col.number": "Запуск",
+  "noa::runs.col.repo": "Проект",
+  "noa::runs.col.kind": "Конвейер",
+  "noa::runs.col.status": "Статус",
+  "noa::runs.col.head": "Голова",
+  "noa::runs.col.actor": "Инициатор",
+  "noa::runs.col.started": "Начат",
+  "noa::runs.col.duration": "Длительность",
+  "noa::runs.empty.title": "Запусков пока нет",
+  "noa::runs.empty.description": "Конвейер, переданный на этот сервер, появится здесь.",
+
+  // ── users / access ───────────────────────────────────────────────
+  "noa::users.title": "Пользователи",
+  "noa::users.subtitle": "Учётные записи, которым разрешён доступ к этому серверу.",
+  "noa::users.col.name": "Пользователь",
+  "noa::users.col.role": "Роль",
+  "noa::users.col.created": "Создано",
+  "noa::users.role.admin": "Администратор",
+  "noa::users.role.operator": "Оператор",
+  "noa::users.role.reader": "Читатель",
+  "noa::users.empty.title": "Нет пользователей",
+  "noa::users.empty.description": "На этом сервере существует только начальный токен.",
+
+  // ── mirror ───────────────────────────────────────────────────────
+  "noa::mirror.title": "Задания зеркалирования",
+  "noa::mirror.subtitle": "Вышестоящие репозитории, зеркалируемые на этот сервер.",
+  "noa::mirror.col.name": "Задание",
+  "noa::mirror.col.upstream": "Источник",
+  "noa::mirror.col.status": "Статус",
+  "noa::mirror.col.lastRun": "Последний запуск",
+  "noa::mirror.empty.title": "Зеркальных заданий нет",
+  "noa::mirror.empty.description": "Настройте задание зеркалирования, чтобы получать вышестоящий репозиторий.",
+
+  // ── search / activity ────────────────────────────────────────────
+  "noa::search.title": "Поиск",
+  "noa::search.placeholder": "Искать проекты, запросы на слияние, коммиты и запуски",
+  "noa::search.empty.title": "Поиск на этом сервере",
+  "noa::search.empty.description": "Введите не менее двух символов, чтобы искать по проектам и запросам на слияние.",
+  "noa::search.noResults": "Ничего не найдено по запросу «{query}».",
+  "noa::search.group.projects": "Проекты",
+  "noa::search.group.mergeRequests": "Запросы на слияние",
+  "noa::search.group.runs": "Запуски",
+  "noa::search.group.users": "Пользователи",
+  "noa::activity.title": "Активность",
+  "noa::activity.empty.title": "Активности пока нет",
+  "noa::activity.empty.description": "Запросы на слияние, запуски и отправки изменений появятся в этой ленте.",
+
+  // ── settings ─────────────────────────────────────────────────────
+  "noa::settings.title": "Настройки",
+  "noa::settings.subtitle": "Параметры консоли и сервер, с которым эта консоль работает.",
+  "noa::settings.section.connection": "Соединение",
+  "noa::settings.section.language": "Язык",
+  "noa::settings.section.about": "О консоли",
+  "noa::settings.serverUrl": "Адрес сервера",
+  "noa::settings.token": "Токен доступа",
+  "noa::settings.connect": "Применить",
+  "noa::settings.disconnect": "Отключиться",
+  "noa::settings.connection.ok": "Подключено к {url}",
+  "noa::settings.connection.failed": "Не удаётся подключиться к {url}",
+  "noa::settings.language.description": "Все строки консоли переведены; выбор запоминается в этом браузере.",
+  "noa::settings.about.version": "Версия консоли",
+
+  // ── first-run connection ──────────────────────────────────────────
+  "noa::connect.title": "Подключиться к серверу noa",
+  "noa::connect.subtitle": "Укажите адрес сервера и токен доступа. И то, и другое остаётся в этом браузере.",
+  "noa::connect.serverUrl": "Адрес сервера",
+  "noa::connect.token": "Токен доступа",
+  "noa::connect.submit": "Подключиться",
+  "noa::connect.connecting": "Подключение…",
+  "noa::connect.failed": "Сервер отклонил подключение. Проверьте адрес и токен.",
+  "noa::connect.help": "Администратор выдаёт токены в разделе управления пользователями на сервере.",
+
+  // ── roles ─────────────────────────────────────────────────────────
+  "noa::roles.title": "Роли",
+  "noa::roles.subtitle": "Три глобальные роли, которые выдаёт этот сервер, и число учётных записей с каждой из них.",
+  "noa::roles.admin.description": "Полный контроль: управление пользователями и их токенами, удаление репозиториев и заданий зеркалирования, экспорт данных сервера.",
+  "noa::roles.operator.description": "Доступ на запись: создание запросов на слияние, отправка изменений, регистрация репозиториев и запись запусков.",
+  "noa::roles.reader.description": "Доступ только для чтения: просмотр репозиториев, запросов на слияние и запусков.",
+  "noa::roles.accountCount": "Учётных записей: {count}",
+
+  // ── GitHub bridge ─────────────────────────────────────────────────
+  "noa::github.subtitle": "Шлюз GitHub App, который зеркалирует репозитории и передаёт изменения обратно в GitHub.",
+  "noa::github.configured": "Шлюз настроен",
+  "noa::github.installations": "Установки",
+  "noa::github.notConfigured.title": "Шлюз GitHub не настроен",
+  "noa::github.notConfigured.description": "Настройте учётные данные шлюза на сервере, прежде чем использовать его из этой консоли.",
+  "noa::mirror.col.branches": "Ветки",
+  "noa::nav.allMergeRequests": "Все запросы на слияние",
+  "noa::nav.consoleSettings": "Настройки консоли",
+};
+
+export default messages;
