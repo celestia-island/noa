@@ -132,6 +132,18 @@ impl ReviewGate {
     pub fn can_merge(&self) -> bool {
         self.blocking.is_empty()
     }
+
+    /// A gate that cannot be evaluated because the policy it would read is
+    /// unreadable: CLOSED, with the one reason. Fail closed -- a broken
+    /// policy must never read as "no gate". The requirement is unknown
+    /// here, which the summary reports as `null`.
+    pub fn unreadable(counts: ReviewCounts, reason: String) -> Self {
+        ReviewGate {
+            counts,
+            required: 0,
+            blocking: vec![reason],
+        }
+    }
 }
 
 #[derive(Clone)]

@@ -14,7 +14,12 @@
 // Shift+Enter breaks the line. A verdict is one click (`prs.review.submit`)
 // and replaces the reviewer's previous one. A reader sees everything and
 // writes nothing: the composer and the verdict buttons are hidden for the
-// role, with a note saying why -- the server would refuse anyway.
+// role, with a note saying why -- the server would refuse anyway. The same
+// goes for a request that is no longer open: its discussion is history.
+//
+// The count nouns are chosen by their number (one / other): the console's
+// translator is a plain lookup, so "1 change request" and "2 change
+// requests" are two keys, not one template.
 
 import { computed, defineComponent, ref, watch, type PropType } from "vue";
 
@@ -57,19 +62,41 @@ function verdictPill(verdict: ReviewVerdict): PillState {
 }
 
 /** The gate's light: green when the review gate would let the merge through,
- *  amber while it blocks, neutral when the policy carries no gate at all. */
+ *  amber while it blocks, neutral when the policy carries no gate at all,
+ *  red when the base policy could not be read (the gate is closed). */
 export function gatePill(summary: ReviewSummary): PillState {
+  if (summary.required === null) return "error";
   if (summary.required === 0) return "unknown";
   return summary.can_merge ? "ok" : "warn";
 }
 
-/** 'N of M approvals · K change requests', or the ungated spelling when the
- *  policy requires nothing. */
+/** A counted noun in its two forms: the translator is a plain lookup, so
+ *  the singular and the plural are two keys (`.one` / `.other`) and the
+ *  number picks one. The two-form split is the English rule; a language
+ *  with more forms collapses them the way its own table spells it. */
+function countNoun(t: (key: string, params?: Record<string, string | number>) => string, key: string, count: number): string {
+  return t(count === 1 ? key + ".one" : key + ".other", { count });
+}
+
+/** 'N of M approvals · K change requests', the ungated spelling when the
+ *  policy requires nothing, or the unreadable one when the base policy
+ *  could not be read (the gate is closed either way). A noun that its own
+ *  number counts (the change requests; the approvals outside the 'N of M'
+ *  idiom) arrives as a phrase so each language inflects it. */
 function gateLine(t: (key: string, params?: Record<string, string | number>) => string, summary: ReviewSummary): string {
-  const counts = { approvals: summary.approvals, changes: summary.changes_requested };
+  const changes = countNoun(t, "mr.review.count.changeRequests", summary.changes_requested);
+  if (summary.required === null) {
+    return t("mr.review.summary.unreadable", {
+      approvals: countNoun(t, "mr.review.count.approvals", summary.approvals),
+      changes,
+    });
+  }
   return summary.required > 0
-    ? t("mr.review.summary.gated", { ...counts, required: summary.required })
-    : t("mr.review.summary.ungated", counts);
+    ? t("mr.review.summary.gated", { approvals: summary.approvals, required: summary.required, changes })
+    : t("mr.review.summary.ungated", {
+        approvals: countNoun(t, "mr.review.count.approvals", summary.approvals),
+        changes,
+      });
 }
 
 interface Discussion {
@@ -83,10 +110,12 @@ function gateLabel(t: (key: string) => string, summary: ReviewSummary): string {
   return gateBlocks(summary) ? t("mr.review.summary.blocked") : t("mr.review.summary.canMerge");
 }
 
-/** Whether the gate blocks a merge: only a policy that carries a gate can
- *  block, and only while the server lists a reason. */
+/** Whether the gate blocks a merge: a policy that carries no gate (0)
+ *  never blocks; one that carries a gate, or one that could not be read
+ *  (null -- the server closes the gate), blocks while the server lists a
+ *  reason. */
 export function gateBlocks(summary: ReviewSummary): boolean {
-  return summary.required > 0 && !summary.can_merge;
+  return summary.required !== 0 && !summary.can_merge;
 }
 
 /** The first reason the merge is blocked, for the header button's title. */
@@ -99,8 +128,13 @@ export const MrDiscussion = defineComponent({
   props: {
     /** The merge request number the discussion belongs to. */
     number: { type: Number, required: true },
-    /** The request's author: their own verdict never counts toward the gate. */
+    /** The identity whose own verdict never counts toward the gate: the
+     *  request's creator (`created_by`, the name the server stamps), which
+     *  the page resolves from the record. */
     author: { type: String, required: true },
+    /** The request's state: a merged or closed one is history and takes no
+     *  new comments or verdicts. */
+    state: { type: String, required: true },
     /** The gate as the server states it (the page's read; null before it lands). */
     summary: { type: Object as PropType<ReviewSummary | null>, default: null },
     /** Why the summary could not load, when it could not. */
@@ -118,8 +152,18 @@ export const MrDiscussion = defineComponent({
 
     // The role the server granted this credential: a reader writes nothing.
     const readOnly = computed(() => session.identity?.role === "reader");
+    // A request that is no longer open is immutable history: the server
+    // refuses the writes, so the controls that would only earn a refusal
+    // are not shown.
+    const isOpen = computed(() => props.state === "open");
+    const canWrite = computed(() => !readOnly.value && isOpen.value);
     const me = computed(() => session.identity?.name ?? "");
     const isAuthor = computed(() => me.value === props.author);
+
+    /** Why the controls are absent, when they are: the role, or the state. */
+    function readOnlyNote(): string {
+      return readOnly.value ? t("mr.review.readOnly") : t("mr.review.readOnlyClosed");
+    }
 
     // Comments and verdicts in one read: they are one discussion.
     const discussion = useAsyncData<Discussion>(async () => {
@@ -231,7 +275,9 @@ export const MrDiscussion = defineComponent({
         <HkCard title={t("mr.review.title")}>
           <div class="noa-stack">
             {renderGate(props.summary)}
-            {readOnly.value ? (
+            {!isOpen.value ? (
+              <p class="noa-muted">{t("mr.review.readOnlyClosed")}</p>
+            ) : readOnly.value ? (
               <p class="noa-muted">{t("mr.review.readOnly")}</p>
             ) : (
               <div class="noa-stack">
@@ -248,7 +294,11 @@ export const MrDiscussion = defineComponent({
                         void submit(verdict);
                       }}
                     >
-                      {verdict === "approved" ? t("mr.review.approve") : t("mr.review.requestChanges")}
+                      {submitting.value === verdict
+                        ? t("mr.review.submitting")
+                        : verdict === "approved"
+                          ? t("mr.review.approve")
+                          : t("mr.review.requestChanges")}
                     </HkButton>
                   ))}
                 </div>
@@ -282,9 +332,10 @@ export const MrDiscussion = defineComponent({
           {data ? (
             <div class="noa-split">
               <HkCard title={t("mr.review.comments.title")}>
-                {readOnly.value ? (
-                  <p class="noa-muted">{t("mr.review.readOnly")}</p>
-                ) : (
+                {canWrite.value ? null : (
+                  <p class="noa-muted">{readOnlyNote()}</p>
+                )}
+                {canWrite.value ? (
                   <div class="noa-comment-composer">
                     <HkInput
                       modelValue={draft.value}
@@ -315,7 +366,7 @@ export const MrDiscussion = defineComponent({
                       {posting.value ? t("mr.review.composer.posting") : t("mr.review.composer.submit")}
                     </HkButton>
                   </div>
-                )}
+                ) : null}
                 {data.comments.length === 0 ? (
                   <p class="noa-muted">{t("mr.review.comments.empty")}</p>
                 ) : (

@@ -5,17 +5,20 @@
  */
 export type ReviewSummary = { 
 /**
- * Latest `approved` verdicts, the PR author excluded.
+ * Latest `approved` verdicts, the PR creator excluded.
  */
 approvals: number, 
 /**
- * Latest `changes_requested` verdicts, the PR author excluded.
+ * Latest `changes_requested` verdicts, the PR creator excluded.
  */
 changes_requested: number, 
 /**
- * The policy's `[merge] required_approvals` (0 = no gate).
+ * The BASE policy's `[merge] required_approvals` (0 = no gate);
+ * `null` when that policy is unreadable -- the gate is then closed and
+ * `blocking` says why. Always on the wire (never omitted), so the
+ * contract spells the null instead of an optional field.
  */
-required: number, 
+required: number | null, 
 /**
  * Whether the review gate alone would let the merge through.
  */

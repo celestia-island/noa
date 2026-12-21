@@ -28,13 +28,20 @@ GET 仅 admin。
 
 仓作用域变体：`GET /repos/{name}/prs`——路径决定仓，`?repo=` 过滤与之矛盾时 400。
 
-**合并闸**：合并与 REST/RPC 两条车道共用同一个处理器。若 HEAD 快照树里的 `.noa/policy.toml`
+**合并闸**：合并与 REST/RPC 两条车道共用同一个处理器。若 **base 工作区 head 快照树**里的
+`.noa/policy.toml`（即合并真正落地的那个主干；不是 PR 自己的 head，作者无法在自己的分支上关掉闸）
 声明了 `[merge] required_approvals = N`（N > 0），合并前要求**其他身份**的最新裁决为 `approved`
 的数目 ≥ N，且没有任何 `changes_requested` 的最新裁决；不满足则 422，错误体为
-`{"error": "merge blocked: N of M approvals (K change requests)"}`。**自批不计**：PR 作者
-自己的裁决既不算批准也不算请求修改。`required_approvals` 缺省 0 = 无闸（旧策略文件原样解析）。
-评论与裁决本身只在 RPC 车道（见下文 `prs.comments.*` / `prs.review.*`）。
-
+`{"error": "merge blocked: N of M approvals (K change requests)"}`（K = 1 时为 `1 change request`）。
+**自批不计**：排除的是记录的 `created_by`——创建时服务端按连接身份（REST 由中间件解析、
+RPC 由 `ctx.auth` 取）盖上的名字，**永远覆盖**客户端在 body 里送的任何 `created_by`；body 里的
+`author` 只是显示用的文本（控制台固定发 `"noa"`），不参与任何判定，所以自批无论 `author` 写什么
+都不算批准也不算请求修改。
+`required_approvals` 缺省 0 = 无闸（旧策略文件原样解析）。**base 策略读不出来（TOML 解析失败）
+→ 422 `merge blocked: base policy is unreadable: …`（fail closed，绝不当成无闸）**；
+head / base 工作区或快照缺失 → 404。策略只认 `.noa/policy.toml` 这一个确切路径，别处的
+`policy.toml` 不会顶替它。评论与裁决本身只在 RPC 车道（见下文 `prs.comments.*` / `prs.review.*`），
+且 PR 非 open（merged/closed）时拒绝写入（`-32602` "PR is not open"）。
 ## users — 用户与角色（admin）
 
 | 方法 | 路径 | 说明 |
@@ -154,16 +161,20 @@ RPC 侧两者都多带字段。六个端点都直接读对象 / 快照 / 工作�
   `PrComment = { seq, author, body, created_us }`，`author` 恒为**连接身份**的名字（`me` 的来源），从不是 token。
 - `prs.comments.create { number, body }`（write）：以连接身份追加评论；`body` 去首尾空白后非空、
   ≤ 16 KiB（UTF-8 字节），否则 `-32602`（消息里给出上限）；返回新存的 `PrComment`。
+  params 里带的 `author` 一律忽略：作者恒为连接身份。
 - `prs.reviews.list { number }`：返回 `{ reviews: PrReview[] }`，每位评审者一行、只含**最新**裁决，
   按 author 排序；`PrReview = { author, verdict, created_us }`，`verdict` ∈ `approved|changes_requested`。
 - `prs.review.submit { number, verdict }`（write）：以连接身份记录裁决并**替换**其旧裁决（最新者胜）；
-  `verdict` 不在两个拼写内 → `-32602`。
+  `verdict` 不在两个拼写内 → `-32602`。params 里带的 `author` 同样忽略。
+- `prs.comments.create` 与 `prs.review.submit` 在 PR 非 open（merged/closed）时一律拒绝：
+  `-32602`、消息 `PR is not open (state: …)`，不写入任何东西（只读的三个方法照常应答）。
 - `prs.review.summary { number }`：返回 `{ approvals, changes_requested, required, can_merge, blocking }`——
-  两个计数都排除 PR 作者自己的裁决；`required` 取自与合并闸**同一处**的策略（HEAD 快照树的
-  `.noa/policy.toml`，缺省 0），所以控制台说出的闸就是合并真正执行的闸；`blocking` 是服务端给出的
-  可读原因（"needs N more approvals"、"X requested changes"），空 = 该闸放行。head 工作区或快照缺失 → 404。
-
-**类型契约**：控制台消费的线类型（含六个浏览/比较方法的参数与结果）由 Rust 侧单一声明——
+  两个计数都排除 PR **创建者**（`created_by`，缺失时退回 `author`）自己的裁决；`required` 取自与合并闸
+  **同一处**的策略（**base 工作区 head 快照树**的 `.noa/policy.toml`，缺省 0），所以控制台说出的闸就是
+  合并真正执行的闸；`blocking` 是服务端给出的可读原因（"needs N more approvals"、"X requested changes"、
+  "1 change request" 单数，以及 base 策略读不出来时的 "base policy is unreadable: …"），
+  空 = 该闸放行。**base 策略读不出来时 `required` 为 `null`、`can_merge` 为 `false`**（与合并的 422
+  同源、fail closed）；base 工作区或快照缺失 → 404。
 `#[derive(TS)]` 在 `cargo test` 时导出到 `packages/webui/src/bindings/`（每类型一个文件），
 测试还会核对 bindings 目录里的文件与 `#[ts(export_to)]` 声明**完全一致**（无缺、无孤儿）。
 改了 Rust 结构而不提交生成的 TS，CI 会红。

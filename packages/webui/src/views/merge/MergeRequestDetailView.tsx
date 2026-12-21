@@ -28,7 +28,10 @@
 // The merge button stays ENABLED whatever the review gate says (the server
 // is the gate and answers 422); its `title` carries the first blocking
 // reason from `prs.review.summary`, the same read the Overview chip and the
-// discussion panel explain.
+// discussion panel explain. The requirement comes from the BASE tree's
+// policy (the trunk the merge lands on), which the author's branch cannot
+// switch off; when that policy is unreadable the server reports a closed
+// gate (`required: null`) and the chip says so.
 //
 // This is a read-once page: useAsyncData without polling (a detail view that
 // silently re-fetches under the reader is not a detail view).
@@ -342,8 +345,10 @@ export default defineComponent({
     function renderReviewChip() {
       const summary = reviewSummary.data.value;
       if (!summary) return null;
+      // An unreadable policy has no number to show: the pill's red light and
+      // the plain title carry it, and the discussion names the reason.
       const label =
-        summary.required > 0
+        summary.required !== null && summary.required > 0
           ? t("mr.review.overviewChip", { approvals: summary.approvals, required: summary.required })
           : t("mr.review.title");
       return (
@@ -445,7 +450,10 @@ export default defineComponent({
                     {activeTab.value === "discussion" ? (
                       <MrDiscussion
                         number={record.number}
-                        author={record.author}
+                        // The gate excludes the CREATOR (the identity the
+                        // server stamped), which is not the display author.
+                        author={record.created_by ?? record.author}
+                        state={record.state}
                         summary={reviewSummary.data.value}
                         summaryError={reviewSummary.error.value}
                         onReviewed={() => {

@@ -205,11 +205,70 @@ fn credential_shape(content: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Reads the policy from a NOA snapshot tree (the merge-time source: the
-/// base workspace's content governs the merge). Handles both storage
-/// shapes — flat names containing `/` (the importer's form) and nested
-/// `Tree` entries (the snapshot engine's form).
-pub async fn load_policy_from_noa_tree<O>(store: &O, tree_hash: &str) -> PushPolicy
+/// What a NOA snapshot tree says about its policy.
+///
+/// An ABSENT file is not an error: it is the empty policy (a repo that opts
+/// into nothing is checked for nothing). A file that does not PARSE is
+/// reported rather than defaulted -- the merge gate fails CLOSED on it
+/// ([`crate::server::pr_handlers::merge_pr`]) instead of silently reading
+/// a weakened or missing gate, which is exactly what a broken `[merge]`
+/// section would otherwise buy its author.
+#[derive(Debug, Clone)]
+pub enum PolicyRead {
+    Parsed(PushPolicy),
+    /// The TOML failed to parse; the parser's own message.
+    Malformed(String),
+}
+
+impl PolicyRead {
+    /// The rules, or `None` when the file is unreadable.
+    pub fn rules(self) -> Option<PushPolicy> {
+        match self {
+            PolicyRead::Parsed(policy) => Some(policy),
+            PolicyRead::Malformed(_) => None,
+        }
+    }
+
+    /// The parser's message when the policy is malformed.
+    pub fn malformed_message(&self) -> Option<&str> {
+        match self {
+            PolicyRead::Parsed(_) => None,
+            PolicyRead::Malformed(message) => Some(message),
+        }
+    }
+}
+
+/// The one path the policy lives at, committed in the repository.
+pub const POLICY_PATH: &str = ".noa/policy.toml";
+
+/// The reason a merge is blocked on a malformed policy, for the merge's 422
+/// body and the summary's `blocking` list alike: the parser's where-and-what
+/// on one line (its first line is the location, its last the finding; the
+/// source snippet in between is dropped), naming the file to fix.
+pub fn unreadable_reason(message: &str) -> String {
+    let lines = message
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>();
+    let summary = match (lines.first(), lines.last()) {
+        (Some(first), Some(last)) if first != last => format!("{first}: {last}"),
+        (Some(only), _) => only.to_string(),
+        (None, _) => "unreadable".to_string(),
+    };
+    format!("base policy is unreadable: {summary} ({POLICY_PATH})")
+}
+
+/// Reads the policy from a NOA snapshot tree -- the merge-time source (the
+/// BASE workspace's content governs the merge). Only the exact
+/// [`POLICY_PATH`] is accepted, in both storage shapes the tree can carry:
+/// a flat root entry named `.noa/policy.toml` (the importer's form) or a
+/// root `.noa` tree holding a `policy.toml` blob (the snapshot engine's
+/// nested form). A `policy.toml` at any OTHER depth -- a stray `docs/…` or
+/// a planted `zzz/…` -- is just another file: it never shadows the real one.
+///
+/// A store read that fails is an error (the caller maps a missing snapshot
+/// to its typed 404); it is never read as "no policy".
+pub async fn load_policy_from_noa_tree<O>(store: &O, tree_hash: &str) -> anyhow::Result<PolicyRead>
 where
     O: crate::object::ObjectStore + Clone + 'static,
 {
@@ -217,37 +276,188 @@ where
     let store = store.clone();
     let root = TreeId(tree_hash.to_string());
     let found = tokio::task::spawn(async move {
-        let mut pending = vec![root];
-        let mut policy_blob: Option<Vec<u8>> = None;
-        while let Some(id) = pending.pop() {
-            let tree = store.get_tree(&id).await?;
-            for e in tree.0 {
-                match e.kind {
-                    EntryKind::Tree => {
-                        pending.push(TreeId(e.id.clone()));
-                    }
-                    EntryKind::Gitlink => {}
-                    _ => {
-                        if (e.name == ".noa/policy.toml" || e.name == "policy.toml")
-                            && policy_blob.is_none()
-                        {
-                            policy_blob = Some(store.get_blob(&BlobId(e.id.clone())).await?);
-                        }
-                    }
-                }
-            }
+        let tree = store.get_tree(&root).await?;
+        // The flat form first: one root entry whose NAME carries the path,
+        // and the shape the importer writes, so it is the common case.
+        if let Some(flat) = tree
+            .0
+            .iter()
+            .find(|e| e.kind == EntryKind::Blob && e.name == POLICY_PATH)
+            .map(|e| BlobId(e.id.clone()))
+        {
+            return Ok(Some(store.get_blob(&flat).await?));
         }
-        Ok::<_, anyhow::Error>(policy_blob)
+        // The nested form: `.noa` is a tree, `policy.toml` its child.
+        let nested = match tree
+            .0
+            .iter()
+            .find(|e| e.kind == EntryKind::Tree && e.name == ".noa")
+        {
+            Some(dir) => {
+                let children = store.get_tree(&TreeId(dir.id.clone())).await?;
+                children
+                    .0
+                    .iter()
+                    .find(|e| e.kind == EntryKind::Blob && e.name == "policy.toml")
+                    .map(|e| BlobId(e.id.clone()))
+            }
+            None => None,
+        };
+        match nested {
+            Some(id) => Ok::<_, anyhow::Error>(Some(store.get_blob(&id).await?)),
+            None => Ok(None),
+        }
     })
     .await
-    .ok()
-    .and_then(|r| r.ok())
-    .flatten();
-    match found {
-        Some(bytes) => toml::from_str(&String::from_utf8_lossy(&bytes)).unwrap_or_else(|e| {
-            tracing::warn!("policy.toml malformed, treating as empty: {e}");
-            PushPolicy::default()
-        }),
-        None => PushPolicy::default(),
+    .map_err(|e| anyhow::anyhow!("policy read task panicked: {e}"))??;
+    Ok(match found {
+        Some(bytes) => match toml::from_str(&String::from_utf8_lossy(&bytes)) {
+            Ok(policy) => PolicyRead::Parsed(policy),
+            Err(error) => {
+                tracing::warn!("{POLICY_PATH} malformed on the base tree: {error}");
+                PolicyRead::Malformed(error.to_string())
+            }
+        },
+        None => PolicyRead::Parsed(PushPolicy::default()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use crate::object::{EntryKind, ObjectStore, RedbObjectStore, TreeEntries, TreeEntry};
+
+    async fn store() -> (tempfile::TempDir, RedbObjectStore) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = Arc::new(
+            redb::Database::builder()
+                .create(tmp.path().join("policy.redb"))
+                .unwrap(),
+        );
+        let store = RedbObjectStore::new(db).unwrap();
+        (tmp, store)
+    }
+
+    fn entry(name: &str, kind: EntryKind, id: &str) -> TreeEntry {
+        TreeEntry {
+            name: name.to_string(),
+            kind,
+            id: id.to_string(),
+        }
+    }
+
+    async fn blob(store: &RedbObjectStore, content: &[u8]) -> String {
+        store.put_blob(content).await.unwrap().0
+    }
+
+    async fn tree(store: &RedbObjectStore, entries: Vec<TreeEntry>) -> String {
+        store.put_tree(&TreeEntries(entries)).await.unwrap().0
+    }
+
+    async fn read(store: &RedbObjectStore, tree_hash: &str) -> PolicyRead {
+        load_policy_from_noa_tree(store, tree_hash).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_exact_path_is_read_in_both_storage_shapes() {
+        let (_tmp, store) = store().await;
+        let policy = blob(&store, b"[merge]\nrequired_approvals = 2\n").await;
+        let a = blob(&store, b"a").await;
+
+        // Flat: the importer's form, one root entry with a slash in its name.
+        let flat = tree(
+            &store,
+            vec![
+                entry("a.txt", EntryKind::Blob, &a),
+                entry(POLICY_PATH, EntryKind::Blob, &policy),
+            ],
+        )
+        .await;
+        let PolicyRead::Parsed(parsed) = read(&store, &flat).await else {
+            panic!("a well-formed policy must parse");
+        };
+        assert_eq!(parsed.merge.unwrap().required_approvals, 2);
+
+        // Nested: the snapshot engine's form, a `.noa` tree holding the file.
+        let dir = tree(&store, vec![entry("policy.toml", EntryKind::Blob, &policy)]).await;
+        let nested = tree(&store, vec![entry(".noa", EntryKind::Tree, &dir)]).await;
+        let PolicyRead::Parsed(parsed) = read(&store, &nested).await else {
+            panic!("a well-formed policy must parse");
+        };
+        assert_eq!(parsed.merge.unwrap().required_approvals, 2);
+    }
+
+    /// A `policy.toml` anywhere else is just a file: the old depth-first
+    /// "first found wins" search let a stray or planted copy shadow the
+    /// real policy -- and with it the approval gate.
+    #[tokio::test]
+    async fn a_policy_file_at_any_other_path_never_shadows_the_real_one() {
+        let (_tmp, store) = store().await;
+        let weak = blob(&store, b"[merge]\nrequired_approvals = 0\n").await;
+        let a = blob(&store, b"a").await;
+        let stray_dir = tree(&store, vec![entry("policy.toml", EntryKind::Blob, &weak)]).await;
+
+        // No real policy: a bare `policy.toml` at the root and copies under
+        // `docs/` and `zzz/` are ignored -- the empty policy, not a gate of 0.
+        let stray = tree(
+            &store,
+            vec![
+                entry("a.txt", EntryKind::Blob, &a),
+                entry("policy.toml", EntryKind::Blob, &weak),
+                entry("docs", EntryKind::Tree, &stray_dir),
+                entry("zzz", EntryKind::Tree, &stray_dir),
+            ],
+        )
+        .await;
+        let PolicyRead::Parsed(parsed) = read(&store, &stray).await else {
+            panic!("no real policy is the empty policy, not an error");
+        };
+        assert!(parsed.merge.is_none());
+
+        // The real one wins over a planted one, wherever a walk would have
+        // found the planted one first.
+        let real = blob(&store, b"[merge]\nrequired_approvals = 3\n").await;
+        let both = tree(
+            &store,
+            vec![
+                entry("zzz", EntryKind::Tree, &stray_dir),
+                entry(POLICY_PATH, EntryKind::Blob, &real),
+            ],
+        )
+        .await;
+        let PolicyRead::Parsed(parsed) = read(&store, &both).await else {
+            panic!("a well-formed policy must parse");
+        };
+        assert_eq!(parsed.merge.unwrap().required_approvals, 3);
+    }
+
+    /// Malformed is REPORTED, never defaulted: a broken `[merge]` section
+    /// must not read as "no gate". A wrong type is malformed too.
+    #[tokio::test]
+    async fn a_malformed_policy_is_reported_not_defaulted() {
+        let (_tmp, store) = store().await;
+        for broken in [
+            "[merge\nrequired_approvals = 1\n",
+            "[merge]\nrequired_approvals = \"one\"\n",
+            "merge = 7\n",
+        ] {
+            let id = blob(&store, broken.as_bytes()).await;
+            let root = tree(&store, vec![entry(POLICY_PATH, EntryKind::Blob, &id)]).await;
+            let loaded = read(&store, &root).await;
+            assert!(matches!(loaded, PolicyRead::Malformed(_)), "{broken:?}");
+            assert!(loaded.malformed_message().is_some(), "{broken:?}");
+        }
+    }
+
+    /// A tree the store does not have is an error, never "no policy".
+    #[tokio::test]
+    async fn a_missing_tree_is_an_error_not_an_empty_policy() {
+        let (_tmp, store) = store().await;
+        let err = load_policy_from_noa_tree(&store, "noa_missing_tree")
+            .await
+            .unwrap_err();
+        assert!(crate::error::is_object_not_found(&err), "{err}");
     }
 }

@@ -1,7 +1,7 @@
 //! HTTP handlers for the self-hosted PR API (P6#B2).
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
     Json,
 };
@@ -12,9 +12,10 @@ use crate::{
     merge::{extract_conflicts, merge_trees_recursive, ConflictResolution},
     object::{ObjectStore, TreeId},
     server::{
-        policy::PushPolicy,
+        policy::{unreadable_reason, PolicyRead},
         pr_store::{PrRecord, PrStore},
         review_store::ReviewGate,
+        user_registry::Identity,
     },
     snapshot::{
         content_addressed_snapshot_id_with_ts, find_merge_base, RedbSnapshotStore, Snapshot,
@@ -57,21 +58,25 @@ pub struct ConflictResponse {
 type ApiResult<T> = Result<Json<T>, (StatusCode, Json<serde_json::Value>)>;
 
 /// The policy governing a merge: the repo-carried `.noa/policy.toml` read
-/// from the HEAD snapshot's tree, answered together with that snapshot.
+/// from the BASE workspace head's snapshot tree -- the trunk the merge lands
+/// on, the one side the PR author does not control -- answered together with
+/// that snapshot (the merge reuses it as its "ours" side).
 ///
 /// ONE source for the verify-claim gate, the review gate (both in
 /// [`merge_pr`]) and the console's `prs.review.summary`, so the approval
-/// count the console explains is the count the gate enforces.
-pub async fn load_head_policy(
+/// count the console explains is the count the gate enforces. The read is
+/// strict: a file that does not parse comes back as [`PolicyRead::Malformed`]
+/// for the caller to fail CLOSED on, never defaulted to "no gate".
+pub async fn load_base_policy(
     state: &AppState,
-    head: &SnapshotId,
-) -> anyhow::Result<(Snapshot, PushPolicy)> {
+    base: &SnapshotId,
+) -> anyhow::Result<(Snapshot, PolicyRead)> {
     let snap_store: RedbSnapshotStore = state.snapshot_store()?;
     let obj_store = state.object_store()?;
-    let head_snap = snap_store.get(head).await?;
+    let base_snap = snap_store.get(base).await?;
     let policy =
-        crate::server::policy::load_policy_from_noa_tree(&obj_store, &head_snap.tree_hash).await;
-    Ok((head_snap, policy))
+        crate::server::policy::load_policy_from_noa_tree(&obj_store, &base_snap.tree_hash).await?;
+    Ok((base_snap, policy))
 }
 
 fn err_json(msg: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
@@ -100,8 +105,15 @@ fn pr_store(state: &AppState) -> &PrStore {
     &state.pr_store
 }
 
+/// Create a PR record. `author` is the client's free-text display name (the
+/// console sends a fixed `"noa"`); `created_by` is the RESOLVED identity the
+/// auth middleware inserted into the request -- stamped by the server over
+/// whatever the body carried, because the review gate excludes the creator's
+/// own verdicts by that name and must never take the client's word for it.
+/// The RPC lane passes the connection's identity the same way.
 pub async fn create_pr(
     State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
     Json(body): Json<CreatePrBody>,
 ) -> Result<(StatusCode, Json<PrRecord>), (StatusCode, Json<serde_json::Value>)> {
     if body.title.trim().is_empty() {
@@ -133,6 +145,7 @@ pub async fn create_pr(
             base: body.base,
             head: body.head,
             base_snapshot: base_ws.head.0.clone(),
+            created_by: Some(identity.name),
             author: body.author,
             created_at: jiff::Timestamp::now().as_second(),
             merge_snapshot: None,
@@ -351,17 +364,48 @@ pub async fn merge_pr(
     // the snapshot pinned when the PR was created (stale once either head
     // advances). Fall back to the pinned snapshot only when the heads share
     // no DAG ancestor, preserving the previous behavior for such histories.
+    //
     // Slice 7 — the merge-time verify gate (the strong form of "declare
     // on merge"): when the repo-carried policy demands it, a verification
     // claim (a kind="verify" run on the PR head's tree identity) must
     // exist server-side before the merge proceeds. Slice 3c adds the review
     // gate beside it. Both read ONE policy: the repo-carried
-    // `.noa/policy.toml` resolved from the HEAD snapshot's tree, the same
-    // source `prs.review.summary` reads, so the gate the console states is
-    // the gate the merge enforces.
-    let (head_snap, policy) = load_head_policy(&state, &head_ws.head)
-        .await
-        .map_err(err_json)?;
+    // `.noa/policy.toml` resolved from the BASE workspace head's snapshot
+    // tree -- the trunk the merge lands on. Reading the PR's own head would
+    // hand the gate to the author it gates (a `required_approvals = 0` on
+    // the branch switches it off, and the squash then persists the weakened
+    // policy onto the base). The same source `prs.review.summary` reads, so
+    // the gate the console states is the gate the merge enforces. A policy
+    // that does not PARSE fails CLOSED (422) instead of reading as no gate.
+    // A snapshot either side cannot produce is a typed 404 like its siblings.
+    let head_snap = match snap_store.get(&head_ws.head).await {
+        Ok(s) => s,
+        Err(e) if is_snapshot_not_found(&e) => {
+            return Err(not_found(format!(
+                "head snapshot not found: {}",
+                head_ws.head
+            )))
+        }
+        Err(e) => return Err(err_json(e)),
+    };
+    let (ours_snap, policy) = load_base_policy(&state, &base_ws.head).await.map_err(|e| {
+        if is_snapshot_not_found(&e) {
+            not_found(format!("base head snapshot not found: {}", base_ws.head))
+        } else {
+            err_json(e)
+        }
+    })?;
+    let policy = match policy {
+        PolicyRead::Parsed(policy) => policy,
+        PolicyRead::Malformed(message) => {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "error": format!("merge blocked: {}", unreadable_reason(&message))
+                })),
+            ));
+        }
+    };
     if let Some(rules) = policy.merge.as_ref() {
         if rules.require_verify_claim {
             let runs = state
@@ -387,7 +431,10 @@ pub async fn merge_pr(
         // Slice 3c — the review gate: `required_approvals` OTHER identities
         // must carry `approved` as their LATEST verdict, and no latest
         // `changes_requested` may stand, however many approvals do. The PR
-        // author's own verdicts never count either way. `0` — the default —
+        // CREATOR's own verdicts never count either way — the identity that
+        // created the record (`created_by`), not the display `author` the
+        // client sent, so a fixed console author or a spoofed one cannot
+        // turn the exclusion into a free self-approval. `0` — the default —
         // is no gate, so a policy file that predates the key parses and
         // behaves unchanged.
         if rules.required_approvals > 0 {
@@ -396,14 +443,18 @@ pub async fn merge_pr(
                 .list_reviews(number)
                 .await
                 .map_err(err_json)?;
-            let gate = ReviewGate::evaluate(&reviews, &record.author, rules.required_approvals);
+            let gate =
+                ReviewGate::evaluate(&reviews, record.gate_author(), rules.required_approvals);
             if !gate.can_merge() {
                 return Err((
                     StatusCode::UNPROCESSABLE_ENTITY,
                     Json(serde_json::json!({
                         "error": format!(
-                            "merge blocked: {} of {} approvals ({} change requests)",
-                            gate.counts.approvals, rules.required_approvals, gate.counts.changes_requested
+                            "merge blocked: {} of {} approvals ({} change request{})",
+                            gate.counts.approvals,
+                            rules.required_approvals,
+                            gate.counts.changes_requested,
+                            if gate.counts.changes_requested == 1 { "" } else { "s" }
                         )
                     })),
                 ));
@@ -430,26 +481,10 @@ pub async fn merge_pr(
             Err(e) => return Err(err_json(e)),
         },
     };
-    let ours_snap = match snap_store.get(&base_ws.head).await {
-        Ok(s) => s,
-        Err(e) if is_snapshot_not_found(&e) => {
-            return Err(not_found(format!(
-                "base head snapshot not found: {}",
-                base_ws.head
-            )))
-        }
-        Err(e) => return Err(err_json(e)),
-    };
-    let theirs_snap = match snap_store.get(&head_ws.head).await {
-        Ok(s) => s,
-        Err(e) if is_snapshot_not_found(&e) => {
-            return Err(not_found(format!(
-                "head snapshot not found: {}",
-                head_ws.head
-            )))
-        }
-        Err(e) => return Err(err_json(e)),
-    };
+    // Both heads were loaded (and their absence answered 404) by the gates
+    // above: `ours_snap` is the base head the policy came from, `head_snap`
+    // the PR head the verify claim names.
+    let theirs_snap = head_snap;
 
     let base_tree = object_store
         .get_tree(&TreeId(base_snap.tree_hash.clone()))
@@ -1071,7 +1106,7 @@ mod tests {
 
     use crate::server::review_store::ReviewVerdict;
 
-    /// A policy demanding one approval from someone other than the author.
+    /// A policy demanding one approval from someone other than the creator.
     const GATE_POLICY: &str = "[merge]\nrequired_approvals = 1\n";
 
     async fn upload_blob(app: &Router, content: &str) -> String {
@@ -1092,39 +1127,96 @@ mod tests {
             .to_string()
     }
 
-    /// The two-workspace topology with a repo policy committed on the head
-    /// side, exactly where the gate reads it from (the HEAD snapshot's
-    /// tree), and one open PR authored by `lab`.
-    async fn seed_open_pr_with_policy(app: &Router, policy: &str) -> u64 {
-        let base_tree = upload_tree(app, tree_entries("a.txt", "111")).await;
-        let policy_blob = upload_blob(app, policy).await;
-        let head_tree = upload_tree(
+    /// A request carrying the given bearer instead of the bootstrap token.
+    fn request_as(method: Method, uri: &str, bearer: &str, body: Option<String>) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("Authorization", format!("Bearer {bearer}"));
+        if let Some(b) = body {
+            builder = builder.header("content-type", "application/json");
+            builder.body(Body::from(b)).unwrap()
+        } else {
+            builder.body(Body::empty()).unwrap()
+        }
+    }
+
+    /// An operator user in the same database and their raw token: the role
+    /// the REST write lane admits, and the identity a PR is `created_by`.
+    async fn operator(db: &Arc<redb::Database>, name: &str) -> String {
+        AppState::new(Arc::clone(db))
+            .user_registry
+            .create(name, "operator")
+            .await
+            .unwrap()
+            .1
+    }
+
+    /// The two-workspace topology with the repo policy on the BASE side --
+    /// where the gate reads it -- an optional different policy on the head
+    /// side (the tree the PR author controls), and one open PR created by
+    /// the operator `lab` over the REST lane with the console's fixed
+    /// display author `"noa"` and a body-sent `created_by` it must lose
+    /// to the identity: the shape the product produces.
+    async fn seed_open_pr_with_base_policy(
+        app: &Router,
+        db: &Arc<redb::Database>,
+        base_policy: &str,
+        head_policy: Option<&str>,
+    ) -> u64 {
+        let base_policy_blob = upload_blob(app, base_policy).await;
+        let base_tree = upload_tree(
             app,
             serde_json::json!([
                 {"name": "a.txt", "id": "111", "kind": "Blob"},
-                {"name": "b.txt", "id": "222", "kind": "Blob"},
-                {"name": ".noa/policy.toml", "id": policy_blob, "kind": "Blob"},
+                {"name": ".noa/policy.toml", "id": base_policy_blob, "kind": "Blob"},
             ]),
         )
         .await;
+        let mut head_entries = vec![
+            serde_json::json!({"name": "a.txt", "id": "111", "kind": "Blob"}),
+            serde_json::json!({"name": "b.txt", "id": "222", "kind": "Blob"}),
+        ];
+        if let Some(head_policy) = head_policy {
+            let blob = upload_blob(app, head_policy).await;
+            head_entries
+                .push(serde_json::json!({"name": ".noa/policy.toml", "id": blob, "kind": "Blob"}));
+        }
+        let head_tree = upload_tree(app, serde_json::Value::Array(head_entries)).await;
         seed_workspace(app, "master", &base_tree, "lab", "base", 1000).await;
         seed_workspace(app, "feat-x", &head_tree, "lab", "head", 1000).await;
 
+        let lab = operator(db, "lab").await;
         let create_body = serde_json::json!({
             "title": "✨ Review me.",
             "body": "",
             "base": "master",
             "head": "feat-x",
-            "author": "lab"
+            "author": "noa",
+            "created_by": "ghost",
         })
         .to_string();
         let resp = app
             .clone()
-            .oneshot(request(Method::POST, "/api/v1/prs", Some(create_body)))
+            .oneshot(request_as(
+                Method::POST,
+                "/api/v1/prs",
+                &lab,
+                Some(create_body),
+            ))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::CREATED);
-        body_json(resp).await["number"].as_u64().unwrap()
+        let created = body_json(resp).await;
+        assert_eq!(
+            created["created_by"], "lab",
+            "the identity wins over the body"
+        );
+        assert_eq!(
+            created["author"], "noa",
+            "the display author is the client's text"
+        );
+        created["number"].as_u64().unwrap()
     }
 
     /// Record a reviewer verdict straight in the store: which store write
@@ -1163,8 +1255,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_review_gate_blocks_without_approvals() {
-        let (_tmp, _db, app) = make_app().await;
-        seed_open_pr_with_policy(&app, GATE_POLICY).await;
+        let (_tmp, db, app) = make_app().await;
+        seed_open_pr_with_base_policy(&app, &db, GATE_POLICY, None).await;
 
         let (status, body) = merge(&app).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -1178,8 +1270,8 @@ mod tests {
     #[tokio::test]
     async fn test_review_gate_passes_with_one_other_approval() {
         let (_tmp, db, app) = make_app().await;
-        seed_open_pr_with_policy(&app, GATE_POLICY).await;
-        review(&db, 1, "bob", ReviewVerdict::Approved).await;
+        let number = seed_open_pr_with_base_policy(&app, &db, GATE_POLICY, None).await;
+        review(&db, number, "bob", ReviewVerdict::Approved).await;
 
         let (status, body) = merge(&app).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -1187,12 +1279,15 @@ mod tests {
         assert!(body["merge_snapshot"].is_string());
     }
 
+    /// The exclusion keys on the CREATOR, not on the display author: the
+    /// console creates every PR with the fixed author `"noa"`, which is
+    /// nobody's identity, so keying on `author` excluded no one. `lab`
+    /// created this record and approves it -- alone, the gate still stands.
     #[tokio::test]
-    async fn test_review_gate_ignores_a_self_approval() {
+    async fn test_review_gate_ignores_the_creators_self_approval() {
         let (_tmp, db, app) = make_app().await;
-        seed_open_pr_with_policy(&app, GATE_POLICY).await;
-        // The author approving their own request changes nothing.
-        review(&db, 1, "lab", ReviewVerdict::Approved).await;
+        let number = seed_open_pr_with_base_policy(&app, &db, GATE_POLICY, None).await;
+        review(&db, number, "lab", ReviewVerdict::Approved).await;
 
         let (status, body) = merge(&app).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -1201,26 +1296,87 @@ mod tests {
             "merge blocked: 0 of 1 approvals (0 change requests)",
         );
         assert_pr_open(&app).await;
+
+        // Someone else is what the gate wants.
+        review(&db, number, "bob", ReviewVerdict::Approved).await;
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["state"], "merged");
+    }
+
+    /// The gate reads the BASE tree, not the PR's head: the author pushes
+    /// `required_approvals = 0` on their own branch and the trunk's
+    /// requirement still stands.
+    #[tokio::test]
+    async fn test_review_gate_reads_the_base_policy_not_the_heads() {
+        let (_tmp, db, app) = make_app().await;
+        let number = seed_open_pr_with_base_policy(
+            &app,
+            &db,
+            GATE_POLICY,
+            Some("[merge]\nrequired_approvals = 0\n"),
+        )
+        .await;
+
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            "merge blocked: 0 of 1 approvals (0 change requests)",
+        );
+        review(&db, number, "bob", ReviewVerdict::Approved).await;
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["state"], "merged");
+    }
+
+    /// A base policy that does not parse fails CLOSED: a broken `[merge]`
+    /// section must never read as "no gate" -- not without approvals, and
+    /// not with them.
+    #[tokio::test]
+    async fn test_review_gate_fails_closed_on_an_unreadable_base_policy() {
+        let (_tmp, db, app) = make_app().await;
+        let number = seed_open_pr_with_base_policy(
+            &app,
+            &db,
+            "[merge]\nrequired_approvals = \"one\"\n",
+            None,
+        )
+        .await;
+
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("merge blocked: base policy is unreadable"),
+            "{error}"
+        );
+        assert!(error.contains(".noa/policy.toml"), "{error}");
+
+        review(&db, number, "bob", ReviewVerdict::Approved).await;
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_pr_open(&app).await;
     }
 
     #[tokio::test]
     async fn test_review_gate_blocks_on_changes_requested_however_many_approve() {
         let (_tmp, db, app) = make_app().await;
-        seed_open_pr_with_policy(&app, GATE_POLICY).await;
-        review(&db, 1, "bob", ReviewVerdict::Approved).await;
-        review(&db, 1, "carol", ReviewVerdict::Approved).await;
-        review(&db, 1, "dave", ReviewVerdict::ChangesRequested).await;
+        let number = seed_open_pr_with_base_policy(&app, &db, GATE_POLICY, None).await;
+        review(&db, number, "bob", ReviewVerdict::Approved).await;
+        review(&db, number, "carol", ReviewVerdict::Approved).await;
+        review(&db, number, "dave", ReviewVerdict::ChangesRequested).await;
 
         let (status, body) = merge(&app).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(
             body["error"],
-            "merge blocked: 2 of 1 approvals (1 change requests)",
+            "merge blocked: 2 of 1 approvals (1 change request)",
         );
 
         // The LATEST verdict is the one that counts: dave approves, and the
         // gate that blocked on him opens.
-        review(&db, 1, "dave", ReviewVerdict::Approved).await;
+        review(&db, number, "dave", ReviewVerdict::Approved).await;
         let (status, body) = merge(&app).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["state"], "merged");
@@ -1232,11 +1388,100 @@ mod tests {
         // A policy file written before the key existed: it parses unchanged
         // and gates nothing, so even a standing change request does not
         // block the merge.
-        seed_open_pr_with_policy(&app, "[merge]\nrequire_verify_claim = false\n").await;
-        review(&db, 1, "bob", ReviewVerdict::ChangesRequested).await;
+        let number = seed_open_pr_with_base_policy(
+            &app,
+            &db,
+            "[merge]\nrequire_verify_claim = false\n",
+            None,
+        )
+        .await;
+        review(&db, number, "bob", ReviewVerdict::ChangesRequested).await;
 
         let (status, body) = merge(&app).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["state"], "merged");
+    }
+
+    /// `created_by` is the identity the middleware resolved, never the
+    /// body: the console's fixed author stays as display text and a
+    /// body-sent `created_by` is overwritten on both the operator and the
+    /// admin path.
+    #[tokio::test]
+    async fn test_create_pr_stamps_created_by_from_the_identity() {
+        let (_tmp, db, app) = make_app().await;
+        let base_tree = upload_tree(&app, tree_entries("a.txt", "111")).await;
+        seed_workspace(&app, "master", &base_tree, "lab", "base", 1000).await;
+        let lab = operator(&db, "lab").await;
+
+        for (bearer, expected) in [(lab.as_str(), "lab"), (TOKEN, "bootstrap")] {
+            let create_body = serde_json::json!({
+                "title": "✨ Mine.",
+                "body": "",
+                "base": "master",
+                "head": "master",
+                "author": "noa",
+                "created_by": "ghost",
+            })
+            .to_string();
+            let resp = app
+                .clone()
+                .oneshot(request_as(
+                    Method::POST,
+                    "/api/v1/prs",
+                    bearer,
+                    Some(create_body),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            let created = body_json(resp).await;
+            assert_eq!(created["created_by"], expected);
+            assert_eq!(
+                created["author"], "noa",
+                "the display author is the client's text"
+            );
+            let number = created["number"].as_u64().unwrap();
+            let resp = app
+                .clone()
+                .oneshot(request_as(
+                    Method::GET,
+                    &format!("/api/v1/prs/{number}"),
+                    bearer,
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(body_json(resp).await["created_by"], expected);
+        }
+    }
+
+    /// A head or base snapshot the store cannot produce is a typed 404 on
+    /// the merge path -- the policy load used to answer 500 -- like every
+    /// other missing snapshot in the handler.
+    #[tokio::test]
+    async fn test_merge_answers_404_for_a_missing_head_or_base_snapshot() {
+        async fn point(db: &Arc<redb::Database>, name: &str, head: &str) {
+            let mgr = AppState::new(Arc::clone(db)).workspace_manager().unwrap();
+            let mut ws = mgr.get(name).await.unwrap().unwrap();
+            ws.head = crate::snapshot::SnapshotId(head.to_string());
+            mgr.put(&ws).await.unwrap();
+        }
+
+        let (_tmp, db, app) = make_app().await;
+        seed_open_pr_with_base_policy(&app, &db, GATE_POLICY, None).await;
+        point(&db, "feat-x", "noa_missing_head").await;
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "head snapshot not found: noa_missing_head");
+
+        let (_tmp, db, app) = make_app().await;
+        seed_open_pr_with_base_policy(&app, &db, GATE_POLICY, None).await;
+        point(&db, "master", "noa_missing_base").await;
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(
+            body["error"],
+            "base head snapshot not found: noa_missing_base"
+        );
     }
 }
