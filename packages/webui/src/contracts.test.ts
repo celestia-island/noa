@@ -7,7 +7,7 @@ import { NOA_MESSAGES } from "./i18n/messages";
 //
 //   * no `.vue` file may exist in the package (the family builds TSX only,
 //     so an eventual tairitsu port does not have to re-author a template
-//     dialect),
+//     dialect; MUT: M10b),
 //   * no view may put a refresh affordance back (the family retired refresh
 //     buttons — polling + the footer's freshness light replaced them),
 //   * the shell is built on hikari's `HkAdminShell`, not a hand-rolled
@@ -15,8 +15,8 @@ import { NOA_MESSAGES } from "./i18n/messages";
 //   * no view ships an inline `<style>` block (styling lives in the sheet so
 //     themes can restyle it),
 //   * every sidebar route exists in the router table,
-//   * views read data through the gateway only — never `fetch` — so the
-//     PLANA transport swap touches one adapter and no page.
+//   * views read data through the gateway only — never `fetch` (MUT: M15) —
+//     so the PLANA transport swap touches one adapter and no page.
 //
 // Source text comes through Vite's glob (the same mechanism the family's
 // other source-contract tests use), so the file needs no Node typings.
@@ -37,7 +37,7 @@ const VIEW_ENTRIES = ENTRIES.filter(([path]) => path.startsWith("./views/"));
 // glyphs, the composable that used to register the slot, and the label keys.
 const REFRESH = /RefreshCw|RefreshCcw|RotateCw|RotateCcw|refreshAction|useRefresh|common\.refresh|[Rr]efresh(Btn|Button|Icon|Action)\b/;
 // The shape no glyph list can catch: a control wired straight to a lane's
-// reload(). (A retry inside an ERROR state is legitimate — it is the only
+// reload() (MUT: M8c). (A retry inside an ERROR state is legitimate — it is the only
 // way out of one — so this pin is scoped to the page body's click handlers.)
 const RELOAD_CONTROL = /onClick=\{[^}]*\.reload\(/;
 
@@ -89,15 +89,16 @@ describe("console chrome contracts", () => {
   });
 
   it("declares page actions in the canonical slots", () => {
-    // A custom slot string rides AFTER the canonical ranks, so a page that
-    // means "search" or "the primary action" must name the slot, not a string.
+    // A custom slot string rides AFTER the canonical ranks (MUT: M21), so a
+    // page that means "search" or "the primary action" must name the slot,
+    // not a string.
     expect(RAW["./views/SearchView.tsx"] ?? "").toContain("PageActionSlot.Search");
     expect(RAW["./views/merge/MergeRequestDetailView.tsx"] ?? "").toContain("PageActionSlot.Primary");
   });
 
   it("reads only keys the English table defines", () => {
     // The reverse of the dead-key pin: a key a page READS must exist. This is
-    // the pin that catches a prune that removed a live key.
+    // the pin that catches a prune that removed a live key (MUT: M28).
     const defined = new Set(Object.keys(NOA_MESSAGES["en"] ?? {}));
     const dynamicPrefixes: string[] = [];
     const missing: string[] = [];
@@ -115,8 +116,8 @@ describe("console chrome contracts", () => {
   });
 
   it("carries no dead message key", () => {
-    // Keys the console defines but never reads are translation debt: every
-    // locale must carry them, and a reader can never reach them. Dynamic
+    // Keys the console defines but never reads are translation debt (MUT:
+    // M20): every locale must carry them, and a reader can never reach them. Dynamic
     // prefixes ("users.role." + role) keep every key sharing the prefix.
     const used = new Set<string>();
     const dynamicPrefixes: string[] = [];

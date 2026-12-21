@@ -12,8 +12,10 @@ import { router } from "./router";
 //
 //   * exactly ONE status band on every route — a real page rendering its own
 //     `.s-status-bar` is the double-band regression, and only mounting the
-//     real pages catches it (a stub page proves nothing about pages),
+//     real pages catches it (a stub page proves nothing about pages; MUT: M5b),
 //   * the grouped navigation and the header's project picker are present,
+//     translated in the chosen locale (MUT: M7b), with the active row marked
+//     (MUT: M13),
 //   * with a token configured the shell renders instead of the connect
 //     surface, and the two catalogue reads (repos + prs) go out with the
 //     bearer header.
