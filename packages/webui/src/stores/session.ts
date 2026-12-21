@@ -55,6 +55,7 @@ export const useSessionStore = defineStore("session", {
      *  typo must not log the user out, it just reports the failure there. */
     async connect(base: string, token: string): Promise<boolean> {
       const wasConfigured = this.configured;
+      const previous = { base: serverBaseUrl(), token: serverToken() };
       setServerConfig(base.trim(), token.trim());
       this.serverUrl = serverBaseUrl();
       // The explicit probe owns its 401: the hook that ends a session on a
@@ -62,7 +63,13 @@ export const useSessionStore = defineStore("session", {
       const ok = await withUnauthorizedSuppressed(() => this.probe());
       if (ok) {
         this.configured = true;
-      } else if (!wasConfigured) {
+      } else if (wasConfigured) {
+        // The working credential goes back where it was: a refused re-apply
+        // must not leave the rejected token in storage, where the very next
+        // request would 401 and end the session.
+        setServerConfig(previous.base, previous.token);
+        this.serverUrl = previous.base;
+      } else {
         clearServerConfig();
         this.configured = false;
       }

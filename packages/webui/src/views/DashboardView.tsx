@@ -2,6 +2,7 @@ import { computed, defineComponent, ref } from "vue";
 import { RouterLink, useRouter } from "vue-router";
 
 import {
+  HkAlert,
   HkCard,
   HkPageHeader,
   HkStatCard,
@@ -10,7 +11,7 @@ import {
 
 import { gateway } from "@/api/gateway";
 import { GatewayError, type MergeRequestRecord } from "@/api/types";
-import { useAsyncData } from "@/composables/useAsyncData";
+import { useAsyncData, useErrorCopy } from "@/composables/useAsyncData";
 import { PageState } from "@/components/PageState";
 import { useRelativeTime, useT } from "@/i18n";
 import { useSessionStore } from "@/stores/session";
@@ -118,11 +119,22 @@ export default defineComponent({
         mergeRequests.loading.value ||
         (usersVisible.value && users.loading.value),
     );
-    const firstError = computed(
-      () =>
-        projects.error.value ??
-        mergeRequests.error.value ??
-        (usersVisible.value ? users.error.value : null),
+    // Per lane: an error is HARD only when that lane never loaded; a failed
+    // poll over data already on screen is reported by the stale line below
+    // and never replaces the body.
+    const firstLoadError = computed(() =>
+      (projects.error.value && !projects.data.value ? projects.error.value : null) ??
+      (mergeRequests.error.value && !mergeRequests.data.value ? mergeRequests.error.value : null) ??
+      (usersVisible.value && users.error.value && !users.data.value ? users.error.value : null),
+    );
+    const staleError = computed(() => {
+      if (firstLoadError.value) return null;
+      return projects.error.value ?? mergeRequests.error.value ?? (usersVisible.value ? users.error.value : null);
+    });
+    const errorCopy = useErrorCopy(firstLoadError, t);
+    const staleCopy = useErrorCopy(staleError, t);
+    const staleText = computed(() =>
+      staleError.value ? staleCopy.value.title + " — " + staleCopy.value.description : "",
     );
 
     function reloadAll() {
@@ -141,14 +153,13 @@ export default defineComponent({
 
         <PageState
           loading={loading.value && !projects.data.value}
-          // A failed poll over a dashboard already on screen is not a wipe:
-          // the error state replaces the body only when nothing ever loaded.
-          error={projects.data.value ? null : firstError.value}
+          error={firstLoadError.value}
           onRetry={reloadAll}
         >
           {{
             default: () => (
               <>
+                {staleText.value ? <HkAlert variant="warning" message={staleText.value} /> : null}
                 <section class="noa-grid-cards">
                   <HkStatCard
                     label={t("dashboard.kpi.projects")}

@@ -95,6 +95,25 @@ describe("console chrome contracts", () => {
     expect(RAW["./views/merge/MergeRequestDetailView.tsx"] ?? "").toContain("PageActionSlot.Primary");
   });
 
+  it("reads only keys the English table defines", () => {
+    // The reverse of the dead-key pin: a key a page READS must exist. This is
+    // the pin that catches a prune that removed a live key.
+    const defined = new Set(Object.keys(NOA_MESSAGES["en"] ?? {}));
+    const dynamicPrefixes: string[] = [];
+    const missing: string[] = [];
+    for (const [path, source] of ENTRIES) {
+      for (const match of source.matchAll(/\bt\(\s*["'`]([a-zA-Z0-9_.]+\.)["'`]\s*\+/g)) {
+        dynamicPrefixes.push(match[1] ?? "");
+      }
+      for (const match of source.matchAll(/\bt\(\s*["'`](?:noa::)?([a-zA-Z0-9_.]+)["'`]/g)) {
+        const bare = match[1] ?? "";
+        if (defined.has(`noa::${bare}`) || dynamicPrefixes.some((prefix) => bare.startsWith(prefix))) continue;
+        missing.push(`${path}: ${bare}`);
+      }
+    }
+    expect(missing.join("\n")).toBe("");
+  });
+
   it("carries no dead message key", () => {
     // Keys the console defines but never reads are translation debt: every
     // locale must carry them, and a reader can never reach them. Dynamic

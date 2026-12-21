@@ -108,7 +108,8 @@ describe("session connect flow", () => {
       vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({}, 401));
       expect(await session.connect("http://noa.test", "typo")).toBe(false);
       expect(session.configured).toBe(true);
-      expect(window.localStorage.getItem("noa.server_token")).toBe("typo");
+      // The working credential is restored, the rejected one is not kept.
+      expect(window.localStorage.getItem("noa.server_token")).toBe("right");
     } finally {
       unregister();
     }

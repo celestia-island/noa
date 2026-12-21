@@ -85,10 +85,13 @@ describe("console shell (real router)", () => {
     setNoaLocale("zh-Hans");
     try {
       const wrapper = await mountAt("/projects");
-      const rows = wrapper.findAll(".hk-menu-sidebar-row").map((row) => row.text());
-      expect(rows.some((label) => label.includes("项目"))).toBe(true);
-      expect(rows.some((label) => /Projects/.test(label))).toBe(false);
-      wrapper.unmount();
+      try {
+        const rows = wrapper.findAll(".hk-menu-sidebar-row").map((row) => row.text());
+        expect(rows.some((label) => label.includes("项目"))).toBe(true);
+        expect(rows.some((label) => /Projects/.test(label))).toBe(false);
+      } finally {
+        wrapper.unmount();
+      }
     } finally {
       setNoaLocale("en");
     }
