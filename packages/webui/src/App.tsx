@@ -1,45 +1,115 @@
-import { HkToast } from "@celestia-island/hikari";
+import { computed, defineComponent, watch, watchEffect } from "vue";
+import { RouterView, useRoute } from "vue-router";
 
-import { ServerConfigBar } from "@/components/ServerConfigBar";
-import { useServerStore } from "@/stores/server";
+import {
+  HkAdminShell,
+  HkToast,
+  type HkFaceShellFooterSlot,
+  type HkFaceShellHeaderSlot,
+  type HkFaceShellSidebarSlot,
+} from "@celestia-island/hikari";
 
-export default function App() {
-  const store = useServerStore();
-  void store.refreshAll();
+import { useT } from "@/i18n";
+import { useProjectsStore } from "@/stores/projects";
+import { useSessionStore } from "@/stores/session";
+import ConnectView from "@/views/ConnectView";
 
-  return (
-    <div class="noa-app">
-      <header class="noa-header">
-        <div class="brand">
-          <strong>noa</strong>
-          <span>AI-native VCS</span>
-        </div>
-        <nav class="noa-nav">
-          <router-link to="/">Pull Requests</router-link>
-          <router-link to="/workspaces">Workspaces</router-link>
-          <router-link to="/snapshots">Snapshots</router-link>
-        </nav>
-        <ServerConfigBar />
-      </header>
-      <main class="noa-main">
-        <router-view />
-      </main>
-      {/* Toast host: hikari's useToast state is module-level reactive and
-          only HkToast renders it (teleported to the self-created overlay
-          root). Without a mounted host the HkTable copy layer writes the
-          clipboard but the "Copied" toast stays invisible. */}
-      <HkToast />
-      <style>{`
-        .noa-app { min-height: 100vh; display: flex; flex-direction: column; }
-        .noa-header { display: flex; align-items: center; gap: 24px; padding: 12px 24px; border-bottom: 1px solid var(--noa-border, #333); }
-        .brand { display: flex; align-items: baseline; gap: 8px; }
-        .brand strong { font-size: var(--text-lg, 1.125rem); }
-        .brand span { font-size: var(--text-xs, 0.75rem); opacity: 0.6; }
-        .noa-nav { display: flex; gap: 16px; flex: 1; }
-        .noa-nav a { color: inherit; text-decoration: none; }
-        .noa-nav a.router-link-active { font-weight: 600; }
-        .noa-main { flex: 1; padding: 24px; }
-      `}</style>
-    </div>
-  );
-}
+import { AppFooter } from "./app/AppFooter";
+import { AppHeader } from "./app/AppHeader";
+import { AppSidebar } from "./app/AppSidebar";
+import { ROUTE_META } from "./app/navigation";
+
+/**
+ * The console application shell.
+ *
+ * Composition, top to bottom: `HkAdminShell` (the family's document-mode
+ * shell: header band, sidebar/rail + mobile drawer, scroll viewport with
+ * keyed crossfade, fixed footer band, overlays slot) and the three zone
+ * components this console contributes — AppHeader (title + project picker
+ * + action cluster), AppSidebar (grouped navigation) and AppFooter (status
+ * pill + subject switcher + corner text).
+ *
+ * The shell owns every structural decision hikari already owns: the band
+ * geometry, the rail swap and its state machine, the drawer, the action-bar
+ * channel (`actions` / `centre`), the content crossfade key and the footer
+ * band. The console never re-implements one of those.
+ *
+ * When no server token is configured the console renders the connection
+ * surface INSTEAD of the shell: there is nothing to navigate, and showing
+ * an empty console would be the "a pile of empty pages" failure.
+ */
+export default defineComponent({
+  name: "NoaConsoleApp",
+  setup() {
+    const route = useRoute();
+    const { t } = useT();
+    const session = useSessionStore();
+    const projects = useProjectsStore();
+
+    // Boot probe: a stored token is not a session until the server answers.
+    if (session.configured) {
+      void session.probe();
+    }
+
+    // The project catalogue feeds the header picker and the project routes;
+    // it is loaded once per successful connection and refreshed on demand.
+    watch(
+      () => session.state,
+      (state) => {
+        if (state === "connected") void projects.load();
+      },
+      { immediate: true },
+    );
+
+    const pageTitle = computed(() => {
+      const meta = ROUTE_META[String(route.name ?? "")];
+      return meta ? t(meta.titleKey) : t("app.name");
+    });
+
+    // Document title follows the view, so a tab reads like a page title
+    // (the console's identity is the suffix).
+    watchEffect(() => {
+      document.title = t("app.documentTitle", { page: pageTitle.value });
+    });
+
+    return () => {
+      if (!session.configured) {
+        return <ConnectView />;
+      }
+      return (
+        <HkAdminShell
+          sidebarWidth="240px"
+          sidebarCollapsible
+          mobileBreakpoint={1024}
+          contentPadding="1.5rem"
+          contentKey={String(route.name ?? route.path)}
+          navTitle={t("nav.title")}
+          v-slots={{
+            header: ({ actions, center, compact, showHamburger, onHamburger, onOpenDrawer }: HkFaceShellHeaderSlot) => (
+              <AppHeader
+                title={pageTitle.value}
+                compact={compact}
+                showHamburger={showHamburger}
+                onHamburger={onHamburger}
+                onOpenDrawer={onOpenDrawer}
+                actions={actions ?? []}
+                centre={center}
+              />
+            ),
+            sidebar: ({ collapsed, onNavigate, inDrawer }: HkFaceShellSidebarSlot) => (
+              <AppSidebar
+                collapsed={collapsed}
+                inDrawer={inDrawer ?? false}
+                navTitle={t("nav.title")}
+                onNavigate={onNavigate}
+              />
+            ),
+            content: () => <RouterView />,
+            footer: ({ centre }: HkFaceShellFooterSlot) => <AppFooter centre={centre} />,
+            overlays: () => <HkToast />,
+          }}
+        />
+      );
+    };
+  },
+});

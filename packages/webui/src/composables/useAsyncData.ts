@@ -1,0 +1,130 @@
+// The console's data-loading primitive: one shape for every page.
+//
+// A page declares its loader once and gets back the four things every view
+// in this console shows — data, a loading flag, the failure, and a retry —
+// plus, for list/dashboard pages, the family's auto-refresh wiring
+// (`useAutoRefresh` on the 30 s page cadence). There is no refresh button
+// anywhere in the console (2026-12-03 family ruling): a page either polls
+// or shows data it loaded once, and a page that falls behind paints the
+// status bar's freshness light yellow, whose click re-runs the lane.
+
+import { computed, ref, shallowRef, type Ref } from "vue";
+
+import { PAGE_POLL_INTERVAL_MS, useAutoRefresh } from "@celestia-island/hikari";
+
+import { GatewayError } from "@/api/types";
+
+export interface AsyncDataOptions {
+  /** Load immediately on setup (default true). */
+  immediate?: boolean;
+  /** Poll on the family page cadence (list and dashboard pages only). */
+  poll?: boolean;
+  /** Lane label for the status bar's freshness popover (a resolved string,
+   *  so a locale switch reapplies it through the caller's own computed). */
+  label?: () => string;
+}
+
+export interface AsyncData<T> {
+  data: Ref<T | null>;
+  loading: Ref<boolean>;
+  error: Ref<GatewayError | null>;
+  reload: () => Promise<void>;
+  /** True once a loader has completed at least once. */
+  settled: Ref<boolean>;
+}
+
+export function useAsyncData<T>(loader: () => Promise<T>, options: AsyncDataOptions = {}): AsyncData<T> {
+  const data = shallowRef<T | null>(null) as Ref<T | null>;
+  const loading = ref(false);
+  const error = shallowRef<GatewayError | null>(null);
+  const settled = ref(false);
+
+  async function reload(): Promise<void> {
+    loading.value = true;
+    error.value = null;
+    try {
+      data.value = await loader();
+    } catch (caught) {
+      error.value = toGatewayError(caught);
+    } finally {
+      loading.value = false;
+      settled.value = true;
+    }
+  }
+
+  if (options.immediate !== false) {
+    void reload();
+  }
+
+  if (options.poll) {
+    useAutoRefresh(() => reload(), {
+      intervalMs: PAGE_POLL_INTERVAL_MS,
+      label: options.label,
+      loading,
+      error,
+    });
+  }
+
+  return { data, loading, error, reload, settled };
+}
+
+/** Normalize anything thrown inside a loader into the console's one error
+ *  type, so a page can key its copy off `kind` instead of parsing strings. */
+export function toGatewayError(caught: unknown): GatewayError {
+  if (caught instanceof GatewayError) return caught;
+  return new GatewayError(caught instanceof Error ? caught.message : String(caught), "unknown", 0);
+}
+
+export interface ErrorCopy {
+  title: string;
+  description: string;
+}
+
+/** The one place an error kind becomes user-facing copy. */
+export function useErrorCopy(
+  error: Ref<GatewayError | null>,
+  t: (key: string) => string,
+) {
+  return computed<ErrorCopy>(() => {
+    const kind = error.value?.kind ?? "unknown";
+    switch (kind) {
+      case "unauthorized":
+        return {
+          title: t("error.unauthorized.title"),
+          description: t("error.unauthorized.description"),
+        };
+      case "forbidden":
+        return {
+          title: t("error.forbidden.title"),
+          description: t("error.forbidden.description"),
+        };
+      case "notFound":
+        return {
+          title: t("error.notFound.title"),
+          description: t("error.notFound.description"),
+        };
+      case "network":
+        return {
+          title: t("error.network.title"),
+          description: t("error.network.description"),
+        };
+      case "server":
+        return {
+          title: t("error.server.title"),
+          description: t("error.server.description"),
+        };
+      default:
+        return {
+          title: t("error.title"),
+          description: error.value?.message || t("error.description"),
+        };
+    }
+  });
+}
+
+/** Shared timestamp formatting: one formatter for the whole console (the
+ *  active locale decides the format — no per-page `toLocaleString`). */
+export function formatWhen(epochSeconds: number, localeDate: (date: Date) => string): string {
+  if (!Number.isFinite(epochSeconds) || epochSeconds <= 0) return "—";
+  return localeDate(new Date(epochSeconds * 1000));
+}
