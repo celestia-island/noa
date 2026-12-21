@@ -1,22 +1,42 @@
 // The console's data gateway: ONE interface every page reads through, so the
 // transport underneath is replaceable without touching a view.
 //
-// Current adapter: the server's axum REST surface (`/api/v1/*`). The PLANA
-// step of this branch swaps the adapter for `@celestia-island/plana-rpc-client`
-// speaking the service profile (`plana-rpc-server`) over the same interface —
-// pages, stores and states keep working unchanged, which is exactly why the
-// interface exists.
+// Transport: `@celestia-island/plana-rpc-client` speaking the PLANA service
+// profile on `/api/rpc` — the WebSocket lane while it is up, the per-call HTTP
+// POST fallback on the same path when it is not (one method table, same
+// envelopes). The server replays its REST handlers behind that table, so every
+// result below is the REST body verbatim (`{ repos }` / `{ users }` envelopes
+// included, unwrapped here exactly as the REST adapter unwrapped them) and
+// every failure is a JSON-RPC error object mapped onto GatewayError. REST
+// stays on the server for curl / CI / git; the console carries one transport.
+
+import {
+  RpcClient,
+  RpcError,
+  type ConnectionState,
+  type ConnectionStateEvent,
+  type RpcClientOpts,
+} from "@celestia-island/plana-rpc-client";
+
+import type {
+  CreatePrBody,
+  ListPrsParams,
+  MergePrParams,
+  PrNumberParams,
+  RegisterRepoBody,
+  RepoNameParams,
+  RunsListParams,
+} from "@/bindings";
 
 import {
   GatewayError,
+  type ErrorKind,
   type MergeRequestRecord,
   type ProjectRecord,
   type RunRecord,
   type SnapshotRecord,
-  type TreeRecord,
   type UserRecord,
   type WorkspaceRecord,
-  type ErrorKind,
 } from "./types";
 
 export interface CreateMergeRequestInput {
@@ -71,7 +91,6 @@ export interface NoaGateway {
   listMirrorJobs(): Promise<MirrorJobRecord[]>;
   getGithubConfig(): Promise<{ configured: boolean }>;
   listGithubInstallations(): Promise<unknown[]>;
-  getTree(hash: string): Promise<TreeRecord[]>;
 }
 
 const SERVER_KEY = "noa.server_base_url";
@@ -80,7 +99,7 @@ const TOKEN_KEY = "noa.server_token";
 /** Only a plausible absolute URL is accepted from storage/env: an `||`
  *  chain would happily pass the literal string "undefined" (stale
  *  localStorage or an unset env var materialized into the bundle) and
- *  `fetch("undefined/api/...")` then resolves against the page origin. */
+ *  a request to `undefined/api/...` then resolves against the page origin. */
 export function serverBaseUrl(): string {
   const candidates = [
     safeStorageGet(SERVER_KEY),
@@ -111,53 +130,43 @@ export function hasServerToken(): boolean {
   return serverToken().length > 0;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  const token = serverToken();
-  if (token) headers["Authorization"] = `Bearer ${token}`;
+// ── the RPC transport ─────────────────────────────────────────
 
-  let response: Response;
-  try {
-    response = await fetch(`${serverBaseUrl()}${path}`, {
-      ...init,
-      headers: { ...headers, ...(init?.headers ?? {}) },
-    });
-  } catch (error) {
-    throw new GatewayError(
-      error instanceof Error ? error.message : String(error),
-      "network",
-      0,
-    );
-  }
+/** The path the WebSocket upgrade and the HTTP POST fallback share
+ *  (`server::rpc::RPC_PATH`). */
+const RPC_PATH = "/api/rpc";
 
-  if (!response.ok) {
-    const status = response.status;
-    const message = await errorMessage(response);
-    // A rejected credential ends the session: the server answered 401 to a
-    // token it no longer accepts, so the console drops to the connect
-    // surface instead of rendering a shell full of unauthorized pages.
-    if (status === 401) onUnauthorized();
-    throw new GatewayError(message || `HTTP ${status}`, kindForStatus(status), status);
-  }
-  if (response.status === 204) return undefined as T;
-  return (await response.json()) as T;
+/** The fleet's JSON-RPC error codes, as far as the console distinguishes
+ *  them (plana `jsonrpc::error_codes`): -32005 is every auth refusal (a
+ *  rejected credential, a role the method does not admit), -32603 the
+ *  internal error. The rest are told apart by `data.http_status`. */
+const AUTH_ERROR = -32005;
+const INTERNAL_ERROR = -32603;
+
+/** The slice of the PLANA RPC client the gateway drives: the client's public
+ *  surface narrowed to what the transport uses, so a test can stand a
+ *  recording fake in for the real dialer (`setRpcClientFactory`). */
+export interface RpcClientLike {
+  readonly state: ConnectionState;
+  readonly transportTier: string;
+  readonly latencyMs: number | null;
+  call<T>(method: string, params?: unknown): Promise<T>;
+  connect(): void;
+  disconnect(): Promise<void>;
+  on(event: "state", handler: (event: ConnectionStateEvent) => void): () => void;
 }
 
-/** The server's error bodies are `{ "error": "…" }` JSON when they have
- *  one (repo_registry, pr_handlers), plain text otherwise, and EMPTY for the
- *  middleware's own 401/403/429. Prefer the structured message; never leak a
- *  raw HTML/stack page into the UI. */
-async function errorMessage(response: Response): Promise<string> {
-  const text = await response.text().catch(() => "");
-  if (!text) return "";
-  try {
-    const parsed = JSON.parse(text) as { error?: unknown; message?: unknown };
-    const structured = parsed.error ?? parsed.message;
-    if (typeof structured === "string" && structured.trim()) return structured.slice(0, 400);
-  } catch {
-    /* not JSON */
-  }
-  return text.startsWith("<") ? "" : text.slice(0, 400);
+/** Builds the client a gateway binds per (baseUrl, token). The default dials
+ *  for real; a test installs a recording fake instead. */
+export type RpcClientFactory = (opts: RpcClientOpts) => RpcClientLike;
+
+let rpcClientFactory: RpcClientFactory = (opts) => new RpcClient(opts);
+
+/** Install the client factory; returns the previous one so a test restores it. */
+export function setRpcClientFactory(factory: RpcClientFactory): RpcClientFactory {
+  const previous = rpcClientFactory;
+  rpcClientFactory = factory;
+  return previous;
 }
 
 let unauthorizedHandler: (() => void) | null = null;
@@ -202,70 +211,245 @@ function kindForStatus(status: number): ErrorKind {
   }
 }
 
-function query(params: Record<string, string | undefined>): string {
-  const search = new URLSearchParams();
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined && value !== "") search.set(key, value);
-  }
-  const text = search.toString();
-  return text ? `?${text}` : "";
+export interface FailureVerdict {
+  message: string;
+  kind: ErrorKind;
+  status: number;
+  conflicts?: string[];
 }
 
-export function createRestGateway(): NoaGateway {
+/** Read anything a call threw as the console's one error verdict. A JSON-RPC
+ *  error object is mapped by `data.http_status` first (401 → unauthorized,
+ *  403 → forbidden, 404 → notFound, 5xx → server), then by its code: an auth
+ *  refusal without a status is the guard's (forbidden), an internal error is
+ *  the server's, everything else — unknown method, rate limit, a 400/409/422
+ *  — is a refusal the copy cannot name, so it stays `unknown` with the
+ *  server's own message. The client's transport failures read as network
+ *  faults, except its `HTTP <status>` verdicts for a non-2xx POST. */
+export function classifyFailure(caught: unknown): FailureVerdict {
+  const error = asRpcError(caught);
+  if (!error) {
+    return { message: caught instanceof Error ? caught.message : String(caught), kind: "unknown", status: 0 };
+  }
+  const data = asRecord(error.data);
+  const status = typeof data?.http_status === "number" ? data.http_status : 0;
+  const conflicts = Array.isArray(data?.conflicts)
+    ? data.conflicts.filter((path): path is string => typeof path === "string")
+    : undefined;
+  if (error.kind === "transport" || error.kind === "timeout") {
+    const http = /^HTTP (\d{3})$/.exec(error.message);
+    if (!http) return { message: error.message, kind: "network", status: 0 };
+    const code = Number(http[1]);
+    return { message: error.message, kind: kindForStatus(code), status: code };
+  }
+  // The client's own HTTP-401 lane: a code-less `forbidden` ("unauthorized"),
+  // raised after it fired onAuthLost for the same response.
+  const unauthenticated = status === 401 || (error.kind === "forbidden" && error.code === undefined);
+  let kind: ErrorKind;
+  if (unauthenticated) kind = "unauthorized";
+  else if (status === 403 || error.kind === "forbidden" || error.code === AUTH_ERROR) kind = "forbidden";
+  else if (status === 404) kind = "notFound";
+  else if (status >= 500 || error.code === INTERNAL_ERROR) kind = "server";
+  else kind = "unknown";
+  return { message: error.message, kind, status: unauthenticated && status === 0 ? 401 : status, conflicts };
+}
+
+/** The client's error class — or another copy of it: a desktop shell that
+ *  bundles its own yields a different class with the same shape. */
+function asRpcError(caught: unknown): RpcError | null {
+  if (caught instanceof RpcError) return caught;
+  if (typeof caught === "object" && caught !== null && (caught as { name?: unknown }).name === "RpcError") {
+    return caught as RpcError;
+  }
+  return null;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+/** Unwrap a list envelope (`{ repos: [...] }`, `{ users: [...] }`): the RPC
+ *  result is the REST body verbatim, and pages never see the envelope. */
+function envelope<T>(body: unknown, key: string): T[] {
+  const rows = asRecord(body)?.[key];
+  return Array.isArray(rows) ? (rows as T[]) : [];
+}
+
+/** Named params without their absent members: `undefined` / `null` / `""` all
+ *  meant "no filter" on the REST twin's query string, and the server's
+ *  `Option<String>` fields read a missing member as None the same way. */
+function prune(params: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === "") continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+/** A NoaGateway over the PLANA RPC client, plus the lifecycle the session
+ *  store drives: the client is built per (baseUrl, token) and rebound when
+ *  the credential changes. */
+export interface RpcGateway extends NoaGateway {
+  /** The live client, or null before the first bind / after `disconnect`. */
+  client(): RpcClientLike | null;
+  /** Drop the current client (its socket authenticated as the previous
+   *  credential) and dial a fresh one for `baseUrl` / `getToken`. */
+  rebind(baseUrl: string, getToken?: () => string | null): RpcClientLike;
+  /** The client for the stored server config: bound on first use, and
+   *  re-bound whenever the stored address changed underneath (Settings →
+   *  Apply) or the installed factory was replaced (the tests' seam). */
+  ensureClient(): RpcClientLike;
+  /** Connection lifecycle of whichever client is bound; stable across rebinds. */
+  onState(handler: (event: ConnectionStateEvent) => void): () => void;
+  /** Drop the client — its socket and its recovery ladder — leaving storage alone. */
+  disconnect(): Promise<void>;
+}
+
+/** Build a gateway over one RPC client per (baseUrl, token). Without a base
+ *  the gateway follows the STORED server config (`gateway`, the instance the
+ *  app reads); the session store rebinds that one when the config changes. */
+export function createRpcGateway(baseUrl?: string, getToken: () => string | null = storedToken): RpcGateway {
+  let client: RpcClientLike | null = null;
+  let boundTo: string | null = null;
+  let boundBy: RpcClientFactory | null = null;
+  let detachClient: (() => void)[] = [];
+  const stateHandlers = new Set<(event: ConnectionStateEvent) => void>();
+  /** Bumped by every auth loss the client itself reports (its `onAuthLost`,
+   *  fired on the HTTP-401 lane before the call rejects). A call that then
+   *  fails with a 401-mapped error fires the hook only when the count did
+   *  not move since the call started: otherwise the client already fired it,
+   *  for that very failure. */
+  let authLostSeq = 0;
+  /** Bumped by every bind: a client a later rebind replaced is STALE — an
+   *  HTTP request it had in flight can still land a 401 after the new
+   *  credential was accepted, and that verdict belongs to a session that no
+   *  longer exists. Both auth-loss paths check it before touching the hook. */
+  let generation = 0;
+
+  function release(): void {
+    const previous = client;
+    if (!previous) return;
+    client = null;
+    boundTo = null;
+    boundBy = null;
+    for (const detach of detachClient) detach();
+    detachClient = [];
+    previous.disconnect().catch(() => undefined);
+  }
+
+  function bind(url: string, token: () => string | null = getToken): RpcClientLike {
+    release();
+    const boundGeneration = ++generation;
+    const dialled = rpcClientFactory({
+      baseUrl: url,
+      rpcPath: RPC_PATH,
+      getToken: token,
+      // The default pins localhost to the HTTP-only tier; the console wants
+      // the push lane there too (the client's `local` auto-detection).
+      local: false,
+      onAuthLost: () => {
+        if (boundGeneration !== generation) return;
+        authLostSeq += 1;
+        onUnauthorized();
+      },
+    });
+    client = dialled;
+    boundTo = url;
+    boundBy = rpcClientFactory;
+    detachClient = [dialled.on("state", (event) => stateHandlers.forEach((handler) => handler(event)))];
+    dialled.connect();
+    return dialled;
+  }
+
+  function ensureClient(): RpcClientLike {
+    const followsStorage = baseUrl === undefined;
+    if (client && boundBy === rpcClientFactory && (!followsStorage || boundTo === serverBaseUrl())) return client;
+    // No credential, no dial: a logged-out console must not resurrect a
+    // tokenless client (which would only collect 401s). The refusal is local,
+    // so it does not trip the hook — that is for the server's verdicts.
+    if (!getToken()) {
+      throw new GatewayError("no access token configured", "unauthorized", 401);
+    }
+    return bind(baseUrl ?? serverBaseUrl(), getToken);
+  }
+
+  function translate(caught: unknown, method: string, authLostAtStart: number, caller: RpcClientLike): GatewayError {
+    if (caught instanceof GatewayError) return caught;
+    const verdict = classifyFailure(caught);
+    // The hook fires for the client that is STILL bound — a call that was in
+    // flight on a client a rebind replaced speaks for a dead session.
+    if (verdict.kind === "unauthorized" && authLostSeq === authLostAtStart && client === caller) onUnauthorized();
+    return new GatewayError(verdict.message || `${method} failed`, verdict.kind, verdict.status, verdict.conflicts);
+  }
+
+  async function invoke<T>(method: string, params: unknown): Promise<T> {
+    const active = ensureClient();
+    const authLostAtStart = authLostSeq;
+    try {
+      return await active.call<T>(method, params);
+    } catch (caught) {
+      throw translate(caught, method, authLostAtStart, active);
+    }
+  }
+
   return {
-    async probe() {
-      await request<unknown>("/api/v1/repos");
+    client: () => client,
+    rebind: bind,
+    ensureClient,
+    onState: (handler) => {
+      stateHandlers.add(handler);
+      return () => stateHandlers.delete(handler);
     },
-    listProjects: async () => {
-      // `repo_registry::list_repos` answers `{ "repos": [...] }`.
-      const body = await request<{ repos?: ProjectRecord[] }>("/api/v1/repos");
-      return body.repos ?? [];
+    disconnect: async () => {
+      release();
     },
-    getProject: (name) => request<ProjectRecord>(`/api/v1/repos/${encodeURIComponent(name)}`),
+
+    // ── the method table (server::rpc::METHOD_TABLE) ──
+    probe: async () => {
+      await invoke<unknown>("system.health", {});
+    },
+    listProjects: async () => envelope<ProjectRecord>(await invoke<unknown>("repos.list", {}), "repos"),
+    getProject: (name) => invoke<ProjectRecord>("repos.get", { name } satisfies RepoNameParams),
     registerProject: (input) =>
       // `initialize_empty: true` selects the server's create-only lane: a name
       // that already exists answers 409 instead of the legacy upsert silently
       // rewriting the existing project's default branch and description.
-      request<ProjectRecord>("/api/v1/repos", {
-        method: "POST",
-        body: JSON.stringify({ ...input, initialize_empty: true }),
-      }),
+      invoke<ProjectRecord>("repos.register", { ...input, initialize_empty: true } satisfies RegisterRepoBody),
+    // limit/offset stay unset: the server's ListPrsParams defaults them.
     listMergeRequests: (params = {}) =>
-      request<MergeRequestRecord[]>(
-        `/api/v1/prs${query({ repo: params.repo, state: params.state, base: params.base })}`,
+      invoke<MergeRequestRecord[]>(
+        "prs.list",
+        prune({ repo: params.repo, base: params.base, state: params.state } satisfies Pick<ListPrsParams, "repo" | "base" | "state">),
       ),
-    getMergeRequest: (number) => request<MergeRequestRecord>(`/api/v1/prs/${number}`),
-    createMergeRequest: (input) =>
-      request<MergeRequestRecord>("/api/v1/prs", { method: "POST", body: JSON.stringify(input) }),
+    getMergeRequest: (number) => invoke<MergeRequestRecord>("prs.get", { number } satisfies PrNumberParams),
+    createMergeRequest: (input) => invoke<MergeRequestRecord>("prs.create", input satisfies CreatePrBody),
     mergeMergeRequest: (number, squash) =>
-      request<MergeRequestRecord>(`/api/v1/prs/${number}/merge`, {
-        method: "POST",
-        body: JSON.stringify({ squash }),
-      }),
-    closeMergeRequest: (number) =>
-      request<MergeRequestRecord>(`/api/v1/prs/${number}/close`, { method: "POST" }),
-    listSnapshots: () => request<SnapshotRecord[]>("/api/v1/snapshots"),
-    listWorkspaces: () => request<WorkspaceRecord[]>("/api/v1/workspaces"),
-    listUsers: async () => {
-      // The handler answers `{ users: [...] }` (its admin-only read); the
-      // gateway unwraps so pages never see the envelope.
-      const body = await request<{ users: UserRecord[] }>("/api/v1/users");
-      return body.users ?? [];
-    },
-    listRuns: (repo) => request<RunRecord[]>(`/api/v1/repos/${encodeURIComponent(repo)}/runs`),
-    listMirrorJobs: () => request<MirrorJobRecord[]>("/api/v1/mirror/jobs"),
-    getGithubConfig: () => request<{ configured: boolean }>("/api/v1/github/config"),
+      invoke<MergeRequestRecord>("prs.merge", { number, squash } satisfies MergePrParams),
+    closeMergeRequest: (number) => invoke<MergeRequestRecord>("prs.close", { number } satisfies PrNumberParams),
+    listSnapshots: () => invoke<SnapshotRecord[]>("snapshots.list", {}),
+    listWorkspaces: () => invoke<WorkspaceRecord[]>("workspaces.list", {}),
+    listUsers: async () => envelope<UserRecord>(await invoke<unknown>("users.list", {}), "users"),
+    listRuns: (repo) => invoke<RunRecord[]>("runs.list", { repo } satisfies RunsListParams),
+    listMirrorJobs: () => invoke<MirrorJobRecord[]>("mirror.jobs.list", {}),
+    getGithubConfig: () => invoke<{ configured: boolean }>("github.config", {}),
     listGithubInstallations: async () => {
-      const body = await request<unknown>("/api/v1/github/installations");
+      // GitHub's own installation payload; the REST adapter tolerated a
+      // single object here, and so does this one.
+      const body = await invoke<unknown>("github.installations", {});
       return Array.isArray(body) ? body : [body];
     },
-    getTree: (hash) => request<TreeRecord[]>(`/api/v1/tree/${encodeURIComponent(hash)}`),
   };
 }
 
-/** The one gateway instance the app reads (swapped for the PLANA adapter
- *  when the transport lands, not per page). */
-export const gateway: NoaGateway = createRestGateway();
+/** The one gateway instance the app reads: bound to the stored server config
+ *  on first use, rebound by the session store when that config changes. */
+export const gateway: RpcGateway = createRpcGateway();
+
+function storedToken(): string | null {
+  const token = serverToken();
+  return token.length > 0 ? token : null;
+}
 
 function safeStorageGet(key: string): string | null {
   try {

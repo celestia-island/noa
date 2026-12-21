@@ -16,6 +16,9 @@ importers:
       '@celestia-island/hikari':
         specifier: ^0.55
         version: 0.55.585(@types/three@0.185.4)(pinia@4.1.0(@vue/devtools-api@8.2.1)(typescript@6.0.3)(vue@3.5.47(typescript@6.0.3)))(three@0.185.1)(vue@3.5.47(typescript@6.0.3))
+      '@celestia-island/plana-rpc-client':
+        specifier: ^0.2
+        version: 0.2.0
       pinia:
         specifier: ^4
         version: 4.1.0(@vue/devtools-api@8.2.1)(typescript@6.0.3)(vue@3.5.47(typescript@6.0.3))
@@ -27,16 +30,16 @@ importers:
         version: 5.6.1(@vue/compiler-sfc@3.5.47)(pinia@4.1.0(@vue/devtools-api@8.2.1)(typescript@6.0.3)(vue@3.5.47(typescript@6.0.3)))(rolldown@1.3.4)(vite@8.4.1(@types/node@26.6.11)(sass-embedded@1.108.2)(sass@1.108.2))(vue@3.5.47(typescript@6.0.3))
     devDependencies:
       '@vitejs/plugin-vue':
-        specifier: '^*'
+        specifier: ^*
         version: 6.1.1(vite@8.4.1(@types/node@26.6.11)(sass-embedded@1.108.2)(sass@1.108.2))(vue@3.5.47(typescript@6.0.3))
       '@vitejs/plugin-vue-jsx':
-        specifier: '^*'
+        specifier: ^*
         version: 5.1.7(supports-color@8.1.1)(vite@8.4.1(@types/node@26.6.11)(sass-embedded@1.108.2)(sass@1.108.2))(vue@3.5.47(typescript@6.0.3))
       '@vue/test-utils':
-        specifier: '^*'
+        specifier: ^*
         version: 2.6.0(@vue/compiler-dom@3.5.47)(@vue/server-renderer@3.5.47)(vue@3.5.47(typescript@6.0.3))
       happy-dom:
-        specifier: '^*'
+        specifier: ^*
         version: 21.0.4
       sass-embedded:
         specifier: ^1
@@ -45,13 +48,13 @@ importers:
         specifier: ~6.0
         version: 6.0.3
       vite:
-        specifier: '^*'
+        specifier: ^*
         version: 8.4.1(@types/node@26.6.11)(sass-embedded@1.108.2)(sass@1.108.2)
       vitest:
-        specifier: '^*'
+        specifier: ^*
         version: 5.1.2(@types/node@26.6.11)(happy-dom@21.0.4)(vite@8.4.1(@types/node@26.6.11)(sass-embedded@1.108.2)(sass@1.108.2))
       vue-tsc:
-        specifier: '^*'
+        specifier: ^*
         version: 3.3.14(typescript@6.0.3)
 
 packages:
@@ -265,6 +268,9 @@ packages:
 
   '@celestia-island/kirino@0.13.0':
     resolution: {integrity: sha512-6T8bMaqugQlEjnwBJ1RkbUfKez/wl1Q0c4/5wH6Xzq3K9yOtrPHVAnt75hlhas8ha8WX1UO45U3cbSdBgwkcYA==}
+
+  '@celestia-island/plana-rpc-client@0.2.0':
+    resolution: {integrity: sha512-EauEJD0v2WtqjPicdx21zY3/b23w0QuFpyWRezI53mgDaF6U92C67GVOFt0TP6WRCc0+3GRDOqrs10snNX+4CA==}
 
   '@celestia-island/tairitsu-host-client@0.1.0':
     resolution: {integrity: sha512-Ge8jNk5B8n1vfHyJBrhrAUKgaFIhWDvh40JrN/awgvJ0iXPO1BABCnj02bsjT+FYLg8QRCBt6jeTJXrI51OOtw==}
@@ -1721,6 +1727,10 @@ snapshots:
       pinia: 4.1.0(@vue/devtools-api@8.2.1)(typescript@6.0.3)(vue@3.5.47(typescript@6.0.3))
 
   '@celestia-island/kirino@0.13.0': {}
+
+  '@celestia-island/plana-rpc-client@0.2.0':
+    dependencies:
+      '@celestia-island/tairitsu-transport': 0.2.0
 
   '@celestia-island/tairitsu-host-client@0.1.0': {}
 

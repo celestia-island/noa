@@ -41,11 +41,15 @@ export type ErrorKind = "unauthorized" | "forbidden" | "notFound" | "network" | 
 export class GatewayError extends Error {
   readonly kind: ErrorKind;
   readonly status: number;
+  /** Colliding paths of a refused merge (`prs.merge` → 409), when the
+   *  server sent them: the RPC error carries them in `data.conflicts`. */
+  readonly conflicts?: string[];
 
-  constructor(message: string, kind: ErrorKind, status: number) {
+  constructor(message: string, kind: ErrorKind, status: number, conflicts?: string[]) {
     super(message);
     this.name = "GatewayError";
     this.kind = kind;
     this.status = status;
+    if (conflicts !== undefined) this.conflicts = conflicts;
   }
 }

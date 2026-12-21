@@ -1,11 +1,13 @@
 import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { nextTick } from "vue";
 
 import App from "./App";
+import { setRpcClientFactory } from "./api/gateway";
 import { installNoaI18n } from "./i18n";
 import { router } from "./router";
+import { FakeRpcHub, canned } from "@/test/rpcFake";
 
 // The shell contract, observed through the REAL app + REAL router on the
 // routes a user actually opens:
@@ -17,41 +19,34 @@ import { router } from "./router";
 //     translated in the chosen locale (MUT: M7b), with the active row marked
 //     (MUT: M13),
 //   * with a token configured the shell renders instead of the connect
-//     surface, and the two catalogue reads (repos + prs) go out with the
-//     bearer header.
+//     surface, and the catalogue reads (repos + prs) go out over the RPC
+//     client built with the stored credential.
 //
-// The network is stubbed at `fetch` with the server's REAL envelope shapes
-// (`{ repos: [...] }`, `{ users: [...] }`) — the shapes the pages unwrap.
+// The RPC client is a recording fake answering with the server's REAL
+// envelope shapes (`{ repos: [...] }`, `{ users: [...] }`) — the shapes the
+// pages unwrap.
 
 const PROJECTS = [{ name: "demo", description: "Demo", default_branch: "main", origin: "manual", created_us: 1_700_000_000_000_000 }];
 
-function jsonResponse(body: unknown): Response {
-  return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
-}
-
 describe("console shell (real router)", () => {
-  let fetchMock: ReturnType<typeof vi.fn>;
+  let hub: FakeRpcHub;
 
   beforeEach(() => {
     setActivePinia(createPinia());
     installNoaI18n();
     window.localStorage.setItem("noa.server_base_url", "http://noa.test");
     window.localStorage.setItem("noa.server_token", "test-token");
-    fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.endsWith("/api/v1/repos")) return jsonResponse({ repos: PROJECTS });
-      if (url.endsWith("/api/v1/prs")) return jsonResponse([]);
-      if (url.endsWith("/api/v1/snapshots")) return jsonResponse([]);
-      if (url.endsWith("/api/v1/users")) return jsonResponse({ users: [] });
-      if (url.endsWith("/api/v1/mirror/jobs")) return jsonResponse([]);
-      if (url.endsWith("/api/v1/github/config")) return jsonResponse({ configured: false });
-      return jsonResponse([]);
+    hub = new FakeRpcHub();
+    setRpcClientFactory(hub.factory);
+    hub.respond = canned({
+      "system.health": { status: "ok" },
+      "repos.list": { repos: PROJECTS },
+      "prs.list": [],
+      "snapshots.list": [],
+      "users.list": { users: [] },
+      "mirror.jobs.list": [],
+      "github.config": { configured: false },
     });
-    vi.stubGlobal("fetch", fetchMock);
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
   });
 
   async function mountAt(path: string) {
@@ -99,12 +94,16 @@ describe("console shell (real router)", () => {
     }
   });
 
-  it("sends the bearer token and unwraps the repos envelope", async () => {
+  it("builds the client with the stored credential and unwraps the repos envelope", async () => {
     const wrapper = await mountAt("/projects");
-    const reposCall = fetchMock.mock.calls.find((call) => String(call[0]).endsWith("/api/v1/repos"));
-    expect(reposCall).toBeDefined();
-    const init = reposCall?.[1] as RequestInit | undefined;
-    expect((init?.headers as Record<string, string>)?.Authorization).toBe("Bearer test-token");
+    // The one client every read went through, dialed at the RPC path with the
+    // token getter the stored credential backs (read per call, so rotation works).
+    const reposCalls = hub.calls("repos.list");
+    expect(reposCalls.length).toBeGreaterThan(0);
+    expect(reposCalls[0]?.params).toEqual({});
+    const { baseUrl, rpcPath, getToken } = hub.latest.constructedWith;
+    expect({ baseUrl, rpcPath }).toEqual({ baseUrl: "http://noa.test", rpcPath: "/api/rpc" });
+    expect(getToken()).toBe("test-token");
     // The picker shows the project the envelope carried.
     expect(wrapper.text()).toContain("demo");
     wrapper.unmount();
