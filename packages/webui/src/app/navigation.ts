@@ -129,6 +129,7 @@ export const ROUTE_META: Record<string, RouteMeta> = {
   github: { titleKey: "nav.githubBridge", navKey: "github" },
   search: { titleKey: "search.title", navKey: "search" },
   settings: { titleKey: "settings.title", navKey: "settings" },
+  notFound: { titleKey: "error.notFound.title" },
 };
 
 /** The sidebar row that is active for a matched route: exact route match
@@ -171,8 +172,3 @@ export const PROJECT_TAB_BY_ROUTE: Record<string, string> = {
   projectRuns: "runs",
 };
 
-/** True when the matched route lives inside a project (the header picker and
- *  the sidebar's project group both key off this). */
-export function isProjectRoute(routeName: string | undefined | null): boolean {
-  return !!routeName && routeName in PROJECT_TAB_BY_ROUTE;
-}

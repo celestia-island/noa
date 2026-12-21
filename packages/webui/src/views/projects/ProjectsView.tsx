@@ -54,6 +54,15 @@ export default defineComponent({
         ? `${errorCopy.value.title} — ${errorCopy.value.description}`
         : undefined,
     );
+    // Hard failure = nothing ever loaded (the scaffold's error state replaces
+    // the body); a failed poll over rows already on screen is a banner, so a
+    // refresh miss never wipes data the user was reading.
+    const hardError = computed(() =>
+      catalogue.error.value && rows.value.length === 0 ? errorText.value : undefined,
+    );
+    const staleError = computed(() =>
+      catalogue.error.value && rows.value.length > 0 ? errorText.value : undefined,
+    );
 
     // Newest registration first: the catalogue is a "what is new here" list
     // before it is an alphabetical one.
@@ -88,13 +97,14 @@ export default defineComponent({
     const createError = ref<GatewayError | null>(null);
     const draftName = ref("");
     const draftDescription = ref("");
-    const draftBranch = ref("main");
+    // The server's own default for a fresh repository is `master`.
+    const draftBranch = ref("master");
     const createCopy = useErrorCopy(createError, t);
 
     function openCreate() {
       draftName.value = "";
       draftDescription.value = "";
-      draftBranch.value = "main";
+      draftBranch.value = "master";
       createError.value = null;
       dialogOpen.value = true;
     }
@@ -206,7 +216,8 @@ export default defineComponent({
         title={t("projects.title")}
         subtitle={t("projects.subtitle")}
         loading={catalogue.loading.value}
-        error={errorText.value}
+        error={hardError.value}
+        staleError={staleError.value}
         rows={rows.value}
         columns={columns.value}
         rowKey="name"

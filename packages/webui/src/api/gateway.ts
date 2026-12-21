@@ -131,15 +131,48 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   if (!response.ok) {
-    const body = await response.text().catch(() => "");
-    throw new GatewayError(
-      body.slice(0, 400) || `HTTP ${response.status}`,
-      kindForStatus(response.status),
-      response.status,
-    );
+    const status = response.status;
+    const message = await errorMessage(response);
+    // A rejected credential ends the session: the server answered 401 to a
+    // token it no longer accepts, so the console drops to the connect
+    // surface instead of rendering a shell full of unauthorized pages.
+    if (status === 401) onUnauthorized();
+    throw new GatewayError(message || `HTTP ${status}`, kindForStatus(status), status);
   }
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
+}
+
+/** The server's error bodies are `{ "error": "…" }` JSON when they have
+ *  one (repo_registry, pr_handlers), plain text otherwise, and EMPTY for the
+ *  middleware's own 401/403/429. Prefer the structured message; never leak a
+ *  raw HTML/stack page into the UI. */
+async function errorMessage(response: Response): Promise<string> {
+  const text = await response.text().catch(() => "");
+  if (!text) return "";
+  try {
+    const parsed = JSON.parse(text) as { error?: unknown; message?: unknown };
+    const structured = parsed.error ?? parsed.message;
+    if (typeof structured === "string" && structured.trim()) return structured.slice(0, 400);
+  } catch {
+    /* not JSON */
+  }
+  return text.startsWith("<") ? "" : text.slice(0, 400);
+}
+
+let unauthorizedHandler: (() => void) | null = null;
+
+/** Register what a 401 does to the session (the session store owns this:
+ *  forget the token so the connect surface returns). Returns the previous
+ *  handler so a test can restore it. */
+export function setUnauthorizedHandler(handler: (() => void) | null): (() => void) | null {
+  const previous = unauthorizedHandler;
+  unauthorizedHandler = handler;
+  return previous;
+}
+
+function onUnauthorized(): void {
+  unauthorizedHandler?.();
 }
 
 function kindForStatus(status: number): ErrorKind {
@@ -169,10 +202,20 @@ export function createRestGateway(): NoaGateway {
     async probe() {
       await request<unknown>("/api/v1/repos");
     },
-    listProjects: () => request<ProjectRecord[]>("/api/v1/repos"),
+    listProjects: async () => {
+      // `repo_registry::list_repos` answers `{ "repos": [...] }`.
+      const body = await request<{ repos?: ProjectRecord[] }>("/api/v1/repos");
+      return body.repos ?? [];
+    },
     getProject: (name) => request<ProjectRecord>(`/api/v1/repos/${encodeURIComponent(name)}`),
     registerProject: (input) =>
-      request<ProjectRecord>("/api/v1/repos", { method: "POST", body: JSON.stringify(input) }),
+      // `initialize_empty: true` selects the server's create-only lane: a name
+      // that already exists answers 409 instead of the legacy upsert silently
+      // rewriting the existing project's default branch and description.
+      request<ProjectRecord>("/api/v1/repos", {
+        method: "POST",
+        body: JSON.stringify({ ...input, initialize_empty: true }),
+      }),
     listMergeRequests: (params = {}) =>
       request<MergeRequestRecord[]>(
         `/api/v1/prs${query({ repo: params.repo, state: params.state, base: params.base })}`,

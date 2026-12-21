@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 
+import { NOA_MESSAGES } from "./i18n/messages";
+
 // Structural contracts for the console's chrome. Cheap source pins for rules
 // a rendering test cannot observe:
 //
@@ -12,19 +14,26 @@ import { describe, expect, it } from "vitest";
 //     header/nav/main skeleton,
 //   * no view ships an inline `<style>` block (styling lives in the sheet so
 //     themes can restyle it),
-//   * every sidebar route exists in the router table.
+//   * every sidebar route exists in the router table,
+//   * views read data through the gateway only — never `fetch` — so the
+//     PLANA transport swap touches one adapter and no page.
 //
 // Source text comes through Vite's glob (the same mechanism the family's
 // other source-contract tests use), so the file needs no Node typings.
 
-const RAW = import.meta.glob(["./**/*.ts", "./**/*.tsx", "./**/*.vue", "./**/*.scss"], {
+const RAW = import.meta.glob(["./**/*.ts", "./**/*.tsx", "./**/*.vue", "./**/*.scss", "!./**/*.test.*"], {
   query: "?raw",
   import: "default",
   eager: true,
 }) as Record<string, string>;
 
 const ENTRIES = Object.entries(RAW);
+const CHROME_ENTRIES = ENTRIES.filter(([path]) => path.startsWith("./views/") || path.startsWith("./app/") || path === "./App.tsx");
 const VIEW_ENTRIES = ENTRIES.filter(([path]) => path.startsWith("./views/"));
+
+// Every spelling a refresh affordance has worn in this family: the lucide
+// glyphs, the composable that used to register the slot, and the label keys.
+const REFRESH = /RefreshCw|RefreshCcw|RotateCw|RotateCcw|refreshAction|useRefresh|common\.refresh|[Rr]efresh(Btn|Button|Icon|Action)\b/;
 
 describe("console chrome contracts", () => {
   it("contains no .vue files", () => {
@@ -39,14 +48,14 @@ describe("console chrome contracts", () => {
     expect(app).toContain("footer:");
   });
 
-  it("registers no refresh affordance in any view", () => {
-    for (const [path, source] of VIEW_ENTRIES) {
-      expect(source, path).not.toMatch(/RefreshCw|RotateCw|refreshAction|useRefresh/);
+  it("registers no refresh affordance anywhere in the chrome", () => {
+    for (const [path, source] of CHROME_ENTRIES) {
+      expect(source, path).not.toMatch(REFRESH);
     }
   });
 
-  it("keeps styling out of the views", () => {
-    for (const [path, source] of VIEW_ENTRIES) {
+  it("keeps styling out of the chrome", () => {
+    for (const [path, source] of CHROME_ENTRIES) {
       expect(source.includes("<style"), path).toBe(false);
     }
   });
@@ -63,6 +72,39 @@ describe("console chrome contracts", () => {
         continue;
       }
       expect(router, route).toContain(`path: "${route}"`);
+    }
+  });
+
+  it("reads data only through the gateway, never fetch", () => {
+    for (const [path, source] of VIEW_ENTRIES) {
+      expect(source, path).not.toMatch(/\bfetch\s*\(/);
+    }
+  });
+
+  it("carries no dead message key", () => {
+    // Keys the console defines but never reads are translation debt: every
+    // locale must carry them, and a reader can never reach them. Dynamic
+    // prefixes ("users.role." + role) keep every key sharing the prefix.
+    const used = new Set<string>();
+    const dynamicPrefixes: string[] = [];
+    const everyKey = new Set(Object.keys(NOA_MESSAGES["en"] ?? {}).map((key) => key.replace(/^noa::/, "")));
+    for (const [, source] of ENTRIES) {
+      for (const match of source.matchAll(/\bt\(\s*["'`]([a-zA-Z0-9_.]+)["'`]/g)) {
+        used.add(match[1] ?? "");
+      }
+      for (const match of source.matchAll(/\bt\(\s*["'`]([a-zA-Z0-9_.]+\.)["'`]\s*\+/g)) {
+        dynamicPrefixes.push(match[1] ?? "");
+      }
+      // Keys reached by indirection (a nav row's labelKey, a route's titleKey)
+      // appear as bare literals: any literal that spells an existing key counts.
+      for (const match of source.matchAll(/["'`]([a-zA-Z0-9_.]+)["'`]/g)) {
+        if (everyKey.has(match[1] ?? "")) used.add(match[1] ?? "");
+      }
+    }
+    for (const key of Object.keys(NOA_MESSAGES["en"] ?? {})) {
+      const bare = key.replace(/^noa::/, "");
+      const reachable = used.has(bare) || used.has(key) || dynamicPrefixes.some((prefix) => bare.startsWith(prefix));
+      expect(reachable, `dead key: ${key}`).toBe(true);
     }
   });
 });

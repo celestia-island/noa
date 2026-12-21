@@ -1,88 +1,93 @@
-import { mount } from "@vue/test-utils";
+import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { nextTick } from "vue";
-
-import { createRouter, createWebHashHistory } from "vue-router";
 
 import App from "./App";
 import { installNoaI18n } from "./i18n";
+import { router } from "./router";
 
-// The shell contract, observed through a real mount:
+// The shell contract, observed through the REAL app + REAL router on the
+// routes a user actually opens:
 //
-//   * the console is ONE hikari shell (exactly one status band — the
-//     double-band regression is the shape this pins),
-//   * the three zones exist: grouped navigation on the left, the project
-//     picker in the header's centre, the status band at the bottom,
+//   * exactly ONE status band on every route — a real page rendering its own
+//     `.s-status-bar` is the double-band regression, and only mounting the
+//     real pages catches it (a stub page proves nothing about pages),
+//   * the grouped navigation and the header's project picker are present,
 //   * with a token configured the shell renders instead of the connect
-//     surface, and the project catalogue request is issued on boot.
+//     surface, and the two catalogue reads (repos + prs) go out with the
+//     bearer header.
 //
-// The network is stubbed at `fetch`: the shell's own probe + catalogue are
-// the only calls a first paint makes.
+// The network is stubbed at `fetch` with the server's REAL envelope shapes
+// (`{ repos: [...] }`, `{ users: [...] }`) — the shapes the pages unwrap.
 
-const PROJECTS = [
-  {
-    name: "demo",
-    description: "Demonstration project",
-    default_branch: "main",
-    origin: "manual",
-    created_us: 1_700_000_000_000_000,
-  },
-];
+const PROJECTS = [{ name: "demo", description: "Demo", default_branch: "main", origin: "manual", created_us: 1_700_000_000_000_000 }];
 
 function jsonResponse(body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status: 200,
-    headers: { "Content-Type": "application/json" },
-  });
+  return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
 }
 
-describe("console shell", () => {
+describe("console shell (real router)", () => {
+  let fetchMock: ReturnType<typeof vi.fn>;
+
   beforeEach(() => {
     setActivePinia(createPinia());
     installNoaI18n();
     window.localStorage.setItem("noa.server_base_url", "http://noa.test");
     window.localStorage.setItem("noa.server_token", "test-token");
-    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/api/v1/repos")) return jsonResponse(PROJECTS);
+      if (url.endsWith("/api/v1/repos")) return jsonResponse({ repos: PROJECTS });
       if (url.endsWith("/api/v1/prs")) return jsonResponse([]);
       if (url.endsWith("/api/v1/snapshots")) return jsonResponse([]);
       if (url.endsWith("/api/v1/users")) return jsonResponse({ users: [] });
+      if (url.endsWith("/api/v1/mirror/jobs")) return jsonResponse([]);
+      if (url.endsWith("/api/v1/github/config")) return jsonResponse({ configured: false });
       return jsonResponse([]);
-    }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
   });
 
-  it("renders one shell with navigation, project picker and status band", async () => {
-    const router = createRouter({
-      history: createWebHashHistory(),
-      routes: [
-        { path: "/", name: "dashboard", component: { template: "<div class='page-stub'>dashboard</div>" } },
-        { path: "/:pathMatch(.*)*", name: "notFound", component: { template: "<div />" } },
-      ],
-    });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
 
-    const wrapper = mount(App, {
-      global: { plugins: [router] },
-      attachTo: document.body,
-    });
+  async function mountAt(path: string) {
+    await router.replace(path);
     await router.isReady();
+    const wrapper = mount(App, { global: { plugins: [router] }, attachTo: document.body });
+    await flushPromises();
     await nextTick();
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    await nextTick();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await flushPromises();
+    return wrapper;
+  }
 
-    // One shell, one status band: the shell owns the band, pages never add
-    // a second one.
+  it.each(["/", "/projects", "/merge-requests", "/runs", "/users"])("renders exactly one status band on %s", async (path) => {
+    const wrapper = await mountAt(path);
     expect(wrapper.findAll(".s-status-bar")).toHaveLength(1);
-    // Grouped navigation from the nav model.
-    const rows = wrapper.findAll(".hk-menu-sidebar-row");
-    expect(rows.length).toBeGreaterThan(3);
-    expect(wrapper.text()).toContain("Projects");
-    // The footer's connection pill (the status light, not a hand-rolled dot).
-    expect(wrapper.html()).toContain("s-status-bar");
-    // The connected surface mounted instead of the connect card.
+    expect(wrapper.findAll(".hk-menu-sidebar-row").length).toBeGreaterThan(5);
     expect(wrapper.text()).not.toContain("Connect to a noa server");
+    wrapper.unmount();
+  });
 
+  it("highlights the sidebar row of the open route", async () => {
+    const wrapper = await mountAt("/merge-requests");
+    const active = wrapper.findAll(".hk-menu-sidebar-row[data-active]");
+    const labels = active.map((row) => row.text());
+    expect(labels.some((label) => label.includes("merge requests") || label.includes("Merge requests"))).toBe(true);
+    expect(labels.some((label) => label.includes("Dashboard"))).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("sends the bearer token and unwraps the repos envelope", async () => {
+    const wrapper = await mountAt("/projects");
+    const reposCall = fetchMock.mock.calls.find((call) => String(call[0]).endsWith("/api/v1/repos"));
+    expect(reposCall).toBeDefined();
+    const init = reposCall?.[1] as RequestInit | undefined;
+    expect((init?.headers as Record<string, string>)?.Authorization).toBe("Bearer test-token");
+    // The picker shows the project the envelope carried.
+    expect(wrapper.text()).toContain("demo");
     wrapper.unmount();
   });
 });

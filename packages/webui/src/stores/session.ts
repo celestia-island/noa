@@ -15,6 +15,7 @@ import {
   serverBaseUrl,
   serverToken,
   setServerConfig,
+  setUnauthorizedHandler,
 } from "@/api/gateway";
 import { GatewayError, type ErrorKind } from "@/api/types";
 
@@ -45,12 +46,24 @@ export const useSessionStore = defineStore("session", {
     needsSetup: (state) => !state.configured,
   },
   actions: {
-    /** Store a new address/token and probe it immediately. */
+    /** Store a new address/token and probe it. The session only becomes
+     *  `configured` once the server ACCEPTS the credential: the connect card
+     *  must stay on screen (with its failure copy) when the token is wrong,
+     *  instead of unmounting into a shell whose every page answers 401. A
+     *  previously working session keeps its shell — Settings → Apply with a
+     *  typo must not log the user out, it just reports the failure there. */
     async connect(base: string, token: string): Promise<boolean> {
+      const wasConfigured = this.configured;
       setServerConfig(base.trim(), token.trim());
       this.serverUrl = serverBaseUrl();
-      this.configured = hasServerToken();
-      return this.probe();
+      const ok = await this.probe();
+      if (ok) {
+        this.configured = true;
+      } else if (!wasConfigured) {
+        clearServerConfig();
+        this.configured = false;
+      }
+      return ok;
     },
     async probe(): Promise<boolean> {
       if (!hasServerToken()) {
@@ -75,6 +88,11 @@ export const useSessionStore = defineStore("session", {
         this.latencyMs = null;
         return false;
       }
+    },
+    /** Wire the gateway's 401 signal: a token the server rejects mid-session
+     *  ends the session (the connect surface returns with the address kept). */
+    watchUnauthorized(): void {
+      setUnauthorizedHandler(() => this.forgetToken());
     },
     forgetToken(): void {
       clearServerConfig();

@@ -114,6 +114,15 @@ export default defineComponent({
         ? `${errorCopy.value.title} — ${errorCopy.value.description}`
         : undefined,
     );
+    // Hard failure = nothing ever loaded (the scaffold's error state replaces
+    // the body); a failed poll over rows already on screen is a banner, so a
+    // refresh miss never wipes data the user was reading.
+    const hardError = computed(() =>
+      runsData.error.value && rows.value.length === 0 ? errorText.value : undefined,
+    );
+    const staleError = computed(() =>
+      runsData.error.value && rows.value.length > 0 ? errorText.value : undefined,
+    );
 
     // ── status filter (footer-centre subject switcher, ?status=) ────
     const status = computed<StatusFilter>(() => {
@@ -196,7 +205,8 @@ export default defineComponent({
         title={t("runs.title")}
         subtitle={t("runs.subtitle")}
         loading={runsData.loading.value}
-        error={errorText.value}
+        error={hardError.value}
+        staleError={staleError.value}
         rows={rows.value}
         columns={columns.value}
         rowKey="id"

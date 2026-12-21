@@ -9,7 +9,9 @@ import {
   HkInput,
   HkPageHeader,
   HkTable,
+  PageActionSlot,
   useActionBar,
+  useChromeActionSize,
 } from "@celestia-island/hikari";
 
 import { gateway } from "@/api/gateway";
@@ -203,17 +205,22 @@ export default defineComponent({
       if (value && value === query.value) void dataset.reload();
     }
 
+    // The canonical Search slot (SLOT_RANK seats it after the filter, before
+    // the window slot); the trigger rides the chrome size ladder so it stands
+    // flush with every other icon button in the cluster.
     const { setActions } = useActionBar();
+    const chromeSize = useChromeActionSize();
     setActions(
       () => [
         <HkIconButton
           key="search"
           icon="Search"
+          size={chromeSize.value}
           aria-label={t("common.search")}
           onClick={openSearch}
         />,
       ],
-      "custom:search",
+      PageActionSlot.Search,
     );
 
     function renderGroups() {

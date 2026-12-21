@@ -24,6 +24,7 @@ import {
   HkPageHeader,
   HkStatusPill,
   HkTable,
+  PageActionSlot,
   formatDateTime,
   useActionBar,
   type PillState,
@@ -95,7 +96,8 @@ export default defineComponent({
           sha: snapshot.id,
           message: snapshot.message,
           author: snapshot.author,
-          when: formatDateTime(snapshot.timestamp * 1000),
+          // Snapshot timestamps are microseconds (crate::now_micros).
+          when: formatDateTime(snapshot.timestamp / 1000),
         }));
     });
     const commitColumns = computed(() => [
@@ -186,7 +188,7 @@ export default defineComponent({
           {t("mr.detail.close")}
         </HkButton>,
       ];
-    }, "custom:mrmenu");
+    }, PageActionSlot.Primary);
 
     // One instance serves every /merge-requests/:number link: a new number is
     // a new resource, so the lane re-reads.

@@ -1,5 +1,5 @@
 import { computed, defineComponent } from "vue";
-import { RouterLink } from "vue-router";
+import { RouterLink, useRouter } from "vue-router";
 
 import {
   HkCard,
@@ -9,7 +9,7 @@ import {
 } from "@celestia-island/hikari";
 
 import { gateway } from "@/api/gateway";
-import type { MergeRequestRecord, ProjectRecord } from "@/api/types";
+import type { MergeRequestRecord } from "@/api/types";
 import { useAsyncData } from "@/composables/useAsyncData";
 import { PageState } from "@/components/PageState";
 import { useRelativeTime, useT } from "@/i18n";
@@ -30,6 +30,7 @@ export default defineComponent({
     const { t } = useT();
     const relativeTime = useRelativeTime();
     const session = useSessionStore();
+    const router = useRouter();
 
     const projects = useAsyncData(() => gateway.listProjects(), {
       poll: true,
@@ -39,10 +40,16 @@ export default defineComponent({
       poll: true,
       label: () => t("noa::nav.mergeRequests"),
     });
+    // `/users` is admin-only: for every other role it answers 403, which is
+    // an expected shape of this page, not a failure of it. The counter hides
+    // and nothing else changes.
     const users = useAsyncData(() => gateway.listUsers(), {
       poll: true,
       label: () => t("noa::nav.users"),
     });
+    const usersVisible = computed(
+      () => users.error.value === null || users.error.value.kind !== "forbidden",
+    );
     const snapshots = useAsyncData(() => gateway.listSnapshots(), { poll: true });
 
     const openMergeRequests = computed(() =>
@@ -74,20 +81,16 @@ export default defineComponent({
     );
 
     const reviewColumns = computed(() => [
-      { key: "number", title: tUnsafe("mr.col.number"), width: "5.5rem" },
-      { key: "title", title: tUnsafe("mr.col.title"), singleLine: true, minWidth: "16rem" },
-      { key: "author", title: tUnsafe("mr.col.author"), width: "8rem", singleLine: true },
-      { key: "created", title: tUnsafe("mr.col.created"), width: "8rem" },
+      { key: "number", title: t("mr.col.number"), width: "5.5rem" },
+      { key: "title", title: t("mr.col.title"), singleLine: true, minWidth: "16rem" },
+      { key: "author", title: t("mr.col.author"), width: "8rem", singleLine: true },
+      { key: "created", title: t("mr.col.created"), width: "8rem" },
     ]);
 
     const projectColumns = computed(() => [
-      { key: "name", title: tUnsafe("projects.col.name"), singleLine: true, minWidth: "10rem" },
-      { key: "branch", title: tUnsafe("projects.col.defaultBranch"), width: "10rem" },
+      { key: "name", title: t("projects.col.name"), singleLine: true, minWidth: "10rem" },
+      { key: "branch", title: t("projects.col.defaultBranch"), width: "10rem" },
     ]);
-
-    function tUnsafe(key: string): string {
-      return t(key);
-    }
 
     function mrLink(record: MergeRequestRecord): string {
       return record.repo ? `/projects/${record.repo}/merge-requests/${record.number}` : `/merge-requests/${record.number}`;
@@ -98,10 +101,16 @@ export default defineComponent({
     );
 
     const loading = computed(
-      () => projects.loading.value || mergeRequests.loading.value || users.loading.value,
+      () =>
+        projects.loading.value ||
+        mergeRequests.loading.value ||
+        (usersVisible.value && users.loading.value),
     );
     const firstError = computed(
-      () => projects.error.value ?? mergeRequests.error.value ?? users.error.value,
+      () =>
+        projects.error.value ??
+        mergeRequests.error.value ??
+        (usersVisible.value ? users.error.value : null),
     );
 
     function reloadAll() {
@@ -133,7 +142,7 @@ export default defineComponent({
                     tone="primary"
                     variant="chip"
                     clickable
-                    onClick={() => { window.location.hash = "#/projects"; }}
+                    onClick={() => { void router.push("/projects"); }}
                   />
                   <HkStatCard
                     label={t("dashboard.kpi.openMergeRequests")}
@@ -141,15 +150,17 @@ export default defineComponent({
                     tone={openMergeRequests.value.length > 0 ? "warning" : "muted"}
                     variant="chip"
                     clickable
-                    onClick={() => { window.location.hash = "#/merge-requests"; }}
+                    onClick={() => { void router.push("/merge-requests"); }}
                   />
-                  <HkStatCard
-                    label={t("dashboard.kpi.users")}
-                    value={users.data.value?.length ?? 0}
-                    variant="chip"
-                    clickable
-                    onClick={() => { window.location.hash = "#/users"; }}
-                  />
+                  {usersVisible.value ? (
+                    <HkStatCard
+                      label={t("dashboard.kpi.users")}
+                      value={users.data.value?.length ?? 0}
+                      variant="chip"
+                      clickable
+                      onClick={() => { void router.push("/users"); }}
+                    />
+                  ) : null}
                   <HkStatCard
                     label={t("dashboard.kpi.snapshots")}
                     value={snapshots.data.value?.length ?? 0}

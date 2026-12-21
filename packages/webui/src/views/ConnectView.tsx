@@ -1,8 +1,10 @@
 import { defineComponent, ref } from "vue";
+import { useRouter } from "vue-router";
 
 import { HkAlert, HkAuthCard, HkAuthScreen, HkButton, HkInput } from "@celestia-island/hikari";
 
 import { serverBaseUrl, serverToken } from "@/api/gateway";
+import { NOA_DOCS_URL } from "@/constants";
 import { useT } from "@/i18n";
 import { useSessionStore } from "@/stores/session";
 
@@ -22,6 +24,7 @@ export default defineComponent({
   setup() {
     const { t } = useT();
     const session = useSessionStore();
+    const router = useRouter();
     const base = ref(serverBaseUrl());
     const token = ref(serverToken());
     const busy = ref(false);
@@ -35,7 +38,7 @@ export default defineComponent({
         const ok = await session.connect(base.value, token.value);
         failed.value = !ok;
         if (ok) {
-          window.location.hash = "#/";
+          void router.replace("/");
         }
       } finally {
         busy.value = false;
@@ -44,7 +47,7 @@ export default defineComponent({
 
     return () => (
       <HkAuthScreen
-        compliance={[{ title: t("footer.docs"), url: "https://noa.docs.celestia.world" }]}
+        compliance={[{ title: t("footer.docs"), url: NOA_DOCS_URL }]}
       >
         <HkAuthCard
           title={t("connect.title")}

@@ -43,21 +43,28 @@ export const PageState = defineComponent({
         return <HkEmptyState loading fit="fill" />;
       }
       if (props.error) {
+        // Retry is offered for failures a retry can mend. A 403 cannot be
+        // retried into a 200 — the role is what it is — so the forbidden
+        // state explains itself and offers no dead button.
+        const retryable = props.error.kind !== "forbidden";
         return (
           <HkEmptyState
             fit="fill"
             boxed
             title={copy.value.title}
             description={copy.value.description}
-          >
-            {{
-              action: () => (
-                <HkButton variant="primary" size="sm" onClick={() => emit("retry")}>
-                  {t("common.retry")}
-                </HkButton>
-              ),
-            }}
-          </HkEmptyState>
+            v-slots={
+              retryable
+                ? {
+                    action: () => (
+                      <HkButton variant="primary" size="sm" onClick={() => emit("retry")}>
+                        {t("common.retry")}
+                      </HkButton>
+                    ),
+                  }
+                : undefined
+            }
+          />
         );
       }
       if (props.empty) {
@@ -78,8 +85,3 @@ export const PageState = defineComponent({
   },
 });
 
-/** Convenience for a page that caught a raw throw (rare — useAsyncData
- *  already normalizes): keeps the error prop contract single-typed. */
-export function normalizeError(caught: unknown): GatewayError {
-  return toGatewayError(caught);
-}

@@ -29,6 +29,13 @@ const routes: RouteRecordRaw[] = [
   { path: "/search", name: "search", component: () => import("@/views/SearchView") },
   { path: "/settings", name: "settings", component: () => import("@/views/SettingsView") },
 
+  // The previous console's routes: a bookmark or a link in an old PR body
+  // must land somewhere real, not on the 404 card.
+  { path: "/prs", redirect: "/merge-requests" },
+  { path: "/prs/:number", redirect: (to) => `/merge-requests/${String(to.params["number"])}` },
+  { path: "/workspaces", redirect: "/activity" },
+  { path: "/snapshots", redirect: "/activity" },
+
   { path: "/:pathMatch(.*)*", name: "notFound", component: () => import("@/views/NotFoundView") },
 ];
 

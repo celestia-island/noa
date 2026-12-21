@@ -58,7 +58,7 @@ export function installNoaI18n(): void {
     }
     installed = true;
   }
-  void setLocale(resolveInitialLocale());
+  applyDocumentLocale(resolveInitialLocale());
 }
 
 /** `?lang=` wins (a linkable, deep-linkable language), then the stored
@@ -103,7 +103,7 @@ export function setNoaLocale(locale: string): void {
   const normalized = normalizeLocale(locale);
   if (!normalized) return;
   safeStorageSet(STORAGE_KEY, normalized);
-  void setLocale(normalized);
+  applyDocumentLocale(normalized);
 }
 
 export interface NoaTranslate {
@@ -150,6 +150,17 @@ export function useT() {
     t,
     locale: activeLocale(),
   };
+}
+
+/** hikari's setLocale switches the message table but never touches the
+ *  document element; the page's language and direction are the host's to
+ *  declare (screen readers pick the voice, browsers pick Han glyph variants,
+ *  and Arabic lays out right-to-left). */
+function applyDocumentLocale(locale: NoaLanguage): void {
+  void setLocale(locale);
+  if (typeof document === "undefined") return;
+  document.documentElement.lang = locale;
+  document.documentElement.dir = locale === "ar" ? "rtl" : "ltr";
 }
 
 /** Localized relative time ("3 min ago", "刚刚", …).

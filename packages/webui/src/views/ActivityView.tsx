@@ -77,7 +77,8 @@ export default defineComponent({
       for (const snapshot of snapshots) {
         entries.push({
           id: `snapshot:${snapshot.id}`,
-          time: snapshot.timestamp * 1000,
+          // Snapshot timestamps are microseconds (crate::now_micros).
+          time: snapshot.timestamp / 1000,
           kindKey: "common.snapshot",
           actor: snapshot.author,
           subject: snapshot.message || snapshot.id.slice(0, 10),
@@ -111,6 +112,15 @@ export default defineComponent({
         ? `${errorCopy.value.title} — ${errorCopy.value.description}`
         : undefined,
     );
+    // Hard failure = nothing ever loaded (the scaffold's error state replaces
+    // the body); a failed poll over rows already on screen is a banner, so a
+    // refresh miss never wipes data the user was reading.
+    const hardError = computed(() =>
+      feed.error.value && rows.value.length === 0 ? errorText.value : undefined,
+    );
+    const staleError = computed(() =>
+      feed.error.value && rows.value.length > 0 ? errorText.value : undefined,
+    );
 
     const rows = computed(() =>
       (feed.data.value ?? []).map((entry) => ({
@@ -131,7 +141,8 @@ export default defineComponent({
       <HkAdminTablePage
         title={t("activity.title")}
         loading={feed.loading.value}
-        error={errorText.value}
+        error={hardError.value}
+        staleError={staleError.value}
         rows={rows.value}
         columns={columns.value}
         rowKey="id"

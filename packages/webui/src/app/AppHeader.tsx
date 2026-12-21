@@ -6,6 +6,7 @@ import {
   HkHeaderPicker,
   HkIconButton,
   HkLocalePicker,
+  useChromeActionSize,
   type HkPickerOption,
 } from "@celestia-island/hikari";
 
@@ -46,6 +47,9 @@ export const AppHeader = defineComponent({
     const projects = useProjectsStore();
     const { t } = useT();
     const locale = useLocale();
+    // The same size ladder every page action rides: a hard-coded 28 next to a
+    // 32 sibling reads as a different button family.
+    const chromeSize = useChromeActionSize();
 
     const currentProject = computed(() => {
       const fromRoute = route.params["project"];
@@ -80,7 +84,7 @@ export const AppHeader = defineComponent({
           <HkIconButton
             key="settings"
             icon="Settings"
-            size={28}
+            size={chromeSize.value}
             variant="ghost"
             aria-label={t("header.settings")}
             onClick={() => void router.push("/settings")}

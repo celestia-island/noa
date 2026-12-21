@@ -47,6 +47,7 @@ export default defineComponent({
     const projects = useProjectsStore();
 
     // Boot probe: a stored token is not a session until the server answers.
+    session.watchUnauthorized();
     if (session.configured) {
       void session.probe();
     }

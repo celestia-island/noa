@@ -99,7 +99,8 @@ describe("page roster", () => {
     window.localStorage.setItem("noa.server_token", "test-token");
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/api/v1/repos")) return jsonResponse([PROJECT]);
+      // The server's real envelope: `{ "repos": [...] }`.
+      if (url.endsWith("/api/v1/repos")) return jsonResponse({ repos: [PROJECT] });
       if (url.includes("/runs")) return jsonResponse([RUN]);
       if (url.includes("/api/v1/prs")) return jsonResponse([MR]);
       if (url.endsWith("/api/v1/snapshots")) return jsonResponse([]);

@@ -122,9 +122,3 @@ export function useErrorCopy(
   });
 }
 
-/** Shared timestamp formatting: one formatter for the whole console (the
- *  active locale decides the format — no per-page `toLocaleString`). */
-export function formatWhen(epochSeconds: number, localeDate: (date: Date) => string): string {
-  if (!Number.isFinite(epochSeconds) || epochSeconds <= 0) return "—";
-  return localeDate(new Date(epochSeconds * 1000));
-}
