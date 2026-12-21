@@ -179,6 +179,17 @@ pub trait ObjectStore: Send + Sync {
 
     async fn get_blob(&self, id: &BlobId) -> Result<Vec<u8>>;
     async fn has_blob(&self, id: &BlobId) -> Result<bool>;
+
+    /// The stored byte length of a blob, when the backend can report it
+    /// WITHOUT materialising the bytes (redb reads the value's length in
+    /// place). `Ok(None)` means "this backend cannot tell you" -- callers
+    /// that must bound an allocation then read the blob and check its length
+    /// afterwards. The default is `None`, so a new backend is honest by
+    /// omission instead of claiming a size it did not probe.
+    async fn blob_len(&self, _id: &BlobId) -> Result<Option<usize>> {
+        Ok(None)
+    }
+
     async fn put_tree(&self, entries: &TreeEntries) -> Result<TreeId>;
     async fn get_tree(&self, id: &TreeId) -> Result<TreeEntries>;
     async fn has_tree(&self, id: &TreeId) -> Result<bool>;

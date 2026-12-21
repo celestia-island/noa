@@ -76,6 +76,24 @@ impl ObjectStore for RedbObjectStore {
         .await?
     }
 
+    /// Length of the stored value, read in place: redb hands back a guard over
+    /// the mapped value, so this costs no copy of the blob bytes. A missing id
+    /// is `ObjectNotFound` (the same shape `get_blob` produces), so a caller
+    /// can 404 without ever touching the blob bytes.
+    async fn blob_len(&self, id: &BlobId) -> Result<Option<usize>> {
+        let db = self.db.clone();
+        let id = id.clone();
+        tokio::task::spawn_blocking(move || {
+            let txn = db.begin_read()?;
+            let table = txn.open_table(BLOBS)?;
+            match table.get(id.as_bytes())? {
+                Some(guard) => Ok(Some(guard.value().len())),
+                None => Err(NoaError::ObjectNotFound { id: id.0 }.into()),
+            }
+        })
+        .await?
+    }
+
     async fn put_tree(&self, entries: &TreeEntries) -> Result<TreeId> {
         let db = self.db.clone();
         let data = rmp_serde::to_vec(entries)?;
@@ -160,6 +178,33 @@ mod tests {
             .has_blob(&BlobId("nonexistent".to_string()))
             .await
             .unwrap());
+    }
+
+    /// The size accessor reports the stored length without a copy of the
+    /// bytes; a missing id is the same `ObjectNotFound` shape `get_blob`
+    /// produces, so the RPC lane can 404 it without loading anything.
+    #[tokio::test]
+    async fn test_blob_len_reports_the_stored_length_cheaply() {
+        let (_tmp, store) = make_store();
+        let id = store.put_blob(b"twelve bytes").await.unwrap();
+        assert_eq!(store.blob_len(&id).await.unwrap(), Some(12));
+
+        let cap_plus_one = vec![b'x'; 1024 * 1024 + 1];
+        let big = store.put_blob(&cap_plus_one).await.unwrap();
+        assert_eq!(
+            store.blob_len(&big).await.unwrap(),
+            Some(cap_plus_one.len())
+        );
+
+        let missing = store.blob_len(&BlobId("nonexistent".to_string())).await;
+        assert!(
+            missing
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<NoaError>())
+                .is_some_and(|error| matches!(error, NoaError::ObjectNotFound { .. })),
+            "a missing blob must be ObjectNotFound, got {missing:?}"
+        );
     }
 
     #[tokio::test]
