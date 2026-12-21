@@ -250,7 +250,10 @@ mod tests {
     #[test]
     fn diff_kind_serde_wire_is_stable() {
         assert_eq!(serde_json::to_value(DiffKind::Added).unwrap(), "Added");
-        assert_eq!(serde_json::to_value(DiffKind::Modified).unwrap(), "Modified");
+        assert_eq!(
+            serde_json::to_value(DiffKind::Modified).unwrap(),
+            "Modified"
+        );
         assert_eq!(serde_json::to_value(DiffKind::Deleted).unwrap(), "Deleted");
     }
 
