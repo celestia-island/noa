@@ -80,6 +80,20 @@ describe("console shell (real router)", () => {
     wrapper.unmount();
   });
 
+  it("renders the navigation translated in a non-English locale", async () => {
+    const { setNoaLocale } = await import("./i18n");
+    setNoaLocale("zh-Hans");
+    try {
+      const wrapper = await mountAt("/projects");
+      const rows = wrapper.findAll(".hk-menu-sidebar-row").map((row) => row.text());
+      expect(rows.some((label) => label.includes("项目"))).toBe(true);
+      expect(rows.some((label) => /Projects/.test(label))).toBe(false);
+      wrapper.unmount();
+    } finally {
+      setNoaLocale("en");
+    }
+  });
+
   it("sends the bearer token and unwraps the repos envelope", async () => {
     const wrapper = await mountAt("/projects");
     const reposCall = fetchMock.mock.calls.find((call) => String(call[0]).endsWith("/api/v1/repos"));

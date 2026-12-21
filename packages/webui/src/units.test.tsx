@@ -1,9 +1,6 @@
 import { mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { nextTick, ref } from "vue";
-
-import { HkEmptyState } from "@celestia-island/hikari";
 
 import { GatewayError } from "./api/types";
 import { createRestGateway, setUnauthorizedHandler } from "./api/gateway";
@@ -99,12 +96,34 @@ describe("session connect flow", () => {
     expect(session.state).toBe("connected");
   });
 
-  it("keeps a working session when a later apply fails", async () => {
+  it("keeps a working session when a later apply is refused (401 hook armed)", async () => {
+    // The hook that ends a session on a rejected token IS armed here, exactly
+    // as in the app: the explicit connect probe must mute it, or a typo in
+    // Settings ejects the user and destroys a good token.
     vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({ repos: [] }));
     const session = useSessionStore();
-    await session.connect("http://noa.test", "right");
-    vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({}, 401));
-    expect(await session.connect("http://noa.test", "typo")).toBe(false);
+    const unregister = session.watchUnauthorized();
+    try {
+      await session.connect("http://noa.test", "right");
+      vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({}, 401));
+      expect(await session.connect("http://noa.test", "typo")).toBe(false);
+      expect(session.configured).toBe(true);
+      expect(window.localStorage.getItem("noa.server_token")).toBe("typo");
+    } finally {
+      unregister();
+    }
+  });
+
+  it("stays unconfigured for the whole probe, not just at its end", async () => {
+    // A slow server: the connect card must stay mounted until the verdict.
+    let release!: (response: Response) => void;
+    vi.mocked(fetch).mockReturnValueOnce(new Promise<Response>((resolve) => { release = resolve; }));
+    const session = useSessionStore();
+    const pending = session.connect("http://noa.test", "maybe");
+    await Promise.resolve();
+    expect(session.configured).toBe(false);
+    release(jsonResponse({ repos: [] }));
+    expect(await pending).toBe(true);
     expect(session.configured).toBe(true);
   });
 });
@@ -148,8 +167,19 @@ describe("i18n helpers", () => {
     expect(normalizeLocale("en-US")).toBe("en");
   });
 
+  it("declares the language and direction on the document element", async () => {
+    const { setNoaLocale } = await import("./i18n");
+    setNoaLocale("ar");
+    expect(document.documentElement.lang).toBe("ar");
+    expect(document.documentElement.dir).toBe("rtl");
+    setNoaLocale("zh-Hans");
+    expect(document.documentElement.lang).toBe("zh-Hans");
+    expect(document.documentElement.dir).toBe("ltr");
+    setNoaLocale("en");
+  });
+
   it("renders a zh-Hans time word for an English browser", async () => {
-    const { setLocale, mergeMessages } = await import("@celestia-island/hikari");
+    const { setLocale } = await import("@celestia-island/hikari");
     // hikari ships the common.time bundle; install this package's tables first.
     const { installNoaI18n } = await import("./i18n");
     installNoaI18n();
@@ -157,6 +187,5 @@ describe("i18n helpers", () => {
     const relative = useRelativeTime();
     const twoMinsAgo = Date.now() - 2 * 60_000;
     expect(relative(twoMinsAgo)).toContain("分钟");
-    void mergeMessages;
   });
 });

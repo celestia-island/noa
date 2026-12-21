@@ -1,4 +1,4 @@
-import { computed, defineComponent } from "vue";
+import { computed, defineComponent, ref } from "vue";
 import { RouterLink, useRouter } from "vue-router";
 
 import {
@@ -9,7 +9,7 @@ import {
 } from "@celestia-island/hikari";
 
 import { gateway } from "@/api/gateway";
-import type { MergeRequestRecord } from "@/api/types";
+import { GatewayError, type MergeRequestRecord } from "@/api/types";
 import { useAsyncData } from "@/composables/useAsyncData";
 import { PageState } from "@/components/PageState";
 import { useRelativeTime, useT } from "@/i18n";
@@ -38,18 +38,30 @@ export default defineComponent({
     });
     const mergeRequests = useAsyncData(() => gateway.listMergeRequests(), {
       poll: true,
-      label: () => t("noa::nav.mergeRequests"),
+      label: () => t("mr.title"),
     });
     // `/users` is admin-only: for every other role it answers 403, which is
     // an expected shape of this page, not a failure of it. The counter hides
     // and nothing else changes.
-    const users = useAsyncData(() => gateway.listUsers(), {
-      poll: true,
-      label: () => t("noa::nav.users"),
-    });
-    const usersVisible = computed(
-      () => users.error.value === null || users.error.value.kind !== "forbidden",
+    const usersForbidden = ref(false);
+    const users = useAsyncData(
+      async () => {
+        try {
+          return await gateway.listUsers();
+        } catch (error) {
+          if (error instanceof GatewayError && error.kind === "forbidden") usersForbidden.value = true;
+          throw error;
+        }
+      },
+      {
+        poll: true,
+        label: () => t("noa::nav.users"),
+        // A 403 is a verdict about the role, not a transient failure: stop
+        // asking, keep the light green, hide the counter.
+        pause: usersForbidden,
+      },
     );
+    const usersVisible = computed(() => !usersForbidden.value);
     const snapshots = useAsyncData(() => gateway.listSnapshots(), { poll: true });
 
     const openMergeRequests = computed(() =>
@@ -129,7 +141,9 @@ export default defineComponent({
 
         <PageState
           loading={loading.value && !projects.data.value}
-          error={firstError.value}
+          // A failed poll over a dashboard already on screen is not a wipe:
+          // the error state replaces the body only when nothing ever loaded.
+          error={projects.data.value ? null : firstError.value}
           onRetry={reloadAll}
         >
           {{

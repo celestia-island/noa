@@ -161,6 +161,7 @@ async function errorMessage(response: Response): Promise<string> {
 }
 
 let unauthorizedHandler: (() => void) | null = null;
+let unauthorizedSuppressed = 0;
 
 /** Register what a 401 does to the session (the session store owns this:
  *  forget the token so the connect surface returns). Returns the previous
@@ -172,7 +173,20 @@ export function setUnauthorizedHandler(handler: (() => void) | null): (() => voi
 }
 
 function onUnauthorized(): void {
+  if (unauthorizedSuppressed > 0) return;
   unauthorizedHandler?.();
+}
+
+/** Run `body` with the 401 hook muted. The connect flow owns its own
+ *  failure: a wrong token typed into Settings must report THERE and leave a
+ *  working session standing, not trip the hook that ends the session. */
+export async function withUnauthorizedSuppressed<T>(body: () => Promise<T>): Promise<T> {
+  unauthorizedSuppressed += 1;
+  try {
+    return await body();
+  } finally {
+    unauthorizedSuppressed -= 1;
+  }
 }
 
 function kindForStatus(status: number): ErrorKind {

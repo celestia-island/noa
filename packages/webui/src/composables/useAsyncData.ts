@@ -22,6 +22,11 @@ export interface AsyncDataOptions {
   /** Lane label for the status bar's freshness popover (a resolved string,
    *  so a locale switch reapplies it through the caller's own computed). */
   label?: () => string;
+  /** Pause the lane: no polls while true, and the loader is not called (the
+   *  last data stands). A page sets this after a verdict that will not change
+   *  on its own — a 403 on an admin-only read — so the status light does not
+   *  stay yellow over a request that is never going to succeed. */
+  pause?: Ref<boolean> | (() => boolean);
 }
 
 export interface AsyncData<T> {
@@ -39,7 +44,10 @@ export function useAsyncData<T>(loader: () => Promise<T>, options: AsyncDataOpti
   const error = shallowRef<GatewayError | null>(null);
   const settled = ref(false);
 
+  const paused = () => (typeof options.pause === "function" ? options.pause() : (options.pause?.value ?? false));
+
   async function reload(): Promise<void> {
+    if (paused() && settled.value) return;
     loading.value = true;
     error.value = null;
     try {
@@ -62,6 +70,7 @@ export function useAsyncData<T>(loader: () => Promise<T>, options: AsyncDataOpti
       label: options.label,
       loading,
       error,
+      visible: () => !paused(),
     });
   }
 

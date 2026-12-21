@@ -3,7 +3,7 @@ import { computed, defineComponent, type Component, type PropType } from "vue";
 import { HkButton, HkEmptyState } from "@celestia-island/hikari";
 
 import { useT } from "@/i18n";
-import { useErrorCopy, toGatewayError } from "@/composables/useAsyncData";
+import { useErrorCopy } from "@/composables/useAsyncData";
 import type { GatewayError } from "@/api/types";
 
 /**

@@ -21,19 +21,25 @@ import { NOA_MESSAGES } from "./i18n/messages";
 // Source text comes through Vite's glob (the same mechanism the family's
 // other source-contract tests use), so the file needs no Node typings.
 
-const RAW = import.meta.glob(["./**/*.ts", "./**/*.tsx", "./**/*.vue", "./**/*.scss", "!./**/*.test.*"], {
+// Rooted at the PACKAGE (../) so a `.vue` dropped beside src/ is seen too;
+// node_modules and dist are outside the glob's reach by the negation.
+const RAW = import.meta.glob(["../**/*.ts", "../**/*.tsx", "../**/*.vue", "!../node_modules/**", "!../dist/**", "!../**/*.test.*", "!../**/*.d.ts"], {
   query: "?raw",
   import: "default",
   eager: true,
 }) as Record<string, string>;
 
-const ENTRIES = Object.entries(RAW);
+const ENTRIES = Object.entries(RAW).map(([path, source]) => [path.replace(/^\.\.\/src\//, "./"), source] as const) as [string, string][];
 const CHROME_ENTRIES = ENTRIES.filter(([path]) => path.startsWith("./views/") || path.startsWith("./app/") || path === "./App.tsx");
 const VIEW_ENTRIES = ENTRIES.filter(([path]) => path.startsWith("./views/"));
 
 // Every spelling a refresh affordance has worn in this family: the lucide
 // glyphs, the composable that used to register the slot, and the label keys.
 const REFRESH = /RefreshCw|RefreshCcw|RotateCw|RotateCcw|refreshAction|useRefresh|common\.refresh|[Rr]efresh(Btn|Button|Icon|Action)\b/;
+// The shape no glyph list can catch: a control wired straight to a lane's
+// reload(). (A retry inside an ERROR state is legitimate — it is the only
+// way out of one — so this pin is scoped to the page body's click handlers.)
+const RELOAD_CONTROL = /onClick=\{[^}]*\.reload\(/;
 
 describe("console chrome contracts", () => {
   it("contains no .vue files", () => {
@@ -51,6 +57,7 @@ describe("console chrome contracts", () => {
   it("registers no refresh affordance anywhere in the chrome", () => {
     for (const [path, source] of CHROME_ENTRIES) {
       expect(source, path).not.toMatch(REFRESH);
+      expect(source, path).not.toMatch(RELOAD_CONTROL);
     }
   });
 
@@ -81,6 +88,13 @@ describe("console chrome contracts", () => {
     }
   });
 
+  it("declares page actions in the canonical slots", () => {
+    // A custom slot string rides AFTER the canonical ranks, so a page that
+    // means "search" or "the primary action" must name the slot, not a string.
+    expect(RAW["./views/SearchView.tsx"] ?? "").toContain("PageActionSlot.Search");
+    expect(RAW["./views/merge/MergeRequestDetailView.tsx"] ?? "").toContain("PageActionSlot.Primary");
+  });
+
   it("carries no dead message key", () => {
     // Keys the console defines but never reads are translation debt: every
     // locale must carry them, and a reader can never reach them. Dynamic
@@ -89,7 +103,8 @@ describe("console chrome contracts", () => {
     const dynamicPrefixes: string[] = [];
     const everyKey = new Set(Object.keys(NOA_MESSAGES["en"] ?? {}).map((key) => key.replace(/^noa::/, "")));
     for (const [, source] of ENTRIES) {
-      for (const match of source.matchAll(/\bt\(\s*["'`]([a-zA-Z0-9_.]+)["'`]/g)) {
+      // Both spellings count: t("key") and t("noa::key").
+      for (const match of source.matchAll(/\bt\(\s*["'`](?:noa::)?([a-zA-Z0-9_.]+)["'`]/g)) {
         used.add(match[1] ?? "");
       }
       for (const match of source.matchAll(/\bt\(\s*["'`]([a-zA-Z0-9_.]+\.)["'`]\s*\+/g)) {
@@ -97,7 +112,7 @@ describe("console chrome contracts", () => {
       }
       // Keys reached by indirection (a nav row's labelKey, a route's titleKey)
       // appear as bare literals: any literal that spells an existing key counts.
-      for (const match of source.matchAll(/["'`]([a-zA-Z0-9_.]+)["'`]/g)) {
+      for (const match of source.matchAll(/["'`](?:noa::)?([a-zA-Z0-9_.]+)["'`]/g)) {
         if (everyKey.has(match[1] ?? "")) used.add(match[1] ?? "");
       }
     }

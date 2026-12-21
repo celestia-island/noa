@@ -16,6 +16,7 @@ import {
   serverToken,
   setServerConfig,
   setUnauthorizedHandler,
+  withUnauthorizedSuppressed,
 } from "@/api/gateway";
 import { GatewayError, type ErrorKind } from "@/api/types";
 
@@ -56,7 +57,9 @@ export const useSessionStore = defineStore("session", {
       const wasConfigured = this.configured;
       setServerConfig(base.trim(), token.trim());
       this.serverUrl = serverBaseUrl();
-      const ok = await this.probe();
+      // The explicit probe owns its 401: the hook that ends a session on a
+      // rejected token stays muted, so a working session survives a typo.
+      const ok = await withUnauthorizedSuppressed(() => this.probe());
       if (ok) {
         this.configured = true;
       } else if (!wasConfigured) {
@@ -91,8 +94,11 @@ export const useSessionStore = defineStore("session", {
     },
     /** Wire the gateway's 401 signal: a token the server rejects mid-session
      *  ends the session (the connect surface returns with the address kept). */
-    watchUnauthorized(): void {
-      setUnauthorizedHandler(() => this.forgetToken());
+    watchUnauthorized(): () => void {
+      const previous = setUnauthorizedHandler(() => this.forgetToken());
+      // The app unregisters when it unmounts, so a stale store never clears
+      // a live session's token after a remount.
+      return () => setUnauthorizedHandler(previous);
     },
     forgetToken(): void {
       clearServerConfig();

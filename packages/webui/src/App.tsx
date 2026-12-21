@@ -1,4 +1,4 @@
-import { computed, defineComponent, watch, watchEffect } from "vue";
+import { computed, defineComponent, onUnmounted, watch, watchEffect } from "vue";
 import { RouterView, useRoute } from "vue-router";
 
 import {
@@ -47,7 +47,7 @@ export default defineComponent({
     const projects = useProjectsStore();
 
     // Boot probe: a stored token is not a session until the server answers.
-    session.watchUnauthorized();
+    onUnmounted(session.watchUnauthorized());
     if (session.configured) {
       void session.probe();
     }
