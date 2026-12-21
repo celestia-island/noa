@@ -11,7 +11,11 @@ use crate::{
     forge::PrMetadata,
     merge::{extract_conflicts, merge_trees_recursive, ConflictResolution},
     object::{ObjectStore, TreeId},
-    server::pr_store::{PrRecord, PrStore},
+    server::{
+        policy::PushPolicy,
+        pr_store::{PrRecord, PrStore},
+        review_store::ReviewGate,
+    },
     snapshot::{
         content_addressed_snapshot_id_with_ts, find_merge_base, RedbSnapshotStore, Snapshot,
         SnapshotId, SnapshotStore,
@@ -51,6 +55,24 @@ pub struct ConflictResponse {
 }
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, Json<serde_json::Value>)>;
+
+/// The policy governing a merge: the repo-carried `.noa/policy.toml` read
+/// from the HEAD snapshot's tree, answered together with that snapshot.
+///
+/// ONE source for the verify-claim gate, the review gate (both in
+/// [`merge_pr`]) and the console's `prs.review.summary`, so the approval
+/// count the console explains is the count the gate enforces.
+pub async fn load_head_policy(
+    state: &AppState,
+    head: &SnapshotId,
+) -> anyhow::Result<(Snapshot, PushPolicy)> {
+    let snap_store: RedbSnapshotStore = state.snapshot_store()?;
+    let obj_store = state.object_store()?;
+    let head_snap = snap_store.get(head).await?;
+    let policy =
+        crate::server::policy::load_policy_from_noa_tree(&obj_store, &head_snap.tree_hash).await;
+    Ok((head_snap, policy))
+}
 
 fn err_json(msg: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
     tracing::error!("internal server error: {}", msg);
@@ -332,19 +354,16 @@ pub async fn merge_pr(
     // Slice 7 — the merge-time verify gate (the strong form of "declare
     // on merge"): when the repo-carried policy demands it, a verification
     // claim (a kind="verify" run on the PR head's tree identity) must
-    // exist server-side before the merge proceeds.
-    {
-        let obj_store = state.object_store().map_err(err_json)?;
-        let snap_store = state.snapshot_store().map_err(err_json)?;
-        let head_snap = snap_store.get(&head_ws.head).await.map_err(err_json)?;
-        let policy =
-            crate::server::policy::load_policy_from_noa_tree(&obj_store, &head_snap.tree_hash)
-                .await;
-        if policy
-            .merge
-            .as_ref()
-            .is_some_and(|m| m.require_verify_claim)
-        {
+    // exist server-side before the merge proceeds. Slice 3c adds the review
+    // gate beside it. Both read ONE policy: the repo-carried
+    // `.noa/policy.toml` resolved from the HEAD snapshot's tree, the same
+    // source `prs.review.summary` reads, so the gate the console states is
+    // the gate the merge enforces.
+    let (head_snap, policy) = load_head_policy(&state, &head_ws.head)
+        .await
+        .map_err(err_json)?;
+    if let Some(rules) = policy.merge.as_ref() {
+        if rules.require_verify_claim {
             let runs = state
                 .run_registry
                 .list(&record.repo, 1000, 0)
@@ -360,6 +379,31 @@ pub async fn merge_pr(
                         "error": format!(
                             "merge blocked: no verification claim for PR #{} (a kind=verify run on head {} is required by .noa/policy.toml)",
                             number, head_snap.tree_hash
+                        )
+                    })),
+                ));
+            }
+        }
+        // Slice 3c — the review gate: `required_approvals` OTHER identities
+        // must carry `approved` as their LATEST verdict, and no latest
+        // `changes_requested` may stand, however many approvals do. The PR
+        // author's own verdicts never count either way. `0` — the default —
+        // is no gate, so a policy file that predates the key parses and
+        // behaves unchanged.
+        if rules.required_approvals > 0 {
+            let reviews = state
+                .review_store
+                .list_reviews(number)
+                .await
+                .map_err(err_json)?;
+            let gate = ReviewGate::evaluate(&reviews, &record.author, rules.required_approvals);
+            if !gate.can_merge() {
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "merge blocked: {} of {} approvals ({} change requests)",
+                            gate.counts.approvals, rules.required_approvals, gate.counts.changes_requested
                         )
                     })),
                 ));
@@ -1021,5 +1065,178 @@ mod tests {
         assert_eq!(record["state"], "merged");
         assert!(record["merge_snapshot"].is_string());
         assert_eq!(number, 1);
+    }
+
+    // ── slice 3c: the review gate ───────────────────────────────────
+
+    use crate::server::review_store::ReviewVerdict;
+
+    /// A policy demanding one approval from someone other than the author.
+    const GATE_POLICY: &str = "[merge]\nrequired_approvals = 1\n";
+
+    async fn upload_blob(app: &Router, content: &str) -> String {
+        use base64::Engine;
+        let body = serde_json::json!({
+            "blobs": [{"content": base64::engine::general_purpose::STANDARD.encode(content)}]
+        })
+        .to_string();
+        let resp = app
+            .clone()
+            .oneshot(request(Method::POST, "/api/v1/blobs", Some(body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        body_json(resp).await["ids"][0]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// The two-workspace topology with a repo policy committed on the head
+    /// side, exactly where the gate reads it from (the HEAD snapshot's
+    /// tree), and one open PR authored by `lab`.
+    async fn seed_open_pr_with_policy(app: &Router, policy: &str) -> u64 {
+        let base_tree = upload_tree(app, tree_entries("a.txt", "111")).await;
+        let policy_blob = upload_blob(app, policy).await;
+        let head_tree = upload_tree(
+            app,
+            serde_json::json!([
+                {"name": "a.txt", "id": "111", "kind": "Blob"},
+                {"name": "b.txt", "id": "222", "kind": "Blob"},
+                {"name": ".noa/policy.toml", "id": policy_blob, "kind": "Blob"},
+            ]),
+        )
+        .await;
+        seed_workspace(app, "master", &base_tree, "lab", "base", 1000).await;
+        seed_workspace(app, "feat-x", &head_tree, "lab", "head", 1000).await;
+
+        let create_body = serde_json::json!({
+            "title": "✨ Review me.",
+            "body": "",
+            "base": "master",
+            "head": "feat-x",
+            "author": "lab"
+        })
+        .to_string();
+        let resp = app
+            .clone()
+            .oneshot(request(Method::POST, "/api/v1/prs", Some(create_body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        body_json(resp).await["number"].as_u64().unwrap()
+    }
+
+    /// Record a reviewer verdict straight in the store: which store write
+    /// produces a verdict is not what these tests test (the RPC lane has
+    /// its own), and going through it would only re-test that lane.
+    async fn review(db: &Arc<redb::Database>, pr: u64, author: &str, verdict: ReviewVerdict) {
+        AppState::new(Arc::clone(db))
+            .review_store
+            .set_review(pr, author, verdict, 1)
+            .await
+            .unwrap();
+    }
+
+    async fn merge(app: &Router) -> (StatusCode, serde_json::Value) {
+        let resp = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/v1/prs/1/merge",
+                Some(r#"{"squash": true}"#.to_string()),
+            ))
+            .await
+            .unwrap();
+        let status = resp.status();
+        (status, body_json(resp).await)
+    }
+
+    async fn assert_pr_open(app: &Router) {
+        let resp = app
+            .clone()
+            .oneshot(request(Method::GET, "/api/v1/prs/1", None))
+            .await
+            .unwrap();
+        assert_eq!(body_json(resp).await["state"], "open");
+    }
+
+    #[tokio::test]
+    async fn test_review_gate_blocks_without_approvals() {
+        let (_tmp, _db, app) = make_app().await;
+        seed_open_pr_with_policy(&app, GATE_POLICY).await;
+
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            body["error"],
+            "merge blocked: 0 of 1 approvals (0 change requests)"
+        );
+        assert_pr_open(&app).await;
+    }
+
+    #[tokio::test]
+    async fn test_review_gate_passes_with_one_other_approval() {
+        let (_tmp, db, app) = make_app().await;
+        seed_open_pr_with_policy(&app, GATE_POLICY).await;
+        review(&db, 1, "bob", ReviewVerdict::Approved).await;
+
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["state"], "merged");
+        assert!(body["merge_snapshot"].is_string());
+    }
+
+    #[tokio::test]
+    async fn test_review_gate_ignores_a_self_approval() {
+        let (_tmp, db, app) = make_app().await;
+        seed_open_pr_with_policy(&app, GATE_POLICY).await;
+        // The author approving their own request changes nothing.
+        review(&db, 1, "lab", ReviewVerdict::Approved).await;
+
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            body["error"],
+            "merge blocked: 0 of 1 approvals (0 change requests)",
+        );
+        assert_pr_open(&app).await;
+    }
+
+    #[tokio::test]
+    async fn test_review_gate_blocks_on_changes_requested_however_many_approve() {
+        let (_tmp, db, app) = make_app().await;
+        seed_open_pr_with_policy(&app, GATE_POLICY).await;
+        review(&db, 1, "bob", ReviewVerdict::Approved).await;
+        review(&db, 1, "carol", ReviewVerdict::Approved).await;
+        review(&db, 1, "dave", ReviewVerdict::ChangesRequested).await;
+
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            body["error"],
+            "merge blocked: 2 of 1 approvals (1 change requests)",
+        );
+
+        // The LATEST verdict is the one that counts: dave approves, and the
+        // gate that blocked on him opens.
+        review(&db, 1, "dave", ReviewVerdict::Approved).await;
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["state"], "merged");
+    }
+
+    #[tokio::test]
+    async fn test_review_gate_is_off_by_default() {
+        let (_tmp, db, app) = make_app().await;
+        // A policy file written before the key existed: it parses unchanged
+        // and gates nothing, so even a standing change request does not
+        // block the merge.
+        seed_open_pr_with_policy(&app, "[merge]\nrequire_verify_claim = false\n").await;
+        review(&db, 1, "bob", ReviewVerdict::ChangesRequested).await;
+
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["state"], "merged");
     }
 }

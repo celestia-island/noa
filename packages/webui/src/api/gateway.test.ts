@@ -72,6 +72,11 @@ describe("rpc gateway adapter", () => {
     await rpc.listTree({ hash: "tree-1", path: "src" });
     await rpc.getBlob({ hash: "blob-1" });
     await rpc.diffPr({ number: 7 });
+    await rpc.listComments(7);
+    await rpc.createComment(7, "looks good");
+    await rpc.listReviews(7);
+    await rpc.submitReview(7, "changes_requested");
+    await rpc.reviewSummary(7);
     expect(hub.latest.calls).toEqual([
       { method: "system.health", params: {} },
       { method: "repos.list", params: {} },
@@ -99,6 +104,11 @@ describe("rpc gateway adapter", () => {
       { method: "tree.list", params: { hash: "tree-1", path: "src" } },
       { method: "blob.get", params: { hash: "blob-1" } },
       { method: "diff.pr", params: { number: 7 } },
+      { method: "prs.comments.list", params: { number: 7 } },
+      { method: "prs.comments.create", params: { number: 7, body: "looks good" } },
+      { method: "prs.reviews.list", params: { number: 7 } },
+      { method: "prs.review.submit", params: { number: 7, verdict: "changes_requested" } },
+      { method: "prs.review.summary", params: { number: 7 } },
     ]);
     expect(hub.clients).toHaveLength(1);
   });
@@ -126,6 +136,25 @@ describe("rpc gateway adapter", () => {
   it("unwraps the server's { users } envelope", async () => {
     hub.respond = canned({ "users.list": { users: [USER] } });
     await expect(createRpcGateway("http://noa.test").listUsers()).resolves.toEqual([USER]);
+  });
+
+  it("unwraps the review envelopes and passes a verdict and a summary through verbatim", async () => {
+    const comment = { seq: 1, author: "ada", body: "looks good", created_us: 5 };
+    const review = { author: "ada", verdict: "approved", created_us: 6 };
+    const summary = { approvals: 1, changes_requested: 0, required: 1, can_merge: true, blocking: [] };
+    hub.respond = canned({
+      "prs.comments.list": { comments: [comment] },
+      "prs.comments.create": comment,
+      "prs.reviews.list": { reviews: [review] },
+      "prs.review.submit": review,
+      "prs.review.summary": summary,
+    });
+    const rpc = createRpcGateway("http://noa.test");
+    await expect(rpc.listComments(7)).resolves.toEqual([comment]);
+    await expect(rpc.createComment(7, "looks good")).resolves.toEqual(comment);
+    await expect(rpc.listReviews(7)).resolves.toEqual([review]);
+    await expect(rpc.submitReview(7, "approved")).resolves.toEqual(review);
+    await expect(rpc.reviewSummary(7)).resolves.toEqual(summary);
   });
 
   it("passes arrays and objects through verbatim, installations as a list", async () => {

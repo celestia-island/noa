@@ -9,6 +9,7 @@ mod pr_handlers;
 pub mod pr_store;
 pub mod ref_rules;
 pub mod repo_registry;
+pub mod review_store;
 pub mod rpc;
 pub mod run_registry;
 pub mod snapshot_export;

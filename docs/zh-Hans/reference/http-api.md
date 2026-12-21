@@ -24,9 +24,16 @@ GET 仅 admin。
 | GET | `/prs?state=&base=&repo=&limit=&offset=` | 全局列表（`state` ∈ open/closed/merged） |
 | POST | `/prs` | 创建（title、repo、base、head 等） |
 | GET | `/prs/{number}` | 单个 |
-| POST | `/prs/{number}/merge` | 合并（squash/快进；冲突 409 带冲突清单） |
+| POST | `/prs/{number}/merge` | 合并（squash/快进；冲突 409 带冲突清单；评审闸未过 422） |
 
 仓作用域变体：`GET /repos/{name}/prs`——路径决定仓，`?repo=` 过滤与之矛盾时 400。
+
+**合并闸**：合并与 REST/RPC 两条车道共用同一个处理器。若 HEAD 快照树里的 `.noa/policy.toml`
+声明了 `[merge] required_approvals = N`（N > 0），合并前要求**其他身份**的最新裁决为 `approved`
+的数目 ≥ N，且没有任何 `changes_requested` 的最新裁决；不满足则 422，错误体为
+`{"error": "merge blocked: N of M approvals (K change requests)"}`。**自批不计**：PR 作者
+自己的裁决既不算批准也不算请求修改。`required_approvals` 缺省 0 = 无闸（旧策略文件原样解析）。
+评论与裁决本身只在 RPC 车道（见下文 `prs.comments.*` / `prs.review.*`）。
 
 ## users — 用户与角色（admin）
 
@@ -62,8 +69,9 @@ GET 仅 admin。
 服务面（`plana` 的 JSON-RPC 2.0 方言；本车道跑 **dual** 线模式：老形状与 `kind` 帧都收，
 对声明了 `kind` 的对端才发 `kind` 帧；`PLANA_RPC_WIRE_MODE` 可改为 `legacy`/`strict`，但配错的
 值会让服务**拒绝启动**而不是回落默认）。`op` 延迟通道与事件总线**尚未**挂载——方法表里
-没有会延迟的调用）。方法表里的前十六方法回放 REST 的业务实现——两辆车，一套逻辑；后六个是
-只读的浏览/比较端点（其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余四个没有），直接读存储，见下文解析规则。
+没有会延迟的调用）。方法表里的前十六方法回放 REST 的业务实现——两辆车，一套逻辑；接着六个是
+只读的浏览/比较端点（其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余四个没有），直接读存储，见下文解析规则；
+最后五个是 PR 评审模型（评论、审批与合并闸摘要），同样没有 REST 对等端点，其写方法以**连接身份**为作者。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
 （浏览器 WebSocket 唯一可用的承载）。bootstrap token 与用户 token 走同一条判定（常量时间），
@@ -98,11 +106,16 @@ GET 仅 admin。
 | `blob.get` | `GET /api/v1/blob/{hash}`（形状不同） | read |
 | `diff.pr` | — | read |
 | `diff.snapshots` | — | read |
+| `prs.comments.list` | — | read |
+| `prs.comments.create` | — | write |
+| `prs.reviews.list` | — | read |
+| `prs.review.submit` | — | write |
+| `prs.review.summary` | —（合并闸的只读投影） | read |
 
 参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；前十六个方法的结果就是对应 REST 响应的 JSON 体
-（例如 `repos.list` 返回 `{"repos": [...]}`），后六个的形状见下。
+（例如 `repos.list` 返回 `{"repos": [...]}`），后六个与评审五个的形状见下。
 
-最后六个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`
+浏览/比较六个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`
 在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
 `GET /api/v1/tree/{hash}`），但**形状不同**——REST 的树条目用大写 `kind` 且不带 `path`，
 RPC 侧两者都多带字段。六个端点都直接读对象 / 快照 / 工作区 / PR 存储，解析规则就是契约：
@@ -133,6 +146,22 @@ RPC 侧两者都多带字段。六个端点都直接读对象 / 快照 / 工作�
   `tree_hash`，再 `tree.list { hash: tree_hash }`，其中 `entries[].id` 才是 `blob.get`
   要的 hash（快照 id 不是 tree / blob hash）。
 - `diff.snapshots { base, head }`：同样的 `files[]`，没有 PR 包装（供分支 / 提交对比）。
+
+评审五个直接读写评审存储（两张 redb 表：`pr_comments` 键 `(pr, seq)`、`pr_reviews` 键 `(pr, author)`），
+未知 PR 一律 404（`-32602` 带 `data.http_status = 404`）：
+
+- `prs.comments.list { number }`：返回 `{ comments: PrComment[] }`，按每 PR 内的 `seq` 升序（最早在前）；
+  `PrComment = { seq, author, body, created_us }`，`author` 恒为**连接身份**的名字（`me` 的来源），从不是 token。
+- `prs.comments.create { number, body }`（write）：以连接身份追加评论；`body` 去首尾空白后非空、
+  ≤ 16 KiB（UTF-8 字节），否则 `-32602`（消息里给出上限）；返回新存的 `PrComment`。
+- `prs.reviews.list { number }`：返回 `{ reviews: PrReview[] }`，每位评审者一行、只含**最新**裁决，
+  按 author 排序；`PrReview = { author, verdict, created_us }`，`verdict` ∈ `approved|changes_requested`。
+- `prs.review.submit { number, verdict }`（write）：以连接身份记录裁决并**替换**其旧裁决（最新者胜）；
+  `verdict` 不在两个拼写内 → `-32602`。
+- `prs.review.summary { number }`：返回 `{ approvals, changes_requested, required, can_merge, blocking }`——
+  两个计数都排除 PR 作者自己的裁决；`required` 取自与合并闸**同一处**的策略（HEAD 快照树的
+  `.noa/policy.toml`，缺省 0），所以控制台说出的闸就是合并真正执行的闸；`blocking` 是服务端给出的
+  可读原因（"needs N more approvals"、"X requested changes"），空 = 该闸放行。head 工作区或快照缺失 → 404。
 
 **类型契约**：控制台消费的线类型（含六个浏览/比较方法的参数与结果）由 Rust 侧单一声明——
 `#[derive(TS)]` 在 `cargo test` 时导出到 `packages/webui/src/bindings/`（每类型一个文件），

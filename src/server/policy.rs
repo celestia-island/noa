@@ -39,6 +39,12 @@ pub struct PushPolicy {
 pub struct MergeRules {
     #[serde(default)]
     pub require_verify_claim: bool,
+    /// The review gate (slice 3c): how many OTHER identities must have
+    /// approved the PR (their latest verdict) before it may merge. `0` —
+    /// the default, so every existing policy file parses unchanged — is no
+    /// gate; any latest `changes_requested` blocks regardless.
+    #[serde(default)]
+    pub required_approvals: u32,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

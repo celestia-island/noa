@@ -34,3 +34,69 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+// ── discussion (slice 3c) ────────────────────────────────────────────
+// Only the anatomy the discussion tab introduces. Tokens only, as above.
+
+// The comment composer: the textarea grows (HkInput autoGrow) and the
+// submit button sits under it, flush start.
+.noa-comment-composer {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-8, 0.5rem);
+  margin-bottom: var(--space-16, 1rem);
+}
+
+// The comment list: one entry per comment, the author line over the body.
+.noa-comments,
+.noa-reviewers,
+.noa-review-reasons {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 0.5rem);
+}
+
+// The server's reasons read as a list under their lead-in.
+.noa-review-reasons {
+  padding-left: var(--space-16, 1rem);
+  list-style: disc;
+}
+
+.noa-comment {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4, 0.25rem);
+  padding-top: var(--space-8, 0.5rem);
+}
+
+.noa-comment-head,
+.noa-reviewer,
+.noa-review-gate,
+.noa-review-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+  flex-wrap: wrap;
+}
+
+.noa-comment-author,
+.noa-review-author {
+  font-weight: 600;
+}
+
+// A reviewer's row: the verdict pill after the name, the time pushed to
+// the end of the row.
+.noa-review-when {
+  margin-left: auto;
+}
+
+// The overview's chip into the discussion tab: a pill that is a link.
+.noa-review-chip {
+  all: unset;
+  cursor: pointer;
+  margin-top: var(--space-12, 0.75rem);
+}
