@@ -229,6 +229,64 @@ describe("rpc gateway adapter", () => {
     expect(seen).toEqual([]);
   });
 
+
+  it("ignores a stale client's auth loss after a rebind (the old session is gone)", async () => {
+    const seen: string[] = [];
+    const restore = setUnauthorizedHandler(() => seen.push("hook"));
+    try {
+      const rpc = createRpcGateway("http://noa.test");
+      await rpc.probe();
+      const stale = hub.latest;
+      rpc.rebind("http://other.test");
+      // The old client's HTTP lane reports a 401 for a request it still had
+      // in flight — after the new credential was accepted.
+      stale.loseAuth();
+      expect(seen).toEqual([]);
+    } finally {
+      setUnauthorizedHandler(restore);
+    }
+  });
+
+  it("ignores a 401 that lands from a call the previous client had in flight", async () => {
+    const seen: string[] = [];
+    const restore = setUnauthorizedHandler(() => seen.push("hook"));
+    try {
+      const rpc = createRpcGateway("http://noa.test");
+      await rpc.probe();
+      let reject!: (error: unknown) => void;
+      hub.respond = () => new Promise((_, fail) => { reject = fail; });
+      const inFlight = rpc.listProjects();
+      rpc.rebind("http://other.test");
+      hub.respond = canned({});
+      reject(statusRefusal(401, "unknown token")("repos.list"));
+      await expect(inFlight).rejects.toMatchObject({ kind: "unauthorized", status: 401 });
+      expect(seen).toEqual([]);
+    } finally {
+      setUnauthorizedHandler(restore);
+    }
+  });
+
+  it("refuses to dial without a credential, and does not trip the hook for it", async () => {
+    const seen: string[] = [];
+    const restore = setUnauthorizedHandler(() => seen.push("hook"));
+    try {
+      window.localStorage.removeItem("noa.server_token");
+      const rpc = createRpcGateway("http://noa.test");
+      await expect(rpc.listProjects()).rejects.toMatchObject({ kind: "unauthorized", status: 401 });
+      expect(hub.clients).toHaveLength(0);
+      expect(seen).toEqual([]);
+    } finally {
+      setUnauthorizedHandler(restore);
+      window.localStorage.setItem("noa.server_token", "secret");
+    }
+  });
+
+  it("drops an empty state filter too (the server rejects state=\"\")", async () => {
+    const rpc = createRpcGateway("http://noa.test");
+    await rpc.listMergeRequests({ repo: "demo", state: "" });
+    expect(hub.latest.calls[0]?.params).toEqual({ repo: "demo" });
+  });
+
   it("rebinds a fresh client per (address, token) and drops the previous one", async () => {
     const rpc = createRpcGateway("http://noa.test");
     await rpc.probe();

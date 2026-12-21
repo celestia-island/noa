@@ -321,6 +321,11 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
    *  not move since the call started: otherwise the client already fired it,
    *  for that very failure. */
   let authLostSeq = 0;
+  /** Bumped by every bind: a client a later rebind replaced is STALE — an
+   *  HTTP request it had in flight can still land a 401 after the new
+   *  credential was accepted, and that verdict belongs to a session that no
+   *  longer exists. Both auth-loss paths check it before touching the hook. */
+  let generation = 0;
 
   function release(): void {
     const previous = client;
@@ -335,6 +340,7 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
 
   function bind(url: string, token: () => string | null = getToken): RpcClientLike {
     release();
+    const boundGeneration = ++generation;
     const dialled = rpcClientFactory({
       baseUrl: url,
       rpcPath: RPC_PATH,
@@ -343,6 +349,7 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
       // the push lane there too (the client's `local` auto-detection).
       local: false,
       onAuthLost: () => {
+        if (boundGeneration !== generation) return;
         authLostSeq += 1;
         onUnauthorized();
       },
@@ -358,13 +365,21 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
   function ensureClient(): RpcClientLike {
     const followsStorage = baseUrl === undefined;
     if (client && boundBy === rpcClientFactory && (!followsStorage || boundTo === serverBaseUrl())) return client;
+    // No credential, no dial: a logged-out console must not resurrect a
+    // tokenless client (which would only collect 401s). The refusal is local,
+    // so it does not trip the hook — that is for the server's verdicts.
+    if (!getToken()) {
+      throw new GatewayError("no access token configured", "unauthorized", 401);
+    }
     return bind(baseUrl ?? serverBaseUrl(), getToken);
   }
 
-  function translate(caught: unknown, method: string, authLostAtStart: number): GatewayError {
+  function translate(caught: unknown, method: string, authLostAtStart: number, caller: RpcClientLike): GatewayError {
     if (caught instanceof GatewayError) return caught;
     const verdict = classifyFailure(caught);
-    if (verdict.kind === "unauthorized" && authLostSeq === authLostAtStart) onUnauthorized();
+    // The hook fires for the client that is STILL bound — a call that was in
+    // flight on a client a rebind replaced speaks for a dead session.
+    if (verdict.kind === "unauthorized" && authLostSeq === authLostAtStart && client === caller) onUnauthorized();
     return new GatewayError(verdict.message || `${method} failed`, verdict.kind, verdict.status, verdict.conflicts);
   }
 
@@ -374,7 +389,7 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
     try {
       return await active.call<T>(method, params);
     } catch (caught) {
-      throw translate(caught, method, authLostAtStart);
+      throw translate(caught, method, authLostAtStart, active);
     }
   }
 

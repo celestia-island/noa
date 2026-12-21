@@ -119,6 +119,46 @@ describe("session connect flow", () => {
     }
   });
 
+  it("never wears the client's green light while the credential is unproven", async () => {
+    // The probe is still pending: the client already dialed (its poll tier
+    // reports `connected` on the anonymous health probe), the session must
+    // still read `connecting` — not the end state, the state DURING.
+    let release!: (value: unknown) => void;
+    hub.respond = () => new Promise((resolve) => { release = resolve; });
+    const session = useSessionStore();
+    const unregister = session.watchUnauthorized();
+    try {
+      const pending = session.connect("http://noa.test", "maybe");
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(hub.clients).toHaveLength(1);
+      expect(session.state).toBe("connecting");
+      release(HEALTH);
+      expect(await pending).toBe(true);
+      expect(session.state).toBe("connected");
+    } finally {
+      unregister();
+    }
+  });
+
+  it("re-dials the SAME address when the token changes", async () => {
+    hub.respond = () => HEALTH;
+    const session = useSessionStore();
+    const unregister = session.watchUnauthorized();
+    try {
+      await session.connect("http://noa.test", "right");
+      expect(hub.clients).toHaveLength(1);
+      await session.connect("http://noa.test", "rotated");
+      // A new credential is a new client even on an unchanged address: the
+      // old one still holds the old token getter.
+      expect(hub.clients).toHaveLength(2);
+      expect(hub.latest.constructedWith.getToken?.()).toBe("rotated");
+      expect(hub.clients[0]!.disconnectCalls).toBe(1);
+    } finally {
+      unregister();
+    }
+  });
+
   it("ignores the client's green light while the credential is unproven", async () => {
     hub.respond = () => {
       throw unauthorizedLane("system.health");
