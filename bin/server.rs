@@ -128,7 +128,7 @@ async fn main() -> anyhow::Result<()> {
     // and the PLANA RPC mount. The RPC handles are collected and unused in
     // this slice: the wire counters and the op registry become worth reading
     // when a deferred/event method lands.
-    let (router, _rpc) = router_with_rpc(state);
+    let (router, _rpc) = router_with_rpc(state)?;
 
     let addr = format!("{}:{}", app.host, app.port)
         .parse::<std::net::SocketAddr>()

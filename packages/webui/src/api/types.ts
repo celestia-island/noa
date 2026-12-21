@@ -2,7 +2,7 @@
 //
 // The Rust server is the ONE author of these shapes: every record below is
 // a ts-rs export (`#[ts(export)]` in src/, written by `cargo test` into
-// src/bindings/, CI-red when stale). This module only gives the console its
+// packages/webui/src/bindings/, CI-red when stale). This module only gives the console its
 // own nouns — the UI says "project" and "merge request" where the wire says
 // "repo" and "pr" — and keeps the two console-only types the server does
 // not (yet) export: the error class and the tree node (the files page lands

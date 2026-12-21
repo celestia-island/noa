@@ -82,7 +82,7 @@ pub const RPC_PATH: &str = "/api/rpc";
 
 /// The largest handler body this lane will buffer before mapping it to a JSON
 /// value: the profile's default `max_message_bytes` (4 MiB). A body past
-/// it could never fit a reply frame anyway, and control-plane JSON is far
+/// it could never fit a reply message anyway, and control-plane JSON is far
 /// smaller — bulk artifact payloads stay on /api/v1 (blobs are not RPC
 /// material). A body that cannot be read whole is an ERROR, never a
 /// silently truncated result.
@@ -190,17 +190,14 @@ pub struct RpcHandles {
 /// already exist, which is what keeps this lane structurally outside the
 /// bearer middleware (browser WebSockets authenticate with the token query
 /// parameter, and a bearer-only middleware would 401 every one of them).
-pub fn mount(state: AppState) -> RpcMount {
+pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
     let auth_state = state.clone();
     // Startup configuration, never re-read while running: a service must not
-    // change its mind about which frames it accepts mid-flight.
-    let config = match RpcServerConfig::from_env() {
-        Ok(config) => config,
-        Err(e) => {
-            tracing::warn!("PLANA_RPC_* configuration rejected, using defaults: {e}");
-            RpcServerConfig::default()
-        }
-    };
+    // change its mind about which frames it accepts mid-flight. A rejected
+    // PLANA_RPC_* value FAILS the start — the framework's own rule — instead
+    // of silently booting on defaults the operator never asked for.
+    let config = RpcServerConfig::from_env()
+        .map_err(|e| anyhow::anyhow!("PLANA_RPC_* configuration rejected: {e}"))?;
 
     let server = RpcServer::builder()
         .config(config)
@@ -520,7 +517,7 @@ pub fn mount(state: AppState) -> RpcMount {
         pending: server.pending_ops(),
         hub: server.hub(),
     };
-    RpcMount {
+    Ok(RpcMount {
         // The limiter rides the request, ahead of the upgrade / POST dispatch,
         // keyed by the peer address when the server has one — the same key
         // the REST middleware derives — so both lanes share one budget and a
@@ -532,7 +529,7 @@ pub fn mount(state: AppState) -> RpcMount {
                 rate_limit_rpc,
             )),
         handles,
-    }
+    })
 }
 
 /// Rate-limit the RPC lane exactly like the REST middleware: the same key
@@ -553,9 +550,11 @@ pub async fn rate_limit_rpc(
         return next.run(req).await;
     }
     // A standalone error object in the legacy envelope: no dispatch has
-    // happened, so there is no request id to echo.
+    // happened, so there is no request id to echo. SERVICE_BUSY is the
+    // profile's own code for admission refusals, so a client can tell a
+    // throttle from a rejected credential.
     let error = JsonRpcError::new(
-        error_codes::AUTH_ERROR,
+        plana_rpc_server::ext_error_codes::SERVICE_BUSY,
         "rate limited: too many requests, retry shortly",
     );
     let body = json!({ "jsonrpc": "2.0", "id": null, "error": error }).to_string();
@@ -762,7 +761,7 @@ mod tests {
             .create("viewer", "reader")
             .await
             .unwrap();
-        let (app, _mount) = router_with_rpc(state);
+        let (app, _mount) = router_with_rpc(state).unwrap();
         (tmp, app, reader_token)
     }
 
@@ -951,7 +950,7 @@ mod tests {
         let state = AppState::new(db)
             .with_api_token(TOKEN.to_string())
             .with_rate_limit(1, 60);
-        let (app, _mount) = router_with_rpc(state);
+        let (app, _mount) = router_with_rpc(state).unwrap();
         let peer = SocketAddr::from(([127, 0, 0, 1], 40000));
         let send = |forwarded: &'static str| {
             let mut builder = HttpRequest::builder()
@@ -987,7 +986,10 @@ mod tests {
             .await
             .unwrap();
         let body: JsonValue = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["error"]["code"], error_codes::AUTH_ERROR);
+        assert_eq!(
+            body["error"]["code"],
+            plana_rpc_server::ext_error_codes::SERVICE_BUSY
+        );
     }
 
     /// A handler that rejects at the extractor level (400 from a bad limit)

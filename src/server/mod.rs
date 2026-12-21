@@ -312,9 +312,9 @@ pub fn router(state: AppState) -> Router {
 /// structural reason as the probe — and because that middleware only reads
 /// the `Authorization` header, while a browser WebSocket can only carry its
 /// token in the query string.
-pub fn router_with_rpc(state: AppState) -> (Router, rpc::RpcMount) {
-    let mount = rpc::mount(state.clone());
-    (router(state).merge(mount.router.clone()), mount)
+pub fn router_with_rpc(state: AppState) -> anyhow::Result<(Router, rpc::RpcMount)> {
+    let mount = rpc::mount(state.clone())?;
+    Ok((router(state).merge(mount.router.clone()), mount))
 }
 
 #[cfg(test)]

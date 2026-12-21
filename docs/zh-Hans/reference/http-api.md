@@ -60,7 +60,8 @@ GET 仅 admin。
 
 `/api/rpc`：一条路径同时接受 **WebSocket 升级**与 **HTTP POST 回退**，封包是 PLANA
 服务面（`plana` 的 JSON-RPC 2.0 方言；本车道跑 **dual** 线模式：老形状与 `kind` 帧都收，
-对声明了 `kind` 的对端才发 `kind` 帧。`op` 延迟通道与事件总线**尚未**挂载——方法表里
+对声明了 `kind` 的对端才发 `kind` 帧；`PLANA_RPC_WIRE_MODE` 可改为 `legacy`/`strict`，但配错的
+值会让服务**拒绝启动**而不是回落默认）。`op` 延迟通道与事件总线**尚未**挂载——方法表里
 没有会延迟的调用）。方法与下表一一回放 REST 的业务实现——两辆车，一套逻辑。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
