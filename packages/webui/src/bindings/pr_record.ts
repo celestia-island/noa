@@ -49,6 +49,27 @@ created_at: number,
  */
 milestone?: string | null, 
 /**
+ * The ONE identity name the request is assigned to: a KNOWN user
+ * name (`users` table) or the bootstrap identity `bootstrap`. Absent =
+ * unassigned. Set on create (`CreatePrBody`'s `assignee`) and through
+ * `prs.assignee.set`, both checked against the user registry in the
+ * same write transaction as the record (`pr_people`); deleting the
+ * user CLEARS it on every request naming them (`UserRegistry::delete`,
+ * one transaction), so a record never names a user the registry no
+ * longer holds for longer than that write.
+ */
+assignee?: string | null, 
+/**
+ * The identity names asked to review the request: distinct, sorted,
+ * each a KNOWN user name or `bootstrap`, and never the request's own
+ * author (`created_by`, else `author`) -- a self-review is not a
+ * review (the review gate already excludes that name). Always on the
+ * wire (empty = none); a record written before the field existed
+ * decodes with an empty list. Deleting a user drops them from every
+ * list naming them, in the same transaction as the registry delete.
+ */
+reviewers: Array<string>, 
+/**
  * Snapshot id produced by the server-side merge.
  */
 merge_snapshot?: string | null, metadata?: PrMetadata | null, };

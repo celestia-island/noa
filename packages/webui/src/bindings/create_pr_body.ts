@@ -7,4 +7,17 @@ export type CreatePrBody = { title: string, body: string, base: string, head: st
  * case-insensitively; stored canonical). Absent = none; a name the
  * catalog does not hold is a 400 naming it, and nothing is created.
  */
-milestone?: string | null, };
+milestone?: string | null, 
+/**
+ * The identity the new request is assigned to: a KNOWN user name, or
+ * `bootstrap`. Absent = unassigned; an unknown name is a 400 naming it,
+ * and nothing is created.
+ */
+assignee?: string | null, 
+/**
+ * The identities asked to review the new request: each a KNOWN user
+ * name or `bootstrap`, never the request's own author, at most 10 raw
+ * entries. Stored distinct and sorted; an unknown name is a 400 naming
+ * it, and nothing is created. Absent or `null` = no reviewers.
+ */
+reviewers?: Array<string> | null, };

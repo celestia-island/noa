@@ -434,6 +434,24 @@ const messages: Record<string, string> = {
   "noa::milestones.create.title": "新增里程碑",
   "noa::milestones.create.submit": "建立里程碑",
   "noa::milestones.create.creating": "建立中…",
+
+  // ── people (slice 4d): the assignee and the reviewers ──
+  "noa::mr.col.assignee": "經辦人",
+  "noa::mr.col.reviewers": "審閱者",
+  "noa::mr.assignee.title": "經辦人",
+  "noa::mr.assignee.none": "無經辦人",
+  "noa::mr.assignee.filter.all": "全部經辦人",
+  "noa::mr.reviewers.title": "審閱者",
+  "noa::mr.reviewers.none": "無審閱者",
+  "noa::mr.reviewers.filter.all": "全部審閱者",
+  "noa::mr.reviewers.editor.title": "編輯審閱者",
+  "noa::mr.reviewers.editor.empty": "沒有其他可邀請審閱的身份。",
+  "noa::mr.reviewers.editor.save": "儲存審閱者",
+  "noa::mr.reviewers.editor.saving": "儲存中…",
+  "noa::mr.people.edit": "編輯",
+  "noa::mr.people.loadError": "無法載入使用者清單。",
+  "noa::mr.new.field.assignee": "經辦人（選填）",
+  "noa::mr.new.field.reviewers": "審閱者（選填）",
 };
 
 export default messages;

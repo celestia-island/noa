@@ -1505,7 +1505,11 @@ pub async fn delete_job(
             // (and say so) — DELETE /api/v1/repos/{name} is the guarded path.
             let has_open = match state
                 .pr_store
-                .list(Some(&name), None, Some("open"), None)
+                .list(crate::server::pr_store::PrFilters {
+                    repo: Some(&name),
+                    state: Some("open"),
+                    ..crate::server::pr_store::PrFilters::default()
+                })
                 .await
             {
                 Ok(prs) => !prs.is_empty(),

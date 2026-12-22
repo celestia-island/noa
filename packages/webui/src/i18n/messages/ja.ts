@@ -434,6 +434,24 @@ const messages: Record<string, string> = {
   "noa::milestones.create.title": "マイルストーンを作成",
   "noa::milestones.create.submit": "マイルストーンを作成",
   "noa::milestones.create.creating": "作成中…",
+
+  // ── people (slice 4d): the assignee and the reviewers ──
+  "noa::mr.col.assignee": "担当者",
+  "noa::mr.col.reviewers": "レビュアー",
+  "noa::mr.assignee.title": "担当者",
+  "noa::mr.assignee.none": "担当者なし",
+  "noa::mr.assignee.filter.all": "すべての担当者",
+  "noa::mr.reviewers.title": "レビュアー",
+  "noa::mr.reviewers.none": "レビュアーなし",
+  "noa::mr.reviewers.filter.all": "すべてのレビュアー",
+  "noa::mr.reviewers.editor.title": "レビュアーを編集",
+  "noa::mr.reviewers.editor.empty": "レビューを依頼できる他のアイデンティティがありません。",
+  "noa::mr.reviewers.editor.save": "レビュアーを保存",
+  "noa::mr.reviewers.editor.saving": "保存中…",
+  "noa::mr.people.edit": "編集",
+  "noa::mr.people.loadError": "ユーザーを読み込めませんでした。",
+  "noa::mr.new.field.assignee": "担当者（任意）",
+  "noa::mr.new.field.reviewers": "レビュアー（任意）",
 };
 
 export default messages;

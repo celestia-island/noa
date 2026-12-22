@@ -30,6 +30,13 @@
 //! a milestone the catalog does not have) is a [`MilestoneRefusal`]: the
 //! RPC lane maps it to INVALID_PARAMS with this message, never to an opaque
 //! 500.
+//!
+//! `create_pr` is also the create path's ONE transaction for the request's
+//! PEOPLE (slice 4d): after the milestone check it runs `pr_people::check_in`,
+//! so the assignee and reviewers are validated against the user registry in
+//! the same transaction as the catalog check and the insert -- an unknown
+//! name (or the author as a reviewer) refuses the create and nothing is
+//! written, exactly like an unknown milestone.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -417,7 +424,10 @@ impl MilestoneStore {
     /// Create a pull request record that carries a milestone, in ONE write
     /// transaction: the catalog check and the record insert commit together,
     /// so a milestone deleted in between can never leave a record pointing
-    /// past the catalog (the check-then-create window this replaces).
+    /// past the catalog (the check-then-create window this replaces). The
+    /// record's `assignee` / `reviewers` are validated in the same
+    /// transaction (`pr_people::check_in`), so an unknown user refuses the
+    /// create the same way and nothing is written.
     pub async fn create_pr(
         &self,
         mut record: PrRecord,
@@ -434,6 +444,8 @@ impl MilestoneStore {
                         return Err(refuse(format!("unknown milestone '{name}'")));
                     }
                 }
+                drop(milestones);
+                super::pr_people::check_in(&txn, &record)?;
                 record.milestone = wanted.clone();
                 record.number = PrStore::next_number_in(&txn)?;
                 PrStore::write_in(&txn, &record)?;
@@ -513,6 +525,8 @@ mod tests {
             created_by: Some("lab".to_string()),
             created_at: 100,
             milestone: milestone.map(str::to_string),
+            assignee: None,
+            reviewers: Vec::new(),
             merge_snapshot: None,
             metadata: None,
         })
@@ -963,6 +977,8 @@ mod tests {
             created_by: Some("lab".to_string()),
             created_at: 1,
             milestone: milestone.map(str::to_string),
+            assignee: None,
+            reviewers: Vec::new(),
             merge_snapshot: None,
             metadata: None,
         }
