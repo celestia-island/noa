@@ -24,9 +24,39 @@ GET 仅 admin。
 | GET | `/prs?state=&base=&repo=&limit=&offset=` | 全局列表（`state` ∈ open/closed/merged） |
 | POST | `/prs` | 创建（title、repo、base、head 等） |
 | GET | `/prs/{number}` | 单个 |
-| POST | `/prs/{number}/merge` | 合并（squash/快进；冲突 409 带冲突清单） |
+| POST | `/prs/{number}/merge` | 合并（squash/快进；冲突 409 带冲突清单；评审闸未过 422） |
 
 仓作用域变体：`GET /repos/{name}/prs`——路径决定仓，`?repo=` 过滤与之矛盾时 400。
+
+**合并闸**：合并与 REST/RPC 两条车道共用同一个处理器。若 **base 工作区 head 快照树**里的
+`.noa/policy.toml`（即合并真正落地的那个主干；不是 PR 自己的 head，作者无法在自己的分支上关掉闸）
+声明了 `[merge] required_approvals = N`（N > 0），合并前要求**其他身份**的最新裁决为 `approved`
+的数目 ≥ N，且没有任何 `changes_requested` 裁决；不满足则 422，错误体为
+`{"error": "merge blocked: <首条原因> (<已批准> of <N> approvals, <K> change request[s])", "blocking": [<全部原因>]}`。
+**裁决绑定 head**：一条 `approved` 只对**投出时** head 工作区顶端快照的树哈希有效——之后 push 让 head
+前进，旧批准即 `stale`、不再计数（summary 用 `stale` 报出这一数量），必须在新 head 上重新批准；
+`changes_requested` 则跨 head 始终是否决票，直到该评审者重新裁决（覆盖其旧行）为止。计数因此变小时，
+原因串会写明 `head has moved: …`，控制台据此解释。
+**自批不计**：排除的是记录的 `created_by`——创建时服务端按连接身份（REST 由中间件解析、
+RPC 由 `ctx.auth` 取）盖上的名字，**永远覆盖**客户端在 body 里送的任何 `created_by`；body 里的
+`author` 只是显示用的文本（控制台固定发 `"noa"`），不参与任何判定，所以自批无论 `author` 写什么
+都不算批准也不算请求修改。
+`required_approvals` 缺省 0 = 无闸（旧策略文件原样解析）。**base 策略读不出来（TOML 解析失败）
+→ 422 `merge blocked: base policy is unreadable: …`（fail closed，绝不当成无闸）**；
+head / base 工作区或快照缺失 → 404。策略只认 `.noa/policy.toml` 这一个确切路径，别处的
+`policy.toml` 不会顶替它。
+**落地策略不得变弱**：合并树算好、快照写入之前，服务端会从**合并后的树**再读一遍策略，
+对 `[merge]` 里**每一条闸**逐项比较（`MergeRules::weakening_of`，穷举解构——以后新增闸漏比即编译失败）：
+`required_approvals` 变小、或 `require_verify_claim` 由 true 变 false，都算变弱，422
+`merge blocked: this merge would weaken .noa/policy.toml (required_approvals 1 -> 0)` / `(require_verify_claim true -> false)`；
+合并结果读不出来同样 422。缺 `[merge]` 表与全默认表是**同一种闸状态**，删掉一段空表不算变弱。
+base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可以照常落地。
+**策略形状只认一个**：两种存储形状（根条目 `root .noa/policy.toml` 与 `.noa` 树里的
+`nested .noa/policy.toml`）**同时存在即拒绝**（即使内容相同）——否则下一次只改其中一种形状，就会让
+之后每次合并都 422 且原因很难看出来。`.noa` 存在但不是树（符号链接、gitlink、普通 blob）同样拒绝，
+绝不当作“没有策略”。
+评论与裁决本身只在 RPC 车道（见下文 `prs.comments.*` / `prs.review.*`），
+且 PR 非 open（merged/closed）时拒绝写入（`-32602` "PR is not open"）。
 
 ## users — 用户与角色（admin）
 
@@ -62,8 +92,9 @@ GET 仅 admin。
 服务面（`plana` 的 JSON-RPC 2.0 方言；本车道跑 **dual** 线模式：老形状与 `kind` 帧都收，
 对声明了 `kind` 的对端才发 `kind` 帧；`PLANA_RPC_WIRE_MODE` 可改为 `legacy`/`strict`，但配错的
 值会让服务**拒绝启动**而不是回落默认）。`op` 延迟通道与事件总线**尚未**挂载——方法表里
-没有会延迟的调用）。方法表里的前十六方法回放 REST 的业务实现——两辆车，一套逻辑；后六个是
-只读的浏览/比较端点（其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余四个没有），直接读存储，见下文解析规则。
+没有会延迟的调用）。方法表里的前十六方法回放 REST 的业务实现——两辆车，一套逻辑；接着六个是
+只读的浏览/比较端点（其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余四个没有），直接读存储，见下文解析规则；
+最后五个是 PR 评审模型（评论、审批与合并闸摘要），同样没有 REST 对等端点，其写方法以**连接身份**为作者。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
 （浏览器 WebSocket 唯一可用的承载）。bootstrap token 与用户 token 走同一条判定（常量时间），
@@ -98,11 +129,16 @@ GET 仅 admin。
 | `blob.get` | `GET /api/v1/blob/{hash}`（形状不同） | read |
 | `diff.pr` | — | read |
 | `diff.snapshots` | — | read |
+| `prs.comments.list` | — | read |
+| `prs.comments.create` | — | write |
+| `prs.reviews.list` | — | read |
+| `prs.review.submit` | — | write |
+| `prs.review.summary` | —（合并闸的只读投影） | read |
 
 参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；前十六个方法的结果就是对应 REST 响应的 JSON 体
-（例如 `repos.list` 返回 `{"repos": [...]}`），后六个的形状见下。
+（例如 `repos.list` 返回 `{"repos": [...]}`），后六个与评审五个的形状见下。
 
-最后六个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`
+浏览/比较六个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`
 在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
 `GET /api/v1/tree/{hash}`），但**形状不同**——REST 的树条目用大写 `kind` 且不带 `path`，
 RPC 侧两者都多带字段。六个端点都直接读对象 / 快照 / 工作区 / PR 存储，解析规则就是契约：
@@ -134,7 +170,32 @@ RPC 侧两者都多带字段。六个端点都直接读对象 / 快照 / 工作�
   要的 hash（快照 id 不是 tree / blob hash）。
 - `diff.snapshots { base, head }`：同样的 `files[]`，没有 PR 包装（供分支 / 提交对比）。
 
-**类型契约**：控制台消费的线类型（含六个浏览/比较方法的参数与结果）由 Rust 侧单一声明——
+评审五个直接读写评审存储（两张 redb 表：`pr_comments` 键 `(pr, seq)`、`pr_reviews` 键 `(pr, author)`），
+未知 PR 一律 404（`-32602` 带 `data.http_status = 404`）：
+
+- `prs.comments.list { number }`：返回 `{ comments: PrComment[] }`，按每 PR 内的 `seq` 升序（最早在前）；
+  `PrComment = { seq, author, body, created_us }`，`author` 恒为**连接身份**的名字（`me` 的来源），从不是 token。
+- `prs.comments.create { number, body }`（write）：以连接身份追加评论；`body` 去首尾空白后非空、
+  ≤ 16 KiB（UTF-8 字节），否则 `-32602`（消息里给出上限）；返回新存的 `PrComment`。
+  params 里带的 `author` 一律忽略：作者恒为连接身份。
+- `prs.reviews.list { number }`：返回 `{ reviews: PrReview[] }`，每位评审者一行、只含**最新**裁决，
+  按 author 排序；`PrReview = { author, verdict, head, created_us }`，`verdict` ∈ `approved|changes_requested`，
+  `head` 是**投出时** head 工作区顶端快照的树（tree hash）：`approved` 只在它与合并时的 head 树哈希相等时
+  计数，`changes_requested` 则跨 head 始终否决，直到本人重新裁决。
+- `prs.review.submit { number, verdict }`（write）：以连接身份记录裁决并**替换**其旧裁决（最新者胜）；
+  服务端读取该 PR head 工作区的当前顶端快照，并把其 tree hash 盖进 `head`（head 工作区或快照缺失 → 404）；
+  `verdict` 不在两个拼写内 → `-32602`。params 里带的 `author` 同样忽略。
+- `prs.comments.create` 与 `prs.review.submit` 在 PR 非 open（merged/closed）时一律拒绝：
+  `-32602`、消息 `PR is not open (state: …)`，不写入任何东西（只读的三个方法照常应答）。
+- `prs.review.summary { number }`：返回 `{ approvals, changes_requested, stale, required, can_merge, blocking }`——
+  三个计数都排除 PR **创建者**（`created_by`，缺失时退回 `author`）自己的裁决；`required` 取自与合并闸
+  **同一处**的策略（**base 工作区 head 快照树**的 `.noa/policy.toml`，缺省 0），所以控制台说出的闸就是
+  合并真正执行的闸；`stale` 是为**较旧 head** 投出的 `approved` 数量（head 变了就不再计数，控制台用一行
+  灰字说明），`changes_requested` 不会因 head 变化被计入 `stale`（它是否决票，仍列在 `blocking` 里）；
+  `blocking` 是服务端给出的可读原因（"needs N more approvals"、"X requested changes"、
+  "head has moved: N approval(s) are for an older head"，以及 base 策略读不出来时的 "base policy is unreadable: …"），
+  空 = 该闸放行。**base 策略读不出来时 `required` 为 `null`、`can_merge` 为 `false`**（与合并的 422
+  同源、fail closed）；base 或 head 工作区/快照缺失 → 404（summary 与 submit 都读当前 head）。
 `#[derive(TS)]` 在 `cargo test` 时导出到 `packages/webui/src/bindings/`（每类型一个文件），
 测试还会核对 bindings 目录里的文件与 `#[ts(export_to)]` 声明**完全一致**（无缺、无孤儿）。
 改了 Rust 结构而不提交生成的 TS，CI 会红。

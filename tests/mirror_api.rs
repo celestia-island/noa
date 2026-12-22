@@ -2197,8 +2197,11 @@ async fn test_merge_gate_requires_verify_claim() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
 
-    // Real blobs + trees via the stores: base tree (a.txt), head tree
-    // (a.txt + the policy demanding a verify claim).
+    // Real blobs + trees via the stores: base tree (a.txt + the policy
+    // demanding a verify claim), head tree (a.txt). The merge rules are read
+    // from the BASE -- the trunk the merge lands on -- so the policy lives
+    // there and nowhere else: the head carries none, which also pins that
+    // the gate did not read the author's branch.
     let obj_store = libnoa::object::RedbObjectStore::new(Arc::clone(&f.db)).unwrap();
     let snap_store = libnoa::snapshot::RedbSnapshotStore::new(Arc::clone(&f.db)).unwrap();
     let a_id = obj_store.put_blob(b"base\n").await.unwrap();
@@ -2207,14 +2210,6 @@ async fn test_merge_gate_requires_verify_claim() {
         .await
         .unwrap();
     let base_tree = obj_store
-        .put_tree(&TreeEntries(vec![TreeEntry {
-            name: "a.txt".to_string(),
-            kind: libnoa::object::EntryKind::Blob,
-            id: a_id.0.clone(),
-        }]))
-        .await
-        .unwrap();
-    let head_tree = obj_store
         .put_tree(&TreeEntries(vec![
             TreeEntry {
                 name: "a.txt".to_string(),
@@ -2227,6 +2222,14 @@ async fn test_merge_gate_requires_verify_claim() {
                 id: policy_id.0.clone(),
             },
         ]))
+        .await
+        .unwrap();
+    let head_tree = obj_store
+        .put_tree(&TreeEntries(vec![TreeEntry {
+            name: "a.txt".to_string(),
+            kind: libnoa::object::EntryKind::Blob,
+            id: a_id.0.clone(),
+        }]))
         .await
         .unwrap();
 

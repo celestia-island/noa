@@ -37,6 +37,11 @@
 //! | blob.get | -- | read |
 //! | diff.pr | -- | read |
 //! | diff.snapshots | -- | read |
+//! | prs.comments.list | -- | read |
+//! | prs.comments.create | -- | write |
+//! | prs.reviews.list | -- | read |
+//! | prs.review.submit | -- | write |
+//! | prs.review.summary | -- | read |
 //!
 //! Deliberately NOT exposed: github.token (it mints a live GitHub
 //! credential; that blast radius stays on the HTTP lane) and admin.export
@@ -54,6 +59,28 @@
 //! tip, labelling which pair it used; blob.get refuses more than
 //! [MAX_RPC_BLOB_BYTES] BEFORE it loads the bytes, so a control-plane blob
 //! stays small.
+//!
+//! The five review rows have NO REST twin either (the REST lane gates the
+//! merge through the shared `merge_pr` handler; the review records are
+//! this lane's). They read and write the review store directly, and the
+//! two write rows take their author from the CONNECTION identity (`me`'s
+//! source) -- a comment or verdict is always attributed to the name the
+//! credential resolved to, never to a client-supplied one and never to a
+//! token. `prs.review.summary` resolves the same policy the merge gate
+//! reads (the BASE workspace head's `.noa/policy.toml` -- the trunk the
+//! merge lands on, not the author's branch), so the gate the console states
+//! is the gate the merge enforces; its `blocking` list is the server's own
+//! human-readable reasons, and an unreadable base policy is reported as a
+//! closed gate (`required: null`) rather than as no gate at all. Verdicts
+//! and comments are refused on a request that is no longer open.
+//!
+//! Both the verdict write and the summary read the PR head workspace's
+//! CURRENT tip: a verdict is stamped with that head's tree hash, so an
+//! approval only counts while the merge is about the same head (a push
+//! makes it `stale` -- reported by the summary, never silently counted),
+//! while a `changes_requested` keeps its veto across heads until its
+//! requester re-reviews. A missing head workspace or snapshot is the typed
+//! 404 the merge path answers.
 //!
 //! Auth: the same two credentials the REST lane accepts, carried either as
 //! Authorization: Bearer <token> or as the token query parameter -- a browser
@@ -74,7 +101,7 @@ use std::sync::Arc;
 
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::{HeaderMap, Request as HttpRequest, StatusCode, Uri},
     response::{IntoResponse, Response},
     Json,
@@ -89,9 +116,11 @@ use super::{
     constant_time_eq, github_broker,
     handlers::{self, AppState, PaginationParams},
     health, mirror,
+    policy::{unreadable_reason, PolicyRead},
     pr_handlers::{self, CreatePrBody, ListPrsParams, MergePrBody},
     pr_store::PrRecord,
     repo_registry::{self, RegisterRepoBody},
+    review_store::{tally, PrComment, PrReview, ReviewGate, ReviewVerdict},
     run_registry::{self, ListRunsParams},
     user_registry::{self, Identity},
 };
@@ -159,7 +188,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 22] = [
+pub const METHOD_TABLE: [(&str, Capability); 27] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -185,6 +214,14 @@ pub const METHOD_TABLE: [(&str, Capability); 22] = [
     ("blob.get", Capability::Read),
     ("diff.pr", Capability::Read),
     ("diff.snapshots", Capability::Read),
+    // The review group (slice 3c): the PR's comments and verdicts. Reading
+    // them is part of the read surface; posting a comment or a verdict is
+    // a write, attributed to the connection identity.
+    ("prs.comments.list", Capability::Read),
+    ("prs.comments.create", Capability::Write),
+    ("prs.reviews.list", Capability::Read),
+    ("prs.review.submit", Capability::Write),
+    ("prs.review.summary", Capability::Read),
 ];
 
 /// The capability a method requires. TOTAL by construction: an unknown name
@@ -403,9 +440,20 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
             move |ctx: RpcRequestCtx| {
                 let state = state.clone();
                 async move {
+                    // The creator's identity is stamped by the handler over
+                    // whatever the params carry, exactly as the REST
+                    // middleware's extension is: `prs.create` with a
+                    // client-sent `created_by` must not choose who the
+                    // review gate excludes.
+                    let identity = ctx
+                        .auth::<NoaIdentity>()
+                        .map(|identity| (*identity.0).clone())
+                        .ok_or_else(|| {
+                            JsonRpcError::new(error_codes::AUTH_ERROR, "authentication required")
+                        })?;
                     let body: CreatePrBody = parse_params(ctx.params)?;
                     finish(
-                        pr_handlers::create_pr(State(state), Json(body))
+                        pr_handlers::create_pr(State(state), Extension(identity), Json(body))
                             .await
                             .map(|r| r.into_response()),
                     )
@@ -543,6 +591,59 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                 async move {
                     let params: DiffSnapshotsParams = parse_params(ctx.params)?;
                     diff_snapshots_rpc(&state, params).await
+                }
+            }
+        })
+        // --- review: comments and verdicts, the author from the connection ---
+        .method_ctx("prs.comments.list", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: PrNumberParams = parse_params(ctx.params)?;
+                    comments_list(&state, params).await
+                }
+            }
+        })
+        .method_ctx("prs.comments.create", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let author = connection_name(&ctx)?;
+                    let params: PrCommentCreateParams = parse_params(ctx.params)?;
+                    comment_create(&state, params, &author).await
+                }
+            }
+        })
+        .method_ctx("prs.reviews.list", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: PrNumberParams = parse_params(ctx.params)?;
+                    reviews_list(&state, params).await
+                }
+            }
+        })
+        .method_ctx("prs.review.submit", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let author = connection_name(&ctx)?;
+                    let params: PrReviewSubmitParams = parse_params(ctx.params)?;
+                    review_submit(&state, params, &author).await
+                }
+            }
+        })
+        .method_ctx("prs.review.summary", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: PrNumberParams = parse_params(ctx.params)?;
+                    review_summary_rpc(&state, params).await
                 }
             }
         })
@@ -810,6 +911,83 @@ pub struct DiffSnapshotsParams {
     pub head: String,
 }
 
+/// prs.comments.create params: the ticket plus the comment body.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_comment_create_params.ts"
+)]
+pub struct PrCommentCreateParams {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// The comment: trimmed, non-empty, at most [MAX_COMMENT_BYTES].
+    pub body: String,
+}
+
+/// prs.comments.list result.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_comments_list_result.ts"
+)]
+pub struct PrCommentsListResult {
+    /// The PR's comments, oldest first.
+    pub comments: Vec<PrComment>,
+}
+
+/// prs.review.submit params: the ticket plus the verdict.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_review_submit_params.ts"
+)]
+pub struct PrReviewSubmitParams {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// `approved` | `changes_requested`; any other spelling is INVALID_PARAMS.
+    pub verdict: ReviewVerdict,
+}
+
+/// prs.reviews.list result.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_reviews_list_result.ts"
+)]
+pub struct PrReviewsListResult {
+    /// Every reviewer's LATEST verdict, sorted by author.
+    pub reviews: Vec<PrReview>,
+}
+
+/// prs.review.summary result: the review gate as the console shows it.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/review_summary.ts")]
+pub struct ReviewSummary {
+    /// Latest `approved` verdicts, the PR creator excluded.
+    #[ts(type = "number")]
+    pub approvals: usize,
+    /// Latest `changes_requested` verdicts, the PR creator excluded.
+    #[ts(type = "number")]
+    pub changes_requested: usize,
+    /// Approvals cast for an older head: the head moved after they were
+    /// made, so the gate ignores them. Named so the console can explain a
+    /// count that dropped without a verdict being withdrawn.
+    #[ts(type = "number")]
+    pub stale: usize,
+    /// The BASE policy's `[merge] required_approvals` (0 = no gate);
+    /// `null` when that policy is unreadable -- the gate is then closed and
+    /// `blocking` says why. Always on the wire (never omitted), so the
+    /// contract spells the null instead of an optional field.
+    #[ts(type = "number | null")]
+    pub required: Option<u32>,
+    /// Whether the review gate alone would let the merge through.
+    pub can_merge: bool,
+    /// Human-readable reasons the merge is blocked (empty = none).
+    pub blocking: Vec<String>,
+}
+
 /// One entry of `tree.list`, with its full path from the tree root.
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[ts(
@@ -1003,6 +1181,9 @@ fn status_rpc_error(status: StatusCode, body: Value) -> JsonRpcError {
         // A conflicted merge reports the colliding paths at the top level of
         // its REST body; carry them so an RPC client can show them too.
         "conflicts": body.get("conflicts").cloned().unwrap_or(Value::Null),
+        // A review-gated merge names every reason it stays closed; the
+        // counts alone read as "3 of 1 approvals" and hide the real cause.
+        "blocking": body.get("blocking").cloned().unwrap_or(Value::Null),
     }))
 }
 
@@ -1461,6 +1642,265 @@ async fn diff_snapshots_rpc(
     wire_result(&DiffSnapshotsResult { files }, "diff.snapshots")
 }
 
+// --- review: comments and verdicts -----------------------------------------
+//
+// The five review methods have no REST handler to replay (the REST lane
+// meets the review model only as the merge gate inside `merge_pr`). They
+// read and write the review store directly, under the conventions above:
+// ONE named params object in, a [wire_result]-typed struct out, a typed 404
+// for an unknown ticket, and the author taken from the connection.
+
+/// The largest comment body this lane stores (UTF-8 bytes, after trimming).
+pub const MAX_COMMENT_BYTES: usize = 16 * 1024;
+
+/// The identity name a write attributes its record to: the CONNECTION,
+/// never a client-supplied one. The guard already refused an identity that
+/// cannot write, so a missing identity here is an authentication fault.
+fn connection_name(ctx: &RpcRequestCtx) -> Result<String, JsonRpcError> {
+    ctx.auth::<NoaIdentity>()
+        .map(|identity| identity.0.name.clone())
+        .ok_or_else(|| JsonRpcError::new(error_codes::AUTH_ERROR, "authentication required"))
+}
+
+/// The PR record a review method names, or its typed 404.
+async fn review_target(state: &AppState, number: u64) -> Result<PrRecord, JsonRpcError> {
+    match state.pr_store.get(number).await {
+        Ok(Some(record)) => Ok(record),
+        Ok(None) => Err(not_found_error(format!("pull request #{number} not found"))),
+        Err(error) => Err(internal_error("review record read", error)),
+    }
+}
+
+/// The PR a WRITE names, which must still be open: a merged or closed
+/// request is immutable history and collects no new verdicts or comments
+/// (its discussion stays readable). The refusal is a params error -- the
+/// caller asked for a write the record's state does not admit.
+async fn open_review_target(state: &AppState, number: u64) -> Result<PrRecord, JsonRpcError> {
+    let record = review_target(state, number).await?;
+    if record.state != "open" {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "PR is not open (state: {})",
+            record.state
+        )));
+    }
+    Ok(record)
+}
+
+/// `prs.comments.list`: the comments of the PR, oldest first.
+async fn comments_list(state: &AppState, params: PrNumberParams) -> Result<Value, JsonRpcError> {
+    review_target(state, params.number).await?;
+    let comments = state
+        .review_store
+        .list_comments(params.number)
+        .await
+        .map_err(|error| internal_error("prs.comments.list read", error))?;
+    wire_result(&PrCommentsListResult { comments }, "prs.comments.list")
+}
+
+/// `prs.comments.create`: append a comment as the connection identity. The
+/// body is trimmed, must be non-empty, and is refused over
+/// [MAX_COMMENT_BYTES] -- a body that cannot be stored is an error, never a
+/// silently truncated comment. The request must be open.
+async fn comment_create(
+    state: &AppState,
+    params: PrCommentCreateParams,
+    author: &str,
+) -> Result<Value, JsonRpcError> {
+    open_review_target(state, params.number).await?;
+    let body = params.body.trim();
+    if body.is_empty() {
+        return Err(JsonRpcError::invalid_params(
+            "comment body must not be empty",
+        ));
+    }
+    if body.len() > MAX_COMMENT_BYTES {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "comment body is {} bytes; at most {MAX_COMMENT_BYTES} are stored",
+            body.len()
+        )));
+    }
+    let comment = state
+        .review_store
+        .add_comment(
+            params.number,
+            author,
+            body,
+            jiff::Timestamp::now().as_microsecond(),
+        )
+        .await
+        .map_err(|error| internal_error("prs.comments.create write", error))?;
+    wire_result(&comment, "prs.comments.create")
+}
+
+/// `prs.reviews.list`: the latest verdict of every reviewer.
+async fn reviews_list(state: &AppState, params: PrNumberParams) -> Result<Value, JsonRpcError> {
+    review_target(state, params.number).await?;
+    let reviews = state
+        .review_store
+        .list_reviews(params.number)
+        .await
+        .map_err(|error| internal_error("prs.reviews.list read", error))?;
+    wire_result(&PrReviewsListResult { reviews }, "prs.reviews.list")
+}
+
+/// `prs.review.submit`: record the verdict of the connection identity,
+/// replacing their previous one (latest wins). The request must be open: a
+/// verdict on a merged or closed one would rewrite history's tally.
+async fn review_submit(
+    state: &AppState,
+    params: PrReviewSubmitParams,
+    author: &str,
+) -> Result<Value, JsonRpcError> {
+    let record = open_review_target(state, params.number).await?;
+    // The verdict is stamped with the CURRENT head tree hash: an approval
+    // only counts while the merge is about that same head, and a change
+    // request keeps its veto across heads until re-reviewed.
+    let head = head_tree_hash(state, &record).await?;
+    let review = state
+        .review_store
+        .set_review(
+            params.number,
+            author,
+            params.verdict,
+            &head,
+            jiff::Timestamp::now().as_microsecond(),
+        )
+        .await
+        .map_err(|error| internal_error("prs.review.submit write", error))?;
+    wire_result(&review, "prs.review.submit")
+}
+
+/// `prs.review.summary`: the review gate as the console shows it -- the
+/// counts (the creator excluded), the requirement the BASE policy carries
+/// read the same way the merge gate reads it, the head the counts are
+/// against (verdicts for older heads are `stale`, not counted), and the
+/// reasons a merge is blocked. An unreadable base policy is a CLOSED gate
+/// with a `null` requirement, never "no gate": the merge answers 422 on the
+/// same policy.
+async fn review_summary_rpc(
+    state: &AppState,
+    params: PrNumberParams,
+) -> Result<Value, JsonRpcError> {
+    let record = review_target(state, params.number).await?;
+    // The same head the gate will recompute at merge time: one read, one
+    // number -- the console cannot be more generous than the merge.
+    let head = head_tree_hash(state, &record).await?;
+    let reviews = state
+        .review_store
+        .list_reviews(params.number)
+        .await
+        .map_err(|error| internal_error("prs.review.summary read", error))?;
+    let (required, gate) = match merge_rules(state, &record).await? {
+        PolicyRead::Parsed(policy) => {
+            let required = policy
+                .merge
+                .as_ref()
+                .map_or(0, |rules| rules.required_approvals);
+            (
+                Some(required),
+                ReviewGate::evaluate(
+                    &reviews,
+                    record.gate_author(),
+                    &head,
+                    required,
+                    record.created_by.is_some(),
+                ),
+            )
+        }
+        PolicyRead::Malformed(message) => (
+            None,
+            ReviewGate::unreadable(
+                tally(&reviews, record.gate_author(), &head),
+                format!(
+                    "{unreadable}, fix it on the base branch",
+                    unreadable = unreadable_reason(&message)
+                ),
+            ),
+        ),
+    };
+    wire_result(
+        &ReviewSummary {
+            approvals: gate.counts.approvals,
+            changes_requested: gate.counts.changes_requested,
+            stale: gate.counts.stale,
+            required,
+            can_merge: gate.can_merge(),
+            blocking: gate.blocking,
+        },
+        "prs.review.summary",
+    )
+}
+
+/// The head workspace tip's tree hash -- the identity a verdict is stamped
+/// with and the one the merge gate counts against. A missing head
+/// workspace or snapshot is the typed 404 the merge path answers, never a
+/// default that would make every verdict stale.
+async fn head_tree_hash(state: &AppState, record: &PrRecord) -> Result<String, JsonRpcError> {
+    let workspaces = state
+        .workspace_manager()
+        .map_err(|error| internal_error("prs.review head workspace store", error))?;
+    let head = match workspaces.get(&record.head).await {
+        Ok(Some(workspace)) => workspace,
+        Ok(None) => {
+            return Err(not_found_error(format!(
+                "head workspace '{}' of pull request #{} not found",
+                record.head, record.number
+            )))
+        }
+        Err(error) => return Err(internal_error("prs.review head workspace read", error)),
+    };
+    let snapshots = state
+        .snapshot_store()
+        .map_err(|error| internal_error("prs.review head snapshot store", error))?;
+    match snapshots.get(&head.head).await {
+        Ok(snapshot) => Ok(snapshot.tree_hash),
+        Err(error) if is_snapshot_not_found(&error) => Err(not_found_error(format!(
+            "head snapshot '{}' of pull request #{} not found",
+            head.head, record.number
+        ))),
+        Err(error) => Err(internal_error("prs.review head snapshot read", error)),
+    }
+}
+
+/// The merge rules a PR carries, read from the tree of its BASE workspace
+/// head exactly the way the merge gate reads them
+/// (`pr_handlers::load_base_policy`), so the number the console states is
+/// the number the gate enforces. A missing base workspace or snapshot is
+/// the typed 404 the merge path answers.
+async fn merge_rules(state: &AppState, record: &PrRecord) -> Result<PolicyRead, JsonRpcError> {
+    let workspaces = state
+        .workspace_manager()
+        .map_err(|error| internal_error("prs.review.summary workspace store", error))?;
+    let base = match workspaces.get(&record.base).await {
+        Ok(Some(workspace)) => workspace,
+        Ok(None) => {
+            return Err(not_found_error(format!(
+                "base workspace '{}' of pull request #{} not found",
+                record.base, record.number
+            )))
+        }
+        Err(error) => {
+            return Err(internal_error(
+                "prs.review.summary base workspace read",
+                error,
+            ))
+        }
+    };
+    let (_, policy) = pr_handlers::load_base_policy(state, &base.head)
+        .await
+        .map_err(|error| {
+            if is_snapshot_not_found(&error) {
+                not_found_error(format!(
+                    "base snapshot '{}' of pull request #{} not found",
+                    base.head, record.number
+                ))
+            } else {
+                internal_error("prs.review.summary policy read", error)
+            }
+        })?;
+    Ok(policy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1647,6 +2087,7 @@ mod tests {
                 head: head.to_string(),
                 base_snapshot: base_snapshot.to_string(),
                 author: "lab".to_string(),
+                created_by: Some("lab".to_string()),
                 created_at: 1,
                 merge_snapshot: merge_snapshot.map(str::to_string),
                 metadata: None,
@@ -2361,9 +2802,10 @@ mod tests {
         );
     }
 
-    /// All six browse methods are Read: a reader token reaches the handler
-    /// (the fixture ids are absent on purpose, so the answer must be the
-    /// handler's typed 404/result, never the guard's AUTH_ERROR).
+    /// All six browse methods -- and the three review reads -- are Read: a
+    /// reader token reaches the handler (the fixture ids are absent on
+    /// purpose, so the answer must be the handler's typed 404/result, never
+    /// the guard's AUTH_ERROR).
     #[tokio::test]
     async fn every_browse_method_is_read_capability() {
         let (_tmp, app, reader) = service().await;
@@ -2378,6 +2820,9 @@ mod tests {
                 "diff.snapshots",
                 json!({ "base": "noa_a", "head": "noa_b" }),
             ),
+            ("prs.comments.list", json!({ "number": 999 })),
+            ("prs.reviews.list", json!({ "number": 999 })),
+            ("prs.review.summary", json!({ "number": 999 })),
         ];
         for (method, params) in calls {
             let (status, body) = post(&app, RPC_PATH, call(method, params), Some(&reader)).await;
@@ -2488,8 +2933,16 @@ mod tests {
             "blob.get",
             "diff.pr",
             "diff.snapshots",
+            "prs.comments.list",
+            "prs.reviews.list",
+            "prs.review.summary",
         ] {
             assert_eq!(required_capability(method), Capability::Read, "{method}");
+        }
+        // The review lane: reading the model is part of the read surface;
+        // posting a comment or a verdict is a write (operator or admin).
+        for method in ["prs.comments.create", "prs.review.submit"] {
+            assert_eq!(required_capability(method), Capability::Write, "{method}");
         }
     }
 
@@ -2597,6 +3050,11 @@ mod tests {
             "blob.get",
             "diff.pr",
             "diff.snapshots",
+            "prs.comments.list",
+            "prs.comments.create",
+            "prs.reviews.list",
+            "prs.review.submit",
+            "prs.review.summary",
         ];
         expected.sort_unstable();
         assert_eq!(names, expected);
@@ -2622,6 +3080,989 @@ mod tests {
         assert_eq!(body["error"]["code"], error_codes::INTERNAL_ERROR);
         assert_eq!(body["error"]["data"]["http_status"], 503);
         assert!(body.get("result").is_none());
+    }
+
+    // --- review: comments, verdicts and the summary ---
+
+    /// The same fixture plus an OPERATOR credential: the writer role the
+    /// review lane admits beside the bootstrap admin.
+    async fn fixture_with_operator() -> (tempfile::TempDir, Router, String, String, AppState) {
+        let (tmp, app, reader, state) = fixture().await;
+        let (_entry, operator) = state.user_registry.create("op", "operator").await.unwrap();
+        (tmp, app, reader, operator, state)
+    }
+
+    /// One open PR over a single-tree topology, ready for comments.
+    async fn seed_reviewable_pr(state: &AppState) -> u64 {
+        let tree = put_tree(state, vec![blob_entry("a.txt", "111")]).await;
+        let snap = put_snapshot(state, &tree, "master", 1000).await;
+        put_workspace(state, "master", &snap).await;
+        put_workspace(state, "feat-x", &snap).await;
+        put_pr(state, &snap.0, "feat-x", "open", None).await
+    }
+
+    async fn read_summary(app: &Router, token: &str, number: u64) -> JsonValue {
+        let (status, body) = post(
+            app,
+            RPC_PATH,
+            call("prs.review.summary", json!({ "number": number })),
+            Some(token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["result"].clone()
+    }
+
+    /// A reader reads the whole model and the guard refuses both writes; an
+    /// operator comments and reviews under the CONNECTION identity (never
+    /// the token); a second verdict by the same reviewer replaces the first.
+    #[tokio::test]
+    async fn a_reader_reads_the_review_model_and_the_guard_refuses_its_writes() {
+        let (_tmp, app, reader, operator, state) = fixture_with_operator().await;
+        let number = seed_reviewable_pr(&state).await;
+
+        for (method, params) in [
+            (
+                "prs.comments.create",
+                json!({ "number": number, "body": "hi" }),
+            ),
+            (
+                "prs.review.submit",
+                json!({ "number": number, "verdict": "approved" }),
+            ),
+        ] {
+            let (status, body) = post(&app, RPC_PATH, call(method, params), Some(&reader)).await;
+            assert_eq!(status, StatusCode::OK, "{method}: {body}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::AUTH_ERROR,
+                "{method}: {body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("lacks 'write'"),
+                "{body}"
+            );
+        }
+
+        // Nothing was written, and the three reads answer the reader.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.comments.list", json!({ "number": number })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["comments"].as_array().unwrap().len(), 0);
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.reviews.list", json!({ "number": number })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["reviews"].as_array().unwrap().len(), 0);
+        let summary = read_summary(&app, &reader, number).await;
+        assert_eq!(summary["approvals"], 0);
+        assert_eq!(summary["changes_requested"], 0);
+        // No policy on the head: the requirement is the default, no gate.
+        assert_eq!(summary["required"], 0);
+        assert_eq!(summary["can_merge"], true);
+        assert_eq!(summary["blocking"].as_array().unwrap().len(), 0);
+
+        // An operator comments: the record carries the identity's name, the
+        // body is trimmed, and the token never rides along.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.comments.create",
+                json!({ "number": number, "body": "  looks good  " }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["seq"], 1);
+        assert_eq!(body["result"]["author"], "op");
+        assert_eq!(body["result"]["body"], "looks good");
+        assert!(body["result"]["created_us"].as_u64().is_some());
+        assert!(
+            !body.to_string().contains(&operator),
+            "token echoed: {body}"
+        );
+
+        // The admin comments too: the sequence grows, oldest first.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.comments.create",
+                json!({ "number": number, "body": "second" }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["seq"], 2);
+        assert_eq!(body["result"]["author"], "bootstrap");
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.comments.list", json!({ "number": number })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let comments = body["result"]["comments"].as_array().unwrap();
+        let seqs: Vec<u64> = comments
+            .iter()
+            .map(|c| c["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs, [1, 2]);
+
+        // An operator reviews; a second verdict replaces the first.
+        for verdict in ["approved", "changes_requested"] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call(
+                    "prs.review.submit",
+                    json!({ "number": number, "verdict": verdict }),
+                ),
+                Some(&operator),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["result"]["author"], "op");
+            assert_eq!(body["result"]["verdict"], verdict);
+        }
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.reviews.list", json!({ "number": number })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let reviews = body["result"]["reviews"].as_array().unwrap();
+        assert_eq!(reviews.len(), 1, "one row per reviewer: {body}");
+        assert_eq!(reviews[0]["verdict"], "changes_requested");
+
+        // The summary follows the latest verdicts.
+        let summary = read_summary(&app, &reader, number).await;
+        assert_eq!(summary["changes_requested"], 1);
+        assert_eq!(summary["approvals"], 0);
+        assert_eq!(summary["can_merge"], true, "required 0 is no gate");
+    }
+
+    /// An unknown ticket is a typed 404 on all five; the body and verdict
+    /// are validated at the lane (empty, over the cap, a verdict it cannot
+    /// name) and nothing invalid is ever stored.
+    #[tokio::test]
+    async fn review_params_are_validated_at_the_lane() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let number = seed_reviewable_pr(&state).await;
+
+        for (method, params) in [
+            ("prs.comments.list", json!({ "number": 999 })),
+            ("prs.comments.create", json!({ "number": 999, "body": "x" })),
+            ("prs.reviews.list", json!({ "number": 999 })),
+            (
+                "prs.review.submit",
+                json!({ "number": 999, "verdict": "approved" }),
+            ),
+            ("prs.review.summary", json!({ "number": 999 })),
+        ] {
+            let (status, body) = post(&app, RPC_PATH, call(method, params), Some(TOKEN)).await;
+            assert_eq!(status, StatusCode::OK, "{method}: {body}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{method}: {body}"
+            );
+            assert_eq!(body["error"]["data"]["http_status"], 404, "{method}");
+            assert!(body.get("result").is_none(), "{method}: {body}");
+        }
+
+        // Empty and whitespace-only bodies are refused.
+        for text in ["", "   \n\t"] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call(
+                    "prs.comments.create",
+                    json!({ "number": number, "body": text }),
+                ),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        }
+
+        // Over the cap: refused, naming the limit.
+        let over = "x".repeat(MAX_COMMENT_BYTES + 1);
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.comments.create",
+                json!({ "number": number, "body": over }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("16384"),
+            "{body}"
+        );
+        // Exactly at the cap: stored whole.
+        let at_cap = "y".repeat(MAX_COMMENT_BYTES);
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.comments.create",
+                json!({ "number": number, "body": at_cap }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["result"]["body"].as_str().unwrap().len(),
+            MAX_COMMENT_BYTES
+        );
+
+        // A verdict outside the two spellings is a params error; a body
+        // that is not a string is too.
+        for (method, params) in [
+            (
+                "prs.review.submit",
+                json!({ "number": number, "verdict": "Approved" }),
+            ),
+            (
+                "prs.review.submit",
+                json!({ "number": number, "verdict": "" }),
+            ),
+            ("prs.review.submit", json!({ "number": number })),
+            (
+                "prs.comments.create",
+                json!({ "number": number, "body": 42 }),
+            ),
+        ] {
+            let (status, body) = post(&app, RPC_PATH, call(method, params), Some(TOKEN)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        }
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.reviews.list", json!({ "number": number })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["reviews"].as_array().unwrap().len(), 0);
+    }
+
+    /// The summary reads the policy the merge gate enforces: the same
+    /// `required_approvals` from the BASE snapshot's tree (the head carries
+    /// a different one, which the author controls and the gate ignores), the
+    /// same creator exclusion, and the same verdict -- the merge answers 422
+    /// while `can_merge` is false. Once the gate flips, the merge still
+    /// refuses to LAND the head's weaker policy (the no-weakening guard).
+    #[tokio::test]
+    async fn review_summary_reads_the_policy_the_merge_gate_enforces() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        // The BASE tree carries the repo policy: one approval required. The
+        // head tree says none -- the gate must not listen to it.
+        let policy = put_blob(&state, b"[merge]\nrequired_approvals = 1\n".to_vec()).await;
+        let head_policy = put_blob(&state, b"[merge]\nrequired_approvals = 0\n".to_vec()).await;
+        let base_tree = put_tree(
+            &state,
+            vec![
+                blob_entry("a.txt", "111"),
+                blob_entry(".noa/policy.toml", &policy),
+            ],
+        )
+        .await;
+        let head_tree = put_tree(
+            &state,
+            vec![
+                blob_entry("a.txt", "111"),
+                blob_entry(".noa/policy.toml", &head_policy),
+            ],
+        )
+        .await;
+        let base_snap = put_snapshot(&state, &base_tree, "master", 1000).await;
+        let head_snap = put_snapshot(&state, &head_tree, "feat-x", 2000).await;
+        put_workspace(&state, "master", &base_snap).await;
+        put_workspace(&state, "feat-x", &head_snap).await;
+        // The PR creator is `lab` (put_pr); give that name a token so the
+        // self-approval case can be driven through the lane.
+        let number = put_pr(&state, &base_snap.0, "feat-x", "open", None).await;
+        let (_lab, lab) = state.user_registry.create("lab", "operator").await.unwrap();
+        let (_bob, bob) = state.user_registry.create("bob", "operator").await.unwrap();
+
+        let submit = |token: &str, verdict: &str| {
+            let app = app.clone();
+            let token = token.to_string();
+            let verdict = verdict.to_string();
+            async move {
+                let (status, body) = post(
+                    &app,
+                    RPC_PATH,
+                    call(
+                        "prs.review.submit",
+                        json!({ "number": number, "verdict": verdict }),
+                    ),
+                    Some(&token),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert!(body.get("error").is_none(), "{body}");
+            }
+        };
+        let merge = || {
+            let app = app.clone();
+            async move {
+                post(
+                    &app,
+                    RPC_PATH,
+                    call("prs.merge", json!({ "number": number, "squash": true })),
+                    Some(TOKEN),
+                )
+                .await
+            }
+        };
+
+        // No reviews: closed, and the reason is named. The requirement is
+        // the base's 1, not the head's 0.
+        let summary = read_summary(&app, TOKEN, number).await;
+        assert_eq!(
+            summary,
+            json!({
+                "approvals": 0,
+                "changes_requested": 0,
+                "stale": 0,
+                "required": 1,
+                "can_merge": false,
+                "blocking": ["needs 1 more approval"],
+            })
+        );
+
+        // The creator approving their own request changes nothing.
+        submit(&lab, "approved").await;
+        assert_eq!(read_summary(&app, TOKEN, number).await, summary);
+
+        // A change request is named too, and the merge gate agrees: 422.
+        submit(&bob, "changes_requested").await;
+        let blocked = read_summary(&app, TOKEN, number).await;
+        assert_eq!(
+            blocked["blocking"],
+            json!(["needs 1 more approval", "bob requested changes"])
+        );
+        let (status, body) = merge().await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 422, "{body}");
+        assert_eq!(
+            body["error"]["message"],
+            "merge blocked: needs 1 more approval (0 of 1 approvals, 1 change request)"
+        );
+
+        // Enough approvals and no standing change request: the GATE is open
+        // -- but the branch's own policy says 0, so landing it would weaken the
+        // trunk's 1 and the merge refuses on that separate guard.
+        submit(&bob, "approved").await;
+        let open = read_summary(&app, TOKEN, number).await;
+        assert_eq!(open["approvals"], 1);
+        assert_eq!(open["can_merge"], true);
+        assert_eq!(open["blocking"].as_array().unwrap().len(), 0);
+        let (status, body) = merge().await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 422, "{body}");
+        assert_eq!(
+            body["error"]["message"],
+            "merge blocked: this merge would weaken .noa/policy.toml (required_approvals 1 -> 0)"
+        );
+    }
+
+    /// A base policy that does not parse fails CLOSED on both lanes: the
+    /// summary reports a closed gate with a `null` requirement and the
+    /// reason, and the merge answers 422 on the same policy -- with
+    /// approvals standing, because the requirement is unknowable, not met.
+    #[tokio::test]
+    async fn an_unreadable_base_policy_closes_the_summary_and_the_merge() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let broken = put_blob(&state, b"[merge]\nrequired_approvals = \"one\"\n".to_vec()).await;
+        let base_tree = put_tree(
+            &state,
+            vec![
+                blob_entry("a.txt", "111"),
+                blob_entry(".noa/policy.toml", &broken),
+            ],
+        )
+        .await;
+        let head_tree = put_tree(&state, vec![blob_entry("a.txt", "111")]).await;
+        let base_snap = put_snapshot(&state, &base_tree, "master", 1000).await;
+        let head_snap = put_snapshot(&state, &head_tree, "feat-x", 2000).await;
+        put_workspace(&state, "master", &base_snap).await;
+        put_workspace(&state, "feat-x", &head_snap).await;
+        let number = put_pr(&state, &base_snap.0, "feat-x", "open", None).await;
+        let (_bob, bob) = state.user_registry.create("bob", "operator").await.unwrap();
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.review.submit",
+                json!({ "number": number, "verdict": "approved" }),
+            ),
+            Some(&bob),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let summary = read_summary(&app, TOKEN, number).await;
+        assert!(summary["required"].is_null(), "{summary}");
+        assert_eq!(summary["approvals"], 1, "bob's approval is still counted");
+        assert_eq!(summary["can_merge"], false);
+        let reasons = summary["blocking"].as_array().unwrap();
+        assert_eq!(reasons.len(), 1, "{summary}");
+        let reason = reasons[0].as_str().unwrap();
+        assert!(reason.starts_with("base policy is unreadable"), "{reason}");
+        assert!(reason.contains("invalid type"), "{reason}");
+        assert!(reason.ends_with("fix it on the base branch"), "{reason}");
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.merge", json!({ "number": number, "squash": true })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 422, "{body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("merge blocked: base policy is unreadable"),
+            "{message}"
+        );
+        assert!(message.contains(".noa/policy.toml"), "{message}");
+        // Nothing merged.
+        assert_eq!(
+            state.pr_store.get(number).await.unwrap().unwrap().state,
+            "open"
+        );
+    }
+
+    /// The exclusion keys on the CREATOR (`created_by`, the connection that
+    /// created the record), never on the display `author` the client sent:
+    /// the console creates every PR with the fixed author `"noa"`, so a
+    /// gate keying on `author` excluded nobody. `lab` creates with
+    /// `author: "noa"` and a body-sent `created_by`, approves as itself,
+    /// and the summary still counts nobody -- and the merge answers 422.
+    #[tokio::test]
+    async fn the_gate_excludes_the_creator_by_created_by_not_the_sent_author() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let policy = put_blob(&state, b"[merge]\nrequired_approvals = 1\n".to_vec()).await;
+        let tree = put_tree(
+            &state,
+            vec![
+                blob_entry("a.txt", "111"),
+                blob_entry(".noa/policy.toml", &policy),
+            ],
+        )
+        .await;
+        let snap = put_snapshot(&state, &tree, "master", 1000).await;
+        put_workspace(&state, "master", &snap).await;
+        put_workspace(&state, "feat-x", &snap).await;
+        let (_lab, lab) = state.user_registry.create("lab", "operator").await.unwrap();
+
+        // `prs.create` as lab: the record is created_by the CONNECTION,
+        // whatever the params say.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.create",
+                json!({
+                    "title": "✨ Mine.",
+                    "body": "",
+                    "base": "master",
+                    "head": "feat-x",
+                    "author": "noa",
+                    "created_by": "ghost",
+                }),
+            ),
+            Some(&lab),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("error").is_none(), "{body}");
+        assert_eq!(body["result"]["author"], "noa");
+        assert_eq!(body["result"]["created_by"], "lab");
+        let number = body["result"]["number"].as_u64().unwrap();
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.review.submit",
+                json!({ "number": number, "verdict": "approved" }),
+            ),
+            Some(&lab),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let summary = read_summary(&app, TOKEN, number).await;
+        assert_eq!(summary["approvals"], 0, "{summary}");
+        assert_eq!(summary["required"], 1);
+        assert_eq!(summary["can_merge"], false);
+        assert_eq!(summary["blocking"], json!(["needs 1 more approval"]));
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.merge", json!({ "number": number, "squash": true })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 422, "{body}");
+        assert_eq!(
+            body["error"]["message"],
+            "merge blocked: needs 1 more approval (0 of 1 approvals, 0 change requests)"
+        );
+    }
+
+    /// The gate fixture: a BASE tree carrying `required_approvals = 1`, a
+    /// head workspace whose tree is `head_entries` PLUS the same policy
+    /// (the branch did not touch it), and an open PR over both. The caller
+    /// supplies the reviewers.
+    async fn seed_gated_pr(state: &AppState, head_entries: Vec<TreeEntry>) -> u64 {
+        let policy = put_blob(state, b"[merge]\nrequired_approvals = 1\n".to_vec()).await;
+        let base_tree = put_tree(
+            state,
+            vec![
+                blob_entry("a.txt", "111"),
+                blob_entry(".noa/policy.toml", &policy),
+            ],
+        )
+        .await;
+        let mut head_entries = head_entries;
+        head_entries.push(blob_entry(".noa/policy.toml", &policy));
+        let head_tree = put_tree(state, head_entries).await;
+        let base_snap = put_snapshot(state, &base_tree, "master", 1000).await;
+        let head_snap = put_snapshot(state, &head_tree, "feat-x", 2000).await;
+        put_workspace(state, "master", &base_snap).await;
+        put_workspace(state, "feat-x", &head_snap).await;
+        put_pr(state, &base_snap.0, "feat-x", "open", None).await
+    }
+
+    /// A verdict is bound to the head it was cast on: after the head moves,
+    /// the summary reports the earlier approval as `stale` (not counted),
+    /// names the moved head in `blocking`, and re-reviewing the new head
+    /// restores `can_merge` -- the console cannot say "approved" for a head
+    /// the merge would not accept.
+    #[tokio::test]
+    async fn review_summary_reports_stale_verdicts_after_the_head_moves() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let number = seed_gated_pr(&state, vec![blob_entry("a.txt", "111")]).await;
+        let (_bob, bob) = state.user_registry.create("bob", "operator").await.unwrap();
+
+        let submit = |token: &str, verdict: &str| {
+            let app = app.clone();
+            let token = token.to_string();
+            let verdict = verdict.to_string();
+            async move {
+                let (status, body) = post(
+                    &app,
+                    RPC_PATH,
+                    call(
+                        "prs.review.submit",
+                        json!({ "number": number, "verdict": verdict }),
+                    ),
+                    Some(&token),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert!(body.get("error").is_none(), "{body}");
+            }
+        };
+
+        submit(&bob, "approved").await;
+        let fresh = read_summary(&app, TOKEN, number).await;
+        assert_eq!(fresh["approvals"], 1);
+        assert_eq!(fresh["stale"], 0);
+        assert_eq!(fresh["can_merge"], true);
+
+        // The author pushes: the head workspace moves to a different tree.
+        // It keeps the same policy (this test is about the verdict, not the
+        // policy), so the merge that follows has nothing to refuse.
+        let policy = put_blob(&state, b"[merge]\nrequired_approvals = 1\n".to_vec()).await;
+        let head_tree_b = put_tree(
+            &state,
+            vec![
+                blob_entry("a.txt", "111"),
+                blob_entry("c.txt", "333"),
+                blob_entry(".noa/policy.toml", &policy),
+            ],
+        )
+        .await;
+        let head_b = put_snapshot(&state, &head_tree_b, "feat-x", 3000).await;
+        put_workspace(&state, "feat-x", &head_b).await;
+
+        let stale = read_summary(&app, TOKEN, number).await;
+        assert_eq!(stale["approvals"], 0);
+        assert_eq!(stale["stale"], 1);
+        assert_eq!(stale["can_merge"], false);
+        assert_eq!(
+            stale["blocking"],
+            json!([
+                "head has moved: 1 approval is for an older head",
+                "needs 1 more approval"
+            ])
+        );
+        // The merge answers on the same head the summary showed.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.merge", json!({ "number": number, "squash": true })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 422, "{body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("head has moved"), "{message}");
+        // The reasons ride the RPC lane too (not REST only): the console
+        // explains a blocked merge from this list.
+        assert_eq!(
+            body["error"]["data"]["blocking"],
+            json!([
+                "head has moved: 1 approval is for an older head",
+                "needs 1 more approval"
+            ]),
+            "{body}"
+        );
+
+        // Re-reviewing the CURRENT head counts again.
+        submit(&bob, "approved").await;
+        let open = read_summary(&app, TOKEN, number).await;
+        assert_eq!(open["approvals"], 1);
+        assert_eq!(open["stale"], 0);
+        assert_eq!(open["can_merge"], true);
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.merge", json!({ "number": number, "squash": true })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["state"], "merged", "{body}");
+    }
+
+    /// A change request is a veto across heads: bob requests changes on head
+    /// A, the head moves to B, a current approval satisfies the count, and
+    /// bob's standing verdict still blocks -- the summary names him and the
+    /// merge refuses -- until he re-reviews on B.
+    #[tokio::test]
+    async fn a_change_request_from_an_older_head_still_blocks() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let number = seed_gated_pr(&state, vec![blob_entry("a.txt", "111")]).await;
+        let (_bob, bob) = state.user_registry.create("bob", "operator").await.unwrap();
+        let (_carol, carol) = state
+            .user_registry
+            .create("carol", "operator")
+            .await
+            .unwrap();
+
+        let submit = |token: &str, verdict: &str| {
+            let app = app.clone();
+            let token = token.to_string();
+            let verdict = verdict.to_string();
+            async move {
+                let (status, body) = post(
+                    &app,
+                    RPC_PATH,
+                    call(
+                        "prs.review.submit",
+                        json!({ "number": number, "verdict": verdict }),
+                    ),
+                    Some(&token),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert!(body.get("error").is_none(), "{body}");
+            }
+        };
+
+        submit(&bob, "changes_requested").await;
+        let policy = put_blob(&state, b"[merge]\nrequired_approvals = 1\n".to_vec()).await;
+        let head_tree_b = put_tree(
+            &state,
+            vec![
+                blob_entry("a.txt", "111"),
+                blob_entry("c.txt", "333"),
+                blob_entry(".noa/policy.toml", &policy),
+            ],
+        )
+        .await;
+        let head_b = put_snapshot(&state, &head_tree_b, "feat-x", 3000).await;
+        put_workspace(&state, "feat-x", &head_b).await;
+        submit(&carol, "approved").await;
+
+        let blocked = read_summary(&app, TOKEN, number).await;
+        assert_eq!(blocked["approvals"], 1);
+        assert_eq!(blocked["changes_requested"], 1);
+        assert_eq!(blocked["stale"], 0, "a veto is not ignored as stale");
+        assert_eq!(blocked["blocking"], json!(["bob requested changes"]));
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.merge", json!({ "number": number, "squash": true })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 422, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("bob requested changes"),
+            "{body}"
+        );
+
+        submit(&bob, "approved").await;
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.merge", json!({ "number": number, "squash": true })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["state"], "merged", "{body}");
+    }
+
+    /// A missing head workspace or head snapshot is a typed 404 for the
+    /// verdict write and the summary alike -- never a default that would
+    /// stamp verdicts against a head nobody can name.
+    #[tokio::test]
+    async fn a_missing_head_is_a_typed_404_for_verdicts_and_the_summary() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let tree = put_tree(&state, vec![blob_entry("a.txt", "111")]).await;
+        let base_snap = put_snapshot(&state, &tree, "master", 1000).await;
+        put_workspace(&state, "master", &base_snap).await;
+        // No feat-x workspace at all.
+        let number = put_pr(&state, &base_snap.0, "feat-x", "open", None).await;
+        for (method, params) in [
+            (
+                "prs.review.submit",
+                json!({ "number": number, "verdict": "approved" }),
+            ),
+            ("prs.review.summary", json!({ "number": number })),
+        ] {
+            let (status, body) = post(&app, RPC_PATH, call(method, params), Some(TOKEN)).await;
+            assert_eq!(status, StatusCode::OK, "{method}: {body}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{method}: {body}"
+            );
+            assert_eq!(
+                body["error"]["data"]["http_status"], 404,
+                "{method}: {body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("head workspace 'feat-x'"),
+                "{method}: {body}"
+            );
+        }
+
+        // A workspace whose head names a snapshot the store does not have.
+        put_workspace(
+            &state,
+            "feat-x",
+            &SnapshotId("noa_missing_head".to_string()),
+        )
+        .await;
+        for (method, params) in [
+            (
+                "prs.review.submit",
+                json!({ "number": number, "verdict": "approved" }),
+            ),
+            ("prs.review.summary", json!({ "number": number })),
+        ] {
+            let (status, body) = post(&app, RPC_PATH, call(method, params), Some(TOKEN)).await;
+            assert_eq!(status, StatusCode::OK, "{method}: {body}");
+            assert_eq!(
+                body["error"]["data"]["http_status"], 404,
+                "{method}: {body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("head snapshot 'noa_missing_head'"),
+                "{method}: {body}"
+            );
+        }
+    }
+
+    /// A client-supplied `author` never chooses whose comment or verdict a
+    /// write records: both write rows stamp the CONNECTION identity, so a
+    /// forged name cannot be planted beside a gate that counts per author.
+    #[tokio::test]
+    async fn a_client_supplied_author_is_ignored_on_both_write_rows() {
+        let (_tmp, app, _reader, operator, state) = fixture_with_operator().await;
+        let number = seed_reviewable_pr(&state).await;
+
+        for (method, params) in [
+            (
+                "prs.comments.create",
+                json!({ "number": number, "body": "hi", "author": "bootstrap" }),
+            ),
+            (
+                "prs.review.submit",
+                json!({ "number": number, "verdict": "approved", "author": "someone-else" }),
+            ),
+        ] {
+            let (status, body) = post(&app, RPC_PATH, call(method, params), Some(&operator)).await;
+            assert_eq!(status, StatusCode::OK, "{method}: {body}");
+            assert!(body.get("error").is_none(), "{method}: {body}");
+            assert_eq!(body["result"]["author"], "op", "{method}: {body}");
+        }
+        // And the stored rows agree.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.comments.list", json!({ "number": number })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["comments"][0]["author"], "op");
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.reviews.list", json!({ "number": number })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["reviews"][0]["author"], "op");
+    }
+
+    /// A merged or closed request is immutable history: both write rows
+    /// refuse with INVALID_PARAMS and nothing is stored, while the reads
+    /// keep answering.
+    #[tokio::test]
+    async fn review_writes_are_refused_once_the_request_is_not_open() {
+        let (_tmp, app, _reader, operator, state) = fixture_with_operator().await;
+        let tree = put_tree(&state, vec![blob_entry("a.txt", "111")]).await;
+        let snap = put_snapshot(&state, &tree, "master", 1000).await;
+        put_workspace(&state, "master", &snap).await;
+        put_workspace(&state, "feat-x", &snap).await;
+        let merged = put_pr(&state, &snap.0, "feat-x", "merged", None).await;
+        let closed = put_pr(&state, &snap.0, "feat-x", "closed", None).await;
+
+        for number in [merged, closed] {
+            for (method, params) in [
+                (
+                    "prs.comments.create",
+                    json!({ "number": number, "body": "late" }),
+                ),
+                (
+                    "prs.review.submit",
+                    json!({ "number": number, "verdict": "approved" }),
+                ),
+            ] {
+                let (status, body) =
+                    post(&app, RPC_PATH, call(method, params), Some(&operator)).await;
+                assert_eq!(status, StatusCode::OK, "{method}: {body}");
+                assert_eq!(
+                    body["error"]["code"],
+                    error_codes::INVALID_PARAMS,
+                    "{method}: {body}"
+                );
+                assert!(
+                    body["error"]["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("PR is not open (state: "),
+                    "{method}: {body}"
+                );
+            }
+            assert!(state
+                .review_store
+                .list_comments(number)
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(state
+                .review_store
+                .list_reviews(number)
+                .await
+                .unwrap()
+                .is_empty());
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call("prs.comments.list", json!({ "number": number })),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["result"]["comments"].as_array().unwrap().len(), 0);
+            let summary = read_summary(&app, TOKEN, number).await;
+            assert_eq!(summary["approvals"], 0);
+        }
+    }
+
+    /// A merged PR is immutable history, but its discussion stays
+    /// readable: the reads answer, the summary still names the policy.
+    #[tokio::test]
+    async fn the_review_reads_of_a_merged_pr_still_answer() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let tree = put_tree(&state, vec![blob_entry("a.txt", "111")]).await;
+        let snap = put_snapshot(&state, &tree, "master", 1000).await;
+        put_workspace(&state, "master", &snap).await;
+        put_workspace(&state, "feat-x", &snap).await;
+        let number = put_pr(&state, &snap.0, "feat-x", "merged", None).await;
+        state
+            .review_store
+            .add_comment(number, "op", "landed", 5)
+            .await
+            .unwrap();
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.comments.list", json!({ "number": number })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["comments"][0]["body"], "landed");
+        let summary = read_summary(&app, TOKEN, number).await;
+        assert_eq!(summary["required"], 0);
     }
 
     /// Binding files the `ts(export_to = ...)` attribute declares into the

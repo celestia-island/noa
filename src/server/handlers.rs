@@ -53,6 +53,10 @@ pub struct AppState {
     /// `repo_registry` (construction takes the writer lock once at startup
     /// instead of per request).
     pub run_registry: crate::server::run_registry::RunRegistry,
+    /// PR comments and review verdicts (slice 3c) — cached for the same
+    /// reason as `pr_store`: construction takes the writer lock once at
+    /// startup instead of per request.
+    pub review_store: crate::server::review_store::ReviewStore,
 }
 
 impl AppState {
@@ -67,6 +71,8 @@ impl AppState {
             pr_store: crate::server::pr_store::PrStore::new(Arc::clone(&db))
                 .expect("PR store init is startup-critical"),
             run_registry: crate::server::run_registry::RunRegistry::new(Arc::clone(&db)),
+            review_store: crate::server::review_store::ReviewStore::new(Arc::clone(&db))
+                .expect("review store init is startup-critical"),
             db,
             api_token: String::new(),
             rate_limiter: RateLimiter::new(1000, 60),

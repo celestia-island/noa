@@ -14,7 +14,9 @@
 //              are the merge request's commits (one read, filtered here,
 //              newest ten rendered),
 //   changes  — the server's diff (`diff.pr`), in MrChanges: paths grouped by
-//              kind and the head content of a file on demand.
+//              kind and the head content of a file on demand,
+//   discussion — the review model (slice 3c), in MrDiscussion: comments,
+//              review verdicts and the merge gate as the server states it.
 //
 // Actions: the shell header cluster owns them (useActionBar().setActions
 // with the page's custom:mrmenu slot) — a solid primary 'Merge (squash)'
@@ -23,6 +25,13 @@
 // updated record), so the page never needs a second round-trip or a refresh
 // button; a successful merge/close also bumps the changes panel's token,
 // because which pair `diff.pr` compares changes with the request's state.
+// The merge button stays ENABLED whatever the review gate says (the server
+// is the gate and answers 422); its `title` carries the first blocking
+// reason from `prs.review.summary`, the same read the Overview chip and the
+// discussion panel explain. The requirement comes from the BASE tree's
+// policy (the trunk the merge lands on), which the author's branch cannot
+// switch off; when that policy is unreadable the server reports a closed
+// gate (`required: null`) and the chip says so.
 //
 // This is a read-once page: useAsyncData without polling (a detail view that
 // silently re-fetches under the reader is not a detail view).
@@ -47,23 +56,26 @@ import {
 
 import { gateway } from "@/api/gateway";
 import { GatewayError, type MergeRequestRecord } from "@/api/types";
+import type { ReviewSummary } from "@/bindings";
 import { PageState } from "@/components/PageState";
 import { toGatewayError, useAsyncData, useErrorCopy } from "@/composables/useAsyncData";
 import { useT } from "@/i18n";
 
 import { MrChanges } from "./MrChanges";
+import { MrDiscussion, firstBlockingReason, gatePill } from "./MrDiscussion";
 import "./merge.scss";
 
 type MrJob = "merge" | "close";
 
-type MrTab = "overview" | "commits" | "changes";
+type MrTab = "overview" | "commits" | "changes" | "discussion";
 
-const TABS: MrTab[] = ["overview", "commits", "changes"];
+const TABS: MrTab[] = ["overview", "commits", "changes", "discussion"];
 
 const TAB_LABEL_KEYS: Record<MrTab, string> = {
   overview: "mr.detail.tab.overview",
   commits: "mr.detail.tab.commits",
   changes: "mr.detail.tab.changes",
+  discussion: "mr.detail.tab.discussion",
 };
 
 function normalizeTab(value: unknown): MrTab {
@@ -112,6 +124,20 @@ export default defineComponent({
 
     const mergeRequest = computed(() => lane.data.value);
 
+    // ── the review gate (slice 3c) ────────────────────────────────────
+    // `prs.review.summary` once the record is on screen: the header merge
+    // button's title, the Overview chip and the discussion panel all read
+    // this one lane. A failure here (a head workspace gone) must not take
+    // the page down -- the record stands on its own, and the panel says so.
+    const reviewSummary = useAsyncData<ReviewSummary>(async () => {
+      const value = number.value;
+      if (!Number.isFinite(value) || value <= 0) {
+        throw new GatewayError("not a merge request number: " + String(route.params["number"]), "notFound", 404);
+      }
+      return gateway.reviewSummary(value);
+    }, { poll: false, immediate: false });
+    const blockingTitle = computed(() => firstBlockingReason(reviewSummary.data.value));
+
     // ── the section strip (footer-centre subject switcher, ?tab=) ──────
     const activeTab = computed<MrTab>(() => normalizeTab(route.query["tab"]));
 
@@ -133,6 +159,7 @@ export default defineComponent({
     // carrying a dead switcher).
     watch(mergeRequest, (record, before) => {
       if (record && !before) {
+        void reviewSummary.reload();
         bar.setFooterCenter(() => [
           <HkAdaptiveTabs
             key="mr-tabs"
@@ -245,6 +272,11 @@ export default defineComponent({
           size="sm"
           loading={busy.value === "merge"}
           disabled={working}
+          // The server is the gate; the button explains it and stays enabled.
+          // `title` is not one of HkButton's declared props: it rides the
+          // fall-through attrs (the component spreads them onto its button),
+          // so it is passed as a spread rather than a declared attribute.
+          {...({ title: blockingTitle.value } as Record<string, string | undefined>)}
           onClick={() => {
             void mergeSquash();
           }}
@@ -271,7 +303,10 @@ export default defineComponent({
       () => route.params["number"],
       () => {
         actionError.value = null;
+        reviewSummary.data.value = null;
+        reviewSummary.error.value = null;
         void lane.reload();
+        void reviewSummary.reload();
       },
     );
 
@@ -304,6 +339,32 @@ export default defineComponent({
       ];
     });
 
+    /** The Overview's compact chip into the Discussion tab: the gate's light
+     *  and count, as the server states them. Absent until the summary lands
+     *  or when it failed -- a chip that guessed would be a lie. */
+    function renderReviewChip() {
+      const summary = reviewSummary.data.value;
+      if (!summary) return null;
+      // An unreadable policy has no number to show: the pill's red light and
+      // the plain title carry it, and the discussion names the reason.
+      const label =
+        summary.required !== null && summary.required > 0
+          ? t("mr.review.overviewChip", { approvals: summary.approvals, required: summary.required })
+          : t("mr.review.title");
+      return (
+        <button
+          type="button"
+          class="noa-review-chip"
+          title={t("mr.detail.tab.discussion")}
+          onClick={() => {
+            setTab("discussion");
+          }}
+        >
+          <HkStatusPill state={gatePill(summary)} label={label} />
+        </button>
+      );
+    }
+
     function renderOverview(record: MergeRequestRecord) {
       return (
         <div class="noa-split">
@@ -313,6 +374,7 @@ export default defineComponent({
             ) : (
               <p class="noa-muted">{t("mr.detail.noBody")}</p>
             )}
+            <div class="noa-review-actions">{renderReviewChip()}</div>
           </HkCard>
           <HkCard>
             <div class="noa-facts">
@@ -384,6 +446,23 @@ export default defineComponent({
                     {activeTab.value === "commits" ? renderCommits() : null}
                     {activeTab.value === "changes" ? (
                       <MrChanges number={record.number} reloadToken={changesToken.value} />
+                    ) : null}
+                    {activeTab.value === "discussion" ? (
+                      <MrDiscussion
+                        number={record.number}
+                        // The gate excludes the CREATOR (the identity the
+                        // server stamped), which is not the display author.
+                        author={record.created_by ?? record.author}
+                        state={record.state}
+                        summary={reviewSummary.data.value}
+                        summaryError={reviewSummary.error.value}
+                        onReviewed={() => {
+                          void reviewSummary.reload();
+                        }}
+                        onRetrySummary={() => {
+                          void reviewSummary.reload();
+                        }}
+                      />
                     ) : null}
                   </div>
                 ) : null,
