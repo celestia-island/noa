@@ -142,6 +142,15 @@ const messages: Record<string, string> = {
   "noa::commits.col.message": "메시지",
   "noa::commits.col.author": "작성자",
   "noa::commits.col.date": "날짜",
+  "noa::project.code.title": "코드",
+  "noa::project.code.empty": "이 저장소에는 아직 브랜치나 태그가 없습니다.",
+  "noa::project.code.col.branch": "브랜치",
+  "noa::project.code.col.headCommit": "최신 커밋",
+  "noa::project.code.default": "기본",
+  "noa::project.code.tags": "태그",
+  "noa::project.code.commits": "커밋",
+  "noa::project.code.commitsEmpty": "이 ref에 아직 커밋이 없습니다.",
+  "noa::project.code.truncated": "표시된 것보다 더 많은 커밋이 있습니다.",
 
   // ── merge requests ───────────────────────────────────────────────
   "noa::mr.title": "병합 요청",

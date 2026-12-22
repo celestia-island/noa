@@ -1,8 +1,9 @@
 import { computed, defineComponent, onBeforeUnmount, ref, watch } from "vue";
-import { RouterLink, useRoute } from "vue-router";
+import { RouterLink, useRoute, useRouter } from "vue-router";
 
 import {
   HkAlert,
+  HkBadge,
   HkButton,
   HkCard,
   HkEmptyState,
@@ -10,11 +11,13 @@ import {
   HkSpinner,
   HkStatusPill,
   HkTable,
+  HkTag,
   formatDateTime,
 } from "@celestia-island/hikari";
 
 import { gateway } from "@/api/gateway";
 import type { MergeRequestRecord, RunRecord } from "@/api/types";
+import type { RepoCommitsResult, RepoRefsResult } from "@/bindings";
 import { useAsyncData, useErrorCopy } from "@/composables/useAsyncData";
 import { PageState } from "@/components/PageState";
 import { useRelativeTime, useT } from "@/i18n";
@@ -48,8 +51,25 @@ function mapRun(record: RunRecord, time: (input: number) => string) {
   };
 }
 
+/** A snapshot id is `noa_<sha256>`: the commits list shows the hash prefix and
+ *  keeps the full id on the link's title (the target is the exact id). */
+function shortSnapshot(id: string): string {
+  const bare = id.startsWith("noa_") ? id.slice("noa_".length) : id;
+  return bare.length > 12 ? bare.slice(0, 12) : bare;
+}
+
+/** A refs read narrowed to the shape the page renders: a malformed answer
+ *  (an empty list from a generic fallback, or a half-built object) reads as
+ *  "no refs data" instead of crashing the page on a property read. */
+function refsResultOf(data: RepoRefsResult | null): RepoRefsResult | null {
+  if (!data || Array.isArray(data) || typeof data.repo !== "string") return null;
+  if (!Array.isArray(data.branches) || !Array.isArray(data.tags)) return null;
+  return data;
+}
+
 /**
- * A project's landing page: what this repository is, how to clone it, and
+ * A project's landing page: what this repository is, how to clone it, its
+ * branches/tags and the selected ref's commit history (the Code block), and
  * the two kinds of recent work a human scans first (merge requests, runs).
  *
  * Anatomy: a dense page header (name + description), then the page-chrome
@@ -64,6 +84,7 @@ export default defineComponent({
   name: "ProjectOverviewView",
   setup() {
     const route = useRoute();
+    const router = useRouter();
     const { t } = useT();
     const relativeTime = useRelativeTime();
     const session = useSessionStore();
@@ -89,21 +110,133 @@ export default defineComponent({
       label: () => t("runs.title"),
     });
 
+    // ── Code: branches, tags and the selected ref's history ──────────
+    // The refs read polls with the page; commits follow the refs answer and
+    // the `?ref=` query (one read per selection / refresh) instead of
+    // starting on its own, so an empty manual repo makes no doomed request.
+    const refs = useAsyncData(() => gateway.listRepoRefs({ repo: projectName.value }), {
+      immediate: projectName.value !== "",
+      poll: true,
+      label: () => t("project.code.title"),
+    });
+    const routeRef = computed(() => paramString(route.query["ref"]));
+    const commits = useAsyncData<RepoCommitsResult | null>(
+      () => {
+        const repo = projectName.value;
+        if (!repo) return Promise.resolve(null);
+        const explicit = routeRef.value;
+        // Only trust a refs answer for THIS repo: after a project switch the
+        // previous repo's rows are stale until its reload lands.
+        const refsData = refsResultOf(refs.data.value);
+        const matching = refsData?.repo === repo ? refsData : null;
+        if (
+          !explicit &&
+          (!matching || (matching.branches.length === 0 && matching.tags.length === 0))
+        ) {
+          return Promise.resolve(null);
+        }
+        const refName = explicit || matching?.default_branch || "";
+        if (!refName) return Promise.resolve(null);
+        return gateway.listRepoCommits({ repo, ref: refName });
+      },
+      { immediate: false, poll: false, label: () => t("project.code.title") },
+    );
+
     // The shell reuses this component between two project routes (the route
-    // NAME does not change), so a project switch reloads the three reads.
+    // NAME does not change), so a project switch reloads the page's reads.
     watch(projectName, () => {
       if (!projectName.value) return;
+      commits.data.value = null;
+      commits.error.value = null;
       reloadEverything();
+    });
+
+    // The selected ref rides the route query (`?ref=`): a deep link selects
+    // the branch on mount, and a branch click rewrites the query (mirrors the
+    // merge request page's `?tab=` handling). Refs polling also re-reads the
+    // selected ref's history when the answer lands.
+    watch([routeRef, () => refs.data.value], () => {
+      if (!projectName.value) return;
+      void commits.reload();
     });
 
     function reloadEverything() {
       void project.reload();
       void mergeRequests.reload();
       void runs.reload();
+      void refs.reload();
     }
 
     const mergeRequestError = useErrorCopy(mergeRequests.error, t);
     const runsError = useErrorCopy(runs.error, t);
+    const refsError = useErrorCopy(refs.error, t);
+    const commitsError = useErrorCopy(commits.error, t);
+
+    // ── Code block derived rows ──────────────────────────────────────
+    const selectedRef = computed(
+      () => routeRef.value || refsResultOf(refs.data.value)?.default_branch || "",
+    );
+    const hasCodeRefs = computed(() => {
+      const data = refsResultOf(refs.data.value);
+      return !!data && (data.branches.length > 0 || data.tags.length > 0);
+    });
+    const branchRows = computed(() => {
+      const data = refsResultOf(refs.data.value);
+      if (!data) return [];
+      return [...data.branches]
+        .sort((a, b) => {
+          const aDefault = a.name === data.default_branch;
+          const bDefault = b.name === data.default_branch;
+          if (aDefault !== bDefault) return aDefault ? -1 : 1;
+          return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+        })
+        .map((branch) => {
+          const head = branch.head_commit;
+          return {
+            name: branch.name,
+            isDefault: branch.name === data.default_branch,
+            isSelected: branch.name === selectedRef.value,
+            snapshot: head?.snapshot ?? "",
+            message: head?.message ?? "",
+            author: head?.author ?? "",
+            when: head ? relativeTime(head.timestamp / 1000) : "",
+          };
+        });
+    });
+    const tagRows = computed(() =>
+      [...(refsResultOf(refs.data.value)?.tags ?? [])].sort((a, b) =>
+        a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+      ),
+    );
+    const commitRows = computed(() =>
+      (commits.data.value?.commits ?? []).map((commit) => ({
+        snapshot: commit.snapshot,
+        short: shortSnapshot(commit.snapshot),
+        message: commit.message,
+        author: commit.author,
+        when: relativeTime(commit.timestamp / 1000),
+      })),
+    );
+    const branchColumns = computed(() => [
+      { key: "name", title: t("project.code.col.branch"), width: "16rem", singleLine: true, minWidth: "8rem" },
+      { key: "message", title: t("project.code.col.headCommit"), singleLine: true, minWidth: "14rem" },
+      { key: "author", title: t("common.author"), width: "9rem", singleLine: true },
+      { key: "when", title: t("commits.col.date"), width: "10rem", singleLine: true },
+    ]);
+    const commitColumns = computed(() => [
+      { key: "short", title: t("commits.col.sha"), width: "9rem", singleLine: true },
+      { key: "message", title: t("commits.col.message"), singleLine: true, minWidth: "14rem" },
+      { key: "author", title: t("commits.col.author"), width: "9rem", singleLine: true },
+      { key: "when", title: t("commits.col.date"), width: "10rem", singleLine: true },
+    ]);
+
+    function selectRef(next: string): void {
+      if (next === selectedRef.value) return;
+      const query = { ...route.query };
+      if (next === (refsResultOf(refs.data.value)?.default_branch ?? "")) delete query["ref"];
+      else query["ref"] = next;
+      void router.replace({ query });
+    }
 
     const recentMergeRequests = computed(() =>
       [...(mergeRequests.data.value ?? [])]
@@ -186,6 +319,171 @@ export default defineComponent({
 
     function runStateLabel(state: string): string {
       return t(RUN_STATE_KEYS[state] ?? "state.unknown");
+    }
+
+    function renderCodeCard() {
+      return (
+        <HkCard title={t("project.code.title")}>
+          {{
+            default: () => {
+              if (refs.error.value) {
+                return (
+                  <HkAlert
+                    variant="error"
+                    title={refsError.value.title}
+                    message={refsError.value.description}
+                  />
+                );
+              }
+              if (refs.loading.value && !refs.data.value) {
+                return <HkSpinner center />;
+              }
+              if (!refsResultOf(refs.data.value) || !hasCodeRefs.value) {
+                return <p class="noa-muted">{t("project.code.empty")}</p>;
+              }
+              return (
+                <div class="noa-stack noa-code">
+                  {branchRows.value.length > 0 ? (
+                    <HkTable
+                      columns={branchColumns.value}
+                      rows={branchRows.value}
+                      rowKey="name"
+                      hover
+                      v-slots={{
+                        "cell-name": ({ row }: { row: Record<string, unknown> }) => {
+                          const name = String(row["name"] ?? "");
+                          const isDefault = row["isDefault"] === true;
+                          const isSelected = row["isSelected"] === true;
+                          return (
+                            <span class="noa-code-branch">
+                              <button
+                                type="button"
+                                class={
+                                  isSelected
+                                    ? "noa-code-branch-button noa-code-branch-selected"
+                                    : "noa-code-branch-button"
+                                }
+                                aria-pressed={isSelected}
+                                onClick={() => selectRef(name)}
+                              >
+                                <span class="noa-mono">{name}</span>
+                              </button>
+                              {isDefault ? (
+                                <HkBadge variant="primary" size="sm">
+                                  {t("project.code.default")}
+                                </HkBadge>
+                              ) : null}
+                            </span>
+                          );
+                        },
+                        "cell-message": ({ row }: { row: Record<string, unknown> }) => {
+                          const message = String(row["message"] ?? "");
+                          const snapshot = String(row["snapshot"] ?? "");
+                          if (!message || !snapshot) {
+                            return <span class="noa-muted">{t("common.none")}</span>;
+                          }
+                          return (
+                            <RouterLink
+                              class="noa-link"
+                              title={message}
+                              to={`/snapshots/${encodeURIComponent(snapshot)}`}
+                            >
+                              {message}
+                            </RouterLink>
+                          );
+                        },
+                        "cell-author": ({ row }: { row: Record<string, unknown> }) => {
+                          const author = String(row["author"] ?? "");
+                          return <span class="noa-muted">{author || "—"}</span>;
+                        },
+                        "cell-when": ({ row }: { row: Record<string, unknown> }) => {
+                          const when = String(row["when"] ?? "");
+                          return <span class="noa-muted">{when || "—"}</span>;
+                        },
+                      }}
+                    />
+                  ) : null}
+
+                  {tagRows.value.length > 0 ? (
+                    <div class="noa-code-tags">
+                      <span class="noa-fact-label">{t("project.code.tags")}</span>
+                      <div class="noa-code-tag-strip">
+                        {tagRows.value.map((tag) => (
+                          <HkTag key={tag.name} size="sm">
+                            <span class="noa-mono" title={tag.snapshot}>
+                              {tag.name}
+                            </span>
+                          </HkTag>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  <div class="noa-code-commits">
+                    <div class="noa-code-commits-head">
+                      <h3 class="noa-code-commits-title">{t("project.code.commits")}</h3>
+                      {selectedRef.value ? (
+                        <span class="noa-muted noa-mono">{selectedRef.value}</span>
+                      ) : null}
+                    </div>
+                    {commits.error.value ? (
+                      <HkAlert
+                        variant="error"
+                        title={commitsError.value.title}
+                        message={commitsError.value.description}
+                      />
+                    ) : commits.loading.value && !commits.data.value ? (
+                      <p class="noa-muted">{t("common.loading")}</p>
+                    ) : commitRows.value.length === 0 ? (
+                      <p class="noa-muted">{t("project.code.commitsEmpty")}</p>
+                    ) : (
+                      <>
+                        <HkTable
+                          columns={commitColumns.value}
+                          rows={commitRows.value}
+                          rowKey="snapshot"
+                          hover
+                          v-slots={{
+                            "cell-short": ({ row }: { row: Record<string, unknown> }) => {
+                              const snapshot = String(row["snapshot"] ?? "");
+                              return (
+                                <RouterLink
+                                  class="noa-link noa-mono"
+                                  title={snapshot}
+                                  to={`/snapshots/${encodeURIComponent(snapshot)}`}
+                                >
+                                  {String(row["short"] ?? "")}
+                                </RouterLink>
+                              );
+                            },
+                            "cell-message": ({ row }: { row: Record<string, unknown> }) => {
+                              const message = String(row["message"] ?? "");
+                              return (
+                                <span class="noa-truncate" title={message}>
+                                  {message}
+                                </span>
+                              );
+                            },
+                            "cell-author": ({ row }: { row: Record<string, unknown> }) => (
+                              <span class="noa-muted">{String(row["author"] ?? "")}</span>
+                            ),
+                            "cell-when": ({ row }: { row: Record<string, unknown> }) => (
+                              <span class="noa-muted">{String(row["when"] ?? "")}</span>
+                            ),
+                          }}
+                        />
+                        {commits.data.value?.truncated ? (
+                          <p class="noa-muted noa-code-note">{t("project.code.truncated")}</p>
+                        ) : null}
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            },
+          }}
+        </HkCard>
+      );
     }
 
     function renderMergeRequestsCard() {
@@ -411,6 +709,7 @@ export default defineComponent({
             default: () => (
               <div class="noa-split">
                 <div class="noa-stack">
+                  {renderCodeCard()}
                   {renderMergeRequestsCard()}
                   {renderRunsCard()}
                 </div>

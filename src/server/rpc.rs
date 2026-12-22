@@ -19,6 +19,8 @@
 //! | repos.list | GET /api/v1/repos | read |
 //! | repos.get | GET /api/v1/repos/{name} | read |
 //! | repos.register | POST /api/v1/repos | write |
+//! | repos.refs.list | -- | read |
+//! | repos.commits | -- | read |
 //! | prs.list | GET /api/v1/prs | read |
 //! | prs.get | GET /api/v1/prs/{number} | read |
 //! | prs.create | POST /api/v1/prs | write |
@@ -86,6 +88,21 @@
 //! requester re-reviews. A missing head workspace or snapshot is the typed
 //! 404 the merge path answers.
 //!
+//! Two further read rows have no REST twin either: `repos.refs.list` derives
+//! a repo's branches and tags from the shared RefStore -- branches are
+//! `mirror/<repo>/<rest>` where `<rest>` does not start with `tags/`, tags are
+//! `mirror/<repo>/tags/<tag>`; branches sort default branch first then
+//! alphabetical, tags alphabetically, and a dangling branch tip answers
+//! `head_commit: null` without dropping the row. `repos.commits` resolves the
+//! request's `ref` (default: the repo entry's default branch) as a branch
+//! (`mirror/<repo>/<ref>`) first and a tag (`mirror/<repo>/tags/<ref>`) second,
+//! then walks the snapshot DAG from the tip through ALL parents (BFS, deduped
+//! by id), sorting newest timestamp first (snapshot id breaks ties), and
+//! answers the first `limit` commits (default 30, ceiling 200; 0 or above the
+//! ceiling is INVALID_PARAMS) with `truncated` when more reachable commits
+//! exist. An unknown repo or ref is the typed 404; a dangling tip snapshot is
+//! the typed 404 too, while a missing ancestor ends that branch of the walk.
+//!
 //! Auth: the same two credentials the REST lane accepts, carried either as
 //! Authorization: Bearer <token> or as the token query parameter -- a browser
 //! WebSocket cannot set a header, and the fleet client appends the token to
@@ -101,6 +118,7 @@
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -124,7 +142,7 @@ use super::{
     policy::{unreadable_reason, PolicyRead},
     pr_handlers::{self, CreatePrBody, ListPrsParams, MergePrBody},
     pr_store::PrRecord,
-    repo_registry::{self, RegisterRepoBody},
+    repo_registry::{self, RegisterRepoBody, RepoEntry},
     review_store::{tally, PrComment, PrReview, ReviewGate, ReviewVerdict},
     run_registry::{self, ListRunsParams},
     user_registry::{self, Identity},
@@ -133,7 +151,8 @@ use super::{
 use crate::{
     error::{is_object_not_found, is_snapshot_not_found},
     object::{BlobId, EntryKind, ObjectStore, TreeEntry, TreeId},
-    snapshot::{diff_snapshots_recursive, DiffKind, FileDiff, SnapshotId, SnapshotStore},
+    refs::RefStore,
+    snapshot::{diff_snapshots_recursive, DiffKind, FileDiff, Snapshot, SnapshotId, SnapshotStore},
 };
 
 /// The path the WS upgrade and the HTTP POST fallback share. It is also the
@@ -193,11 +212,13 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 28] = [
+pub const METHOD_TABLE: [(&str, Capability); 30] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
     ("repos.register", Capability::Write),
+    ("repos.refs.list", Capability::Read),
+    ("repos.commits", Capability::Read),
     ("prs.list", Capability::Read),
     ("prs.get", Capability::Read),
     ("prs.create", Capability::Write),
@@ -408,6 +429,26 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                     })?;
                     finish_response(repo_registry::register_repo(State(state), Json(payload)).await)
                         .await
+                }
+            }
+        })
+        .method_ctx("repos.refs.list", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: RepoRefsParams = parse_params(ctx.params)?;
+                    repo_refs_list(&state, params).await
+                }
+            }
+        })
+        .method_ctx("repos.commits", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: RepoCommitsParams = parse_params(ctx.params)?;
+                    repo_commits(&state, params).await
                 }
             }
         })
@@ -817,6 +858,39 @@ pub async fn rate_limit_rpc(
 pub struct RepoNameParams {
     /// Repo name, matching ^[a-z0-9][a-z0-9-]{0,63}$.
     pub name: String,
+}
+
+/// repos.refs.list params.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/repo_refs_params.ts"
+)]
+pub struct RepoRefsParams {
+    /// Repo name in the catalog.
+    pub repo: String,
+}
+
+/// repos.commits params.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/repo_commits_params.ts"
+)]
+pub struct RepoCommitsParams {
+    /// Repo name in the catalog.
+    pub repo: String,
+    /// Branch or tag name; absent = the repo's default branch. A bare name
+    /// resolves as a branch (`mirror/<repo>/<ref>`) first, then a tag
+    /// (`mirror/<repo>/tags/<ref>`).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub r#ref: Option<String>,
+    /// Page size (default 30, ceiling 200; 0 and anything above 200 are
+    /// refused as INVALID_PARAMS).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub limit: Option<usize>,
 }
 
 /// prs.get / prs.close params.
@@ -1232,6 +1306,108 @@ pub struct DiffFileResult {
     pub truncated: bool,
     /// The hunks, in file order.
     pub hunks: Vec<DiffHunk>,
+}
+
+// --- repo refs and commit history (slice 3e) --------------------------------
+
+/// One commit on the console wire: a snapshot record WITHOUT the duplicated
+/// `id` field (`snapshot` carries the id, so both `repos.refs.list` branch
+/// tips and `repos.commits` pages share this one exported type).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/commit_view.ts")]
+pub struct CommitView {
+    /// Snapshot id (`noa_<sha256>`).
+    pub snapshot: String,
+    /// SHA-256 hash of the tree this snapshot points to.
+    pub tree_hash: String,
+    /// Parent snapshot ids (one for linear history, two for merge snapshots).
+    pub parents: Vec<String>,
+    /// Name of the workspace the snapshot was recorded on.
+    pub workspace: String,
+    /// Author identifier.
+    pub author: String,
+    /// Timestamp in microseconds since the Unix epoch.
+    #[ts(type = "number")]
+    pub timestamp: u64,
+    /// Human-readable commit message.
+    pub message: String,
+}
+
+impl CommitView {
+    fn from_snapshot(snapshot: &Snapshot) -> Self {
+        CommitView {
+            snapshot: snapshot.id.0.clone(),
+            tree_hash: snapshot.tree_hash.clone(),
+            parents: snapshot.parents.iter().map(|p| p.0.clone()).collect(),
+            workspace: snapshot.workspace.clone(),
+            author: snapshot.author.clone(),
+            timestamp: snapshot.timestamp,
+            message: snapshot.message.clone(),
+        }
+    }
+}
+
+/// One branch of a repository with its tip's compact commit view.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/repo_branch_view.ts"
+)]
+pub struct RepoBranchView {
+    /// Branch name: the part of `mirror/<repo>/<rest>` after the repo prefix
+    /// (nested names keep their slashes, e.g. `feature/x`).
+    pub name: String,
+    /// Snapshot id the branch ref points at.
+    pub snapshot: String,
+    /// The tip snapshot as a [CommitView]; `null` when the ref is dangling
+    /// (the snapshot record is missing) -- the row is kept either way.
+    pub head_commit: Option<CommitView>,
+}
+
+/// One tag of a repository.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/repo_tag_view.ts")]
+pub struct RepoTagView {
+    /// Tag name: the part after `mirror/<repo>/tags/`.
+    pub name: String,
+    /// Snapshot id the tag ref points at.
+    pub snapshot: String,
+}
+
+/// repos.refs.list result: the repo's branches and tags as the RefStore
+/// carries them.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/repo_refs_result.ts"
+)]
+pub struct RepoRefsResult {
+    /// Repo name.
+    pub repo: String,
+    /// The repo entry's default branch.
+    pub default_branch: String,
+    /// Branches: default branch first, then alphabetical by name.
+    pub branches: Vec<RepoBranchView>,
+    /// Tags, alphabetical by name.
+    pub tags: Vec<RepoTagView>,
+}
+
+/// repos.commits result: one page of a ref's reachable commit history.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/repo_commits_result.ts"
+)]
+pub struct RepoCommitsResult {
+    /// Repo name.
+    pub repo: String,
+    /// The ref actually read: the request's `ref`, or the default branch when
+    /// it was omitted.
+    pub r#ref: String,
+    /// Reachable commits, newest timestamp first (snapshot id breaks ties).
+    pub commits: Vec<CommitView>,
+    /// True when more commits are reachable than this page returned.
+    pub truncated: bool,
 }
 
 /// The token query parameter, when present and non-empty.
@@ -2208,6 +2384,188 @@ async fn line_diff(
     .map_err(|error| internal_error("diff.file line diff", error))
 }
 
+// --- repo refs and commit history (slice 3e) --------------------------------
+
+/// The repo catalog entry a refs/commits read names, or the typed 404.
+async fn repo_entry(state: &AppState, repo: &str) -> Result<RepoEntry, JsonRpcError> {
+    match state.repo_registry.get(repo).await {
+        Ok(Some(entry)) => Ok(entry),
+        Ok(None) => Err(not_found_error(format!("repo '{repo}' is not registered"))),
+        Err(error) => Err(internal_error("repos refs catalog read", error)),
+    }
+}
+
+/// `repos.refs.list`: the repo's branches and tags derived from the shared
+/// RefStore (no schema change, no new naming law -- the `mirror/<repo>/`
+/// namespace IS the mapping): branches are `mirror/<repo>/<rest>` where
+/// `<rest>` does not start with `tags/`, tags are `mirror/<repo>/tags/<tag>`.
+/// Branches sort default-branch-first then alphabetical; tags alphabetically.
+/// A branch whose tip snapshot record is missing stays in the list with
+/// `head_commit: null` (the row is real even when its target is dangling).
+async fn repo_refs_list(state: &AppState, params: RepoRefsParams) -> Result<Value, JsonRpcError> {
+    let entry = repo_entry(state, &params.repo).await?;
+    let ref_store = state
+        .ref_store()
+        .map_err(|error| internal_error("repos.refs.list ref store", error))?;
+    let snapshot_store = state
+        .snapshot_store()
+        .map_err(|error| internal_error("repos.refs.list snapshot store", error))?;
+    let refs = ref_store
+        .list()
+        .await
+        .map_err(|error| internal_error("repos.refs.list refs read", error))?;
+    let prefix = format!("mirror/{}/", params.repo);
+    let tags_prefix = format!("{prefix}tags/");
+    let mut branches: Vec<RepoBranchView> = Vec::new();
+    let mut tags: Vec<RepoTagView> = Vec::new();
+    for (name, snapshot) in refs {
+        if let Some(tag) = name.strip_prefix(&tags_prefix) {
+            if !tag.is_empty() {
+                tags.push(RepoTagView {
+                    name: tag.to_string(),
+                    snapshot: snapshot.0,
+                });
+            }
+        } else if let Some(branch) = name.strip_prefix(&prefix) {
+            // A branch exists even when its snapshot record does not: the
+            // list keeps the row and reports the missing tip as null.
+            if branch.is_empty() {
+                continue;
+            }
+            let head_commit = match snapshot_store.get(&snapshot).await {
+                Ok(record) => Some(CommitView::from_snapshot(&record)),
+                Err(error) if is_snapshot_not_found(&error) => None,
+                Err(error) => return Err(internal_error("repos.refs.list tip snapshot", error)),
+            };
+            branches.push(RepoBranchView {
+                name: branch.to_string(),
+                snapshot: snapshot.0,
+                head_commit,
+            });
+        }
+    }
+    branches.sort_by(|a, b| {
+        let a_default = a.name == entry.default_branch;
+        let b_default = b.name == entry.default_branch;
+        b_default.cmp(&a_default).then_with(|| a.name.cmp(&b.name))
+    });
+    tags.sort_by(|a, b| a.name.cmp(&b.name));
+    wire_result(
+        &RepoRefsResult {
+            repo: params.repo,
+            default_branch: entry.default_branch,
+            branches,
+            tags,
+        },
+        "repos.refs.list",
+    )
+}
+
+/// Default page size of `repos.commits`.
+pub const DEFAULT_REPO_COMMITS_LIMIT: usize = 30;
+
+/// Ceiling of `repos.commits`'s `limit` (0 and anything above it are refused
+/// as INVALID_PARAMS, never clamped).
+pub const MAX_REPO_COMMITS_LIMIT: usize = 200;
+
+/// Resolve `ref` (a branch name first, a tag name second) to its tip snapshot.
+/// Returns `Ok(None)` when neither form exists.
+async fn resolve_repo_ref(
+    ref_store: &impl RefStore,
+    repo: &str,
+    name: &str,
+) -> Result<Option<SnapshotId>, JsonRpcError> {
+    let branch = format!("mirror/{repo}/{name}");
+    match ref_store.get(&branch).await {
+        Ok(Some(id)) => return Ok(Some(id)),
+        Ok(None) => {}
+        Err(error) => return Err(internal_error("repos.commits branch lookup", error)),
+    }
+    let tag = format!("mirror/{repo}/tags/{name}");
+    match ref_store.get(&tag).await {
+        Ok(id) => Ok(id),
+        Err(error) => Err(internal_error("repos.commits tag lookup", error)),
+    }
+}
+
+/// `repos.commits`: from the tip of `ref` (default: the repo entry's default
+/// branch), walk the snapshot DAG through ALL `parents` -- breadth-first,
+/// deduped by snapshot id -- then sort the reachable commits newest timestamp
+/// first (snapshot id breaks ties) and page the first `limit`.
+///
+/// A missing tip snapshot is a typed 404 (except the empty-snapshot sentinel,
+/// which is a real empty head and answers zero commits); a missing ancestor
+/// ends that branch of the walk rather than failing the page.
+async fn repo_commits(state: &AppState, params: RepoCommitsParams) -> Result<Value, JsonRpcError> {
+    let limit = params.limit.unwrap_or(DEFAULT_REPO_COMMITS_LIMIT);
+    if limit == 0 || limit > MAX_REPO_COMMITS_LIMIT {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "limit must be between 1 and {MAX_REPO_COMMITS_LIMIT} commits (got {limit})"
+        )));
+    }
+    let entry = repo_entry(state, &params.repo).await?;
+    let requested = params
+        .r#ref
+        .clone()
+        .unwrap_or_else(|| entry.default_branch.clone());
+    let ref_store = state
+        .ref_store()
+        .map_err(|error| internal_error("repos.commits ref store", error))?;
+    let snapshot_store = state
+        .snapshot_store()
+        .map_err(|error| internal_error("repos.commits snapshot store", error))?;
+    let Some(tip) = resolve_repo_ref(&ref_store, &params.repo, &requested).await? else {
+        return Err(not_found_error(format!(
+            "ref '{requested}' not found in repo '{}'",
+            params.repo
+        )));
+    };
+
+    let mut commits: Vec<CommitView> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<SnapshotId> = VecDeque::new();
+    // The empty-snapshot sentinel is a real head with no record: zero commits.
+    if !tip.is_empty() {
+        seen.insert(tip.0.clone());
+        queue.push_back(tip.clone());
+    }
+    while let Some(id) = queue.pop_front() {
+        let snapshot = match snapshot_store.get(&id).await {
+            Ok(snapshot) => snapshot,
+            Err(error) if is_snapshot_not_found(&error) => {
+                if id == tip {
+                    return Err(not_found_error(format!("snapshot '{id}' not found")));
+                }
+                // A missing ancestor ends this branch of the walk.
+                continue;
+            }
+            Err(error) => return Err(internal_error("repos.commits snapshot read", error)),
+        };
+        for parent in &snapshot.parents {
+            if !parent.is_empty() && seen.insert(parent.0.clone()) {
+                queue.push_back(parent.clone());
+            }
+        }
+        commits.push(CommitView::from_snapshot(&snapshot));
+    }
+    commits.sort_by(|a, b| {
+        b.timestamp
+            .cmp(&a.timestamp)
+            .then_with(|| a.snapshot.cmp(&b.snapshot))
+    });
+    let truncated = commits.len() > limit;
+    commits.truncate(limit);
+    wire_result(
+        &RepoCommitsResult {
+            repo: params.repo,
+            r#ref: requested,
+            commits,
+            truncated,
+        },
+        "repos.commits",
+    )
+}
+
 // --- review: comments and verdicts -----------------------------------------
 //
 // The five review methods have no REST handler to replay (the REST lane
@@ -2582,6 +2940,48 @@ mod tests {
             .await
             .unwrap();
         id
+    }
+
+    /// One snapshot with explicit parents/message for history walks.
+    async fn put_commit(
+        state: &AppState,
+        tree_hash: &str,
+        parents: &[SnapshotId],
+        workspace: &str,
+        message: &str,
+        timestamp: u64,
+    ) -> SnapshotId {
+        let id = content_addressed_snapshot_id_with_ts(
+            tree_hash, parents, workspace, "lab", message, timestamp,
+        );
+        state
+            .snapshot_store()
+            .unwrap()
+            .store(&Snapshot {
+                id: id.clone(),
+                tree_hash: tree_hash.to_string(),
+                parents: parents.to_vec(),
+                workspace: workspace.to_string(),
+                author: "lab".to_string(),
+                timestamp,
+                message: message.to_string(),
+            })
+            .await
+            .unwrap();
+        id
+    }
+
+    /// Point one ref at a snapshot (create-only: a repo's refs start empty).
+    async fn put_ref(state: &AppState, name: &str, target: &SnapshotId) {
+        assert!(
+            state
+                .ref_store()
+                .unwrap()
+                .cas(name, None, target)
+                .await
+                .unwrap(),
+            "seeding ref {name} must not conflict"
+        );
     }
 
     async fn put_workspace(state: &AppState, name: &str, head: &SnapshotId) {
@@ -4186,10 +4586,10 @@ mod tests {
         assert_eq!(split_path("src/"), ("src", ""));
     }
 
-    /// All seven browse methods -- and the three review reads -- are Read: a
-    /// reader token reaches the handler (the fixture ids are absent on
-    /// purpose, so the answer must be the handler's typed 404/result, never
-    /// the guard's AUTH_ERROR).
+    /// All seven browse methods, the two repo-ref reads and the three review
+    /// reads are Read: a reader token reaches the handler (the fixture ids
+    /// are absent on purpose, so the answer must be the handler's typed
+    /// 404/result, never the guard's AUTH_ERROR).
     #[tokio::test]
     async fn every_browse_method_is_read_capability() {
         let (_tmp, app, reader) = service().await;
@@ -4211,6 +4611,8 @@ mod tests {
             ("prs.comments.list", json!({ "number": 999 })),
             ("prs.reviews.list", json!({ "number": 999 })),
             ("prs.review.summary", json!({ "number": 999 })),
+            ("repos.refs.list", json!({ "repo": "missing-repo" })),
+            ("repos.commits", json!({ "repo": "missing-repo" })),
         ];
         for (method, params) in calls {
             let (status, body) = post(&app, RPC_PATH, call(method, params), Some(&reader)).await;
@@ -4325,6 +4727,8 @@ mod tests {
             "prs.comments.list",
             "prs.reviews.list",
             "prs.review.summary",
+            "repos.refs.list",
+            "repos.commits",
         ] {
             assert_eq!(required_capability(method), Capability::Read, "{method}");
         }
@@ -4445,6 +4849,8 @@ mod tests {
             "prs.reviews.list",
             "prs.review.submit",
             "prs.review.summary",
+            "repos.refs.list",
+            "repos.commits",
         ];
         expected.sort_unstable();
         assert_eq!(names, expected);
@@ -5453,6 +5859,345 @@ mod tests {
         assert_eq!(body["result"]["comments"][0]["body"], "landed");
         let summary = read_summary(&app, TOKEN, number).await;
         assert_eq!(summary["required"], 0);
+    }
+
+    // --- repo refs and commit history (slice 3e) ---
+
+    /// `repos.refs.list` derives branches from `mirror/<repo>/<rest>` (not
+    /// starting with `tags/`) and tags from `mirror/<repo>/tags/<tag>`:
+    /// default branch first then alphabetical, tags alphabetical, a dangling
+    /// branch kept with `head_commit: null`, and an unknown repo a typed 404.
+    #[tokio::test]
+    async fn repo_refs_list_derives_branches_and_tags_with_dangling_null_head() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        state
+            .repo_registry
+            .register("demo", None, Some("main"), "mirror")
+            .await
+            .unwrap();
+        let tree = put_tree(&state, vec![blob_entry("a.txt", "111")]).await;
+        let main = put_commit(&state, &tree, &[], "main", "initial", 1000).await;
+        let feature = put_commit(
+            &state,
+            &tree,
+            std::slice::from_ref(&main),
+            "feature/x",
+            "feature work",
+            2000,
+        )
+        .await;
+        put_ref(&state, "mirror/demo/zeta", &main).await;
+        put_ref(&state, "mirror/demo/main", &main).await;
+        put_ref(&state, "mirror/demo/feature/x", &feature).await;
+        put_ref(&state, "mirror/demo/tags/v1", &main).await;
+        put_ref(&state, "mirror/demo/tags/beta", &feature).await;
+        put_ref(
+            &state,
+            "mirror/demo/stale",
+            &SnapshotId("noa_missing".to_string()),
+        )
+        .await;
+        // Another repo's mirror refs and manual `<repo>/<branch>` refs must
+        // not appear under this repo.
+        put_ref(&state, "mirror/demo-other/main", &main).await;
+        put_ref(&state, "demo/main", &main).await;
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("repos.refs.list", json!({ "repo": "demo" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let result = &body["result"];
+        assert_eq!(result["repo"], "demo");
+        assert_eq!(result["default_branch"], "main");
+        let branches = result["branches"].as_array().unwrap();
+        let names: Vec<&str> = branches
+            .iter()
+            .map(|branch| branch["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["main", "feature/x", "stale", "zeta"]);
+        // Default branch first, then alphabetical: the first row's tip is a
+        // compact commit view without the duplicated `id` field.
+        let head = &branches[0]["head_commit"];
+        assert_eq!(head["snapshot"], main.0.as_str());
+        assert_eq!(head["tree_hash"], tree.as_str());
+        assert_eq!(head["parents"], json!([]));
+        assert_eq!(head["workspace"], "main");
+        assert_eq!(head["author"], "lab");
+        assert_eq!(head["timestamp"], 1000);
+        assert_eq!(head["message"], "initial");
+        assert!(
+            head.get("id").is_none(),
+            "CommitView must not duplicate id: {head}"
+        );
+        assert_eq!(branches[1]["snapshot"], feature.0.as_str());
+        assert_eq!(branches[1]["head_commit"]["message"], "feature work");
+        // Dangling ref: the row stays and head_commit is null.
+        assert_eq!(branches[2]["snapshot"], "noa_missing");
+        assert!(branches[2]["head_commit"].is_null(), "{branches:?}");
+        let tags = result["tags"].as_array().unwrap();
+        let tag_names: Vec<&str> = tags
+            .iter()
+            .map(|tag| tag["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(tag_names, ["beta", "v1"]);
+        assert_eq!(tags[0]["snapshot"], feature.0.as_str());
+        assert_eq!(tags[1]["snapshot"], main.0.as_str());
+
+        // Unknown repo: typed 404.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("repos.refs.list", json!({ "repo": "absent" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS);
+        assert_eq!(body["error"]["data"]["http_status"], 404);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not registered"),
+            "{body}"
+        );
+        assert!(body.get("result").is_none(), "{body}");
+    }
+
+    /// `repos.commits` walks EVERY parent from the tip (BFS, deduped), answers
+    /// newest timestamp first, pages with `limit` and sets `truncated` when
+    /// more commits are reachable; `ref` resolves as a branch then a tag,
+    /// defaults to the default branch, and unknown refs/repos, bad limits and
+    /// dangling tips are typed errors.
+    #[tokio::test]
+    async fn repo_commits_walks_the_dag_newest_first_and_pages_by_limit() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        state
+            .repo_registry
+            .register("demo", None, Some("main"), "mirror")
+            .await
+            .unwrap();
+        let tree = put_tree(&state, vec![blob_entry("a.txt", "111")]).await;
+        let root = put_commit(&state, &tree, &[], "main", "root", 1000).await;
+        let side = put_commit(
+            &state,
+            &tree,
+            std::slice::from_ref(&root),
+            "side",
+            "side",
+            2000,
+        )
+        .await;
+        let main_tip = put_commit(
+            &state,
+            &tree,
+            std::slice::from_ref(&root),
+            "main",
+            "main tip",
+            2500,
+        )
+        .await;
+        let merge = put_commit(
+            &state,
+            &tree,
+            &[main_tip.clone(), side.clone()],
+            "main",
+            "merge",
+            3000,
+        )
+        .await;
+        put_ref(&state, "mirror/demo/main", &merge).await;
+        put_ref(&state, "mirror/demo/tags/v1", &side).await;
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("repos.commits", json!({ "repo": "demo" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let result = &body["result"];
+        assert_eq!(result["repo"], "demo");
+        assert_eq!(result["ref"], "main");
+        assert_eq!(result["truncated"], false);
+        let commits = result["commits"].as_array().unwrap();
+        let order: Vec<&str> = commits
+            .iter()
+            .map(|commit| commit["snapshot"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            order,
+            [
+                merge.0.as_str(),
+                main_tip.0.as_str(),
+                side.0.as_str(),
+                root.0.as_str(),
+            ]
+        );
+        // The merge commit keeps BOTH parents in its compact view.
+        assert_eq!(commits[0]["parents"], json!([main_tip.0, side.0]));
+        assert_eq!(commits[0]["message"], "merge");
+        assert_eq!(commits[0]["workspace"], "main");
+        assert_eq!(commits[0]["author"], "lab");
+        assert_eq!(commits[0]["timestamp"], 3000);
+        assert!(commits[0].get("id").is_none(), "{}", commits[0]);
+
+        // limit 2: first two, truncated = true (more reachable than returned).
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("repos.commits", json!({ "repo": "demo", "limit": 2 })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["commits"].as_array().unwrap().len(), 2);
+        assert_eq!(body["result"]["truncated"], true);
+        assert_eq!(body["result"]["commits"][0]["snapshot"], merge.0.as_str());
+        assert_eq!(
+            body["result"]["commits"][1]["snapshot"],
+            main_tip.0.as_str()
+        );
+
+        // A tag ref resolves the tag form; the result echoes the ref used.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("repos.commits", json!({ "repo": "demo", "ref": "v1" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["ref"], "v1");
+        let tag_order: Vec<&str> = body["result"]["commits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|commit| commit["snapshot"].as_str().unwrap())
+            .collect();
+        assert_eq!(tag_order, [side.0.as_str(), root.0.as_str()]);
+
+        // An empty-snapshot head is a real empty branch; a dangling tip is 404;
+        // a missing ancestor ends that branch of the walk without failing.
+        put_ref(
+            &state,
+            "mirror/demo/empty",
+            &SnapshotId("noa_empty".to_string()),
+        )
+        .await;
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("repos.commits", json!({ "repo": "demo", "ref": "empty" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["commits"], json!([]));
+        assert_eq!(body["result"]["truncated"], false);
+
+        let orphan = put_commit(
+            &state,
+            &tree,
+            &[SnapshotId("noa_lost".to_string())],
+            "main",
+            "orphan",
+            4000,
+        )
+        .await;
+        put_ref(&state, "mirror/demo/orphan", &orphan).await;
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("repos.commits", json!({ "repo": "demo", "ref": "orphan" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["commits"].as_array().unwrap().len(), 1);
+        assert_eq!(body["result"]["commits"][0]["snapshot"], orphan.0.as_str());
+
+        put_ref(
+            &state,
+            "mirror/demo/dangling",
+            &SnapshotId("noa_missing".to_string()),
+        )
+        .await;
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "repos.commits",
+                json!({ "repo": "demo", "ref": "dangling" }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS);
+        assert_eq!(body["error"]["data"]["http_status"], 404);
+
+        // Unknown ref and unknown repo are typed 404s naming the gap.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "repos.commits",
+                json!({ "repo": "demo", "ref": "no-such-ref" }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS);
+        assert_eq!(body["error"]["data"]["http_status"], 404);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("no-such-ref"),
+            "{body}"
+        );
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("repos.commits", json!({ "repo": "absent" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS);
+        assert_eq!(body["error"]["data"]["http_status"], 404);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not registered"),
+            "{body}"
+        );
+
+        // limit 0 and above the 200 ceiling are INVALID_PARAMS, not clamped.
+        for limit in [0usize, 201] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call("repos.commits", json!({ "repo": "demo", "limit": limit })),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{limit}: {body}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "limit {limit}: {body}"
+            );
+            assert!(body.get("result").is_none(), "limit {limit}: {body}");
+        }
     }
 
     /// Binding files the `ts(export_to = ...)` attribute declares into the
