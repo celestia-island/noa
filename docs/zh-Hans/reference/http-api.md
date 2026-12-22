@@ -93,7 +93,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 对声明了 `kind` 的对端才发 `kind` 帧；`PLANA_RPC_WIRE_MODE` 可改为 `legacy`/`strict`，但配错的
 值会让服务**拒绝启动**而不是回落默认）。`op` 延迟通道与事件总线**尚未**挂载——方法表里
 没有会延迟的调用）。方法表里有十六个方法回放 REST 的业务实现——两辆车，一套逻辑（按方法而非位置区分：
-见下表「REST 对等」列）；另有仓库引用的两个
+见下表「对应 REST」列）；另有仓库引用的两个
 只读派生（`repos.refs.list` / `repos.commits`，无 REST 对等端点）与七个只读的浏览/比较端点
 （其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余五个没有）直接读存储，见下文解析规则；
 最后五个是 PR 评审模型（评论、审批与合并闸摘要），同样没有 REST 对等端点，其写方法以**连接身份**为作者。
@@ -198,7 +198,7 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
 
 仓库引用两个方法（无 REST 对等端点）直接读共享的 RefStore 与快照存储：仓库名即镜像 job 名，引用按固定前缀派生，
 不需要额外登记。`mirror/<repo>/<branch>` 是分支（`<branch>` 可含斜杠，如 `feature/x`；前缀后既不以 `tags/` 也不以
-`pr/` 开头的都是分支——镜像的 PR head `mirror/<repo>/pr/<N>` 不是分支）），`mirror/<repo>/tags/<tag>` 是标签。`repos.refs.list { repo }` 返回
+`pr/` 开头的都是分支——镜像的 PR head `mirror/<repo>/pr/<N>` 不是分支），`mirror/<repo>/tags/<tag>` 是标签。`repos.refs.list { repo }` 返回
 `{ repo, default_branch, branches: [{ name, snapshot, head_commit }], tags: [{ name, snapshot }] }`：
 分支按 `default_branch` 在前、其余按名字字母序，标签按名字字母序；`head_commit` 是分支顶端快照的紧凑提交视图
 （`CommitView = { snapshot, tree_hash, parents, workspace, author, timestamp, message }`，`snapshot` 即快照 id），
