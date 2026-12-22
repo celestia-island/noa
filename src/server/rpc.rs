@@ -9052,6 +9052,27 @@ mod tests {
         assert_eq!(comments["result"]["comments"], json!([]), "{comments}");
         let reviews = body_get(&app, "prs.reviews.list", json!({ "number": number })).await;
         assert_eq!(reviews["result"]["reviews"], json!([]), "{reviews}");
+
+        // The counts the registry delete returns are the nonzero ones: one
+        // verdict and one comment went with the operator.
+        state
+            .user_registry
+            .create("dana", "operator")
+            .await
+            .unwrap();
+        state
+            .review_store
+            .set_review(number, "dana", ReviewVerdict::Approved, &"x".repeat(64), 1)
+            .await
+            .unwrap();
+        state
+            .review_store
+            .add_comment(number, "dana", "one more", 2)
+            .await
+            .unwrap();
+        let dana = state.user_registry.delete("dana").await.unwrap().unwrap();
+        assert_eq!(dana.verdicts, 1, "one verdict cleared");
+        assert_eq!(dana.comments, 1, "one comment cleared");
     }
 
     /// Binding files the `ts(export_to = ...)` attribute declares into the

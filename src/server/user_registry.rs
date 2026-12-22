@@ -22,7 +22,7 @@
 //! write transaction ([`UserRegistry::delete`] opens it;
 //! [`UserRegistry::remove_in`] and `PrStore::clear_person_in` write inside
 //! it), so no record can name a user the registry no longer holds for
-//! longer than that write. The answer reports both counts.
+//! longer than that write. The answer reports all four counts (assignee, reviewers, verdicts, comments).
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

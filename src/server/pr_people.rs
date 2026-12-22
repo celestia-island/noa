@@ -26,7 +26,7 @@
 //! no longer holds. Deleting a user CASCADES the other way round:
 //! `UserRegistry::delete` removes the registry row and clears the name from
 //! every request's `assignee` / `reviewers` (`PrStore::clear_person_in`) in
-//! the SAME write transaction, and the answer reports both counts.
+//! the SAME write transaction, and the answer reports all four counts.
 //!
 //! A refusal this module states itself is a [`PeopleRefusal`]: the RPC lane
 //! maps it to INVALID_PARAMS with this message, never to an opaque 500.
@@ -415,7 +415,7 @@ mod tests {
 
     /// Deleting a user cascades in ONE transaction: the registry row goes,
     /// every request naming them as assignee loses the field, every list
-    /// naming them drops them, and the answer reports both counts. No
+    /// naming them drops them, and the answer reports all four counts. No
     /// dangling name survives anywhere the people lane can read.
     #[tokio::test]
     async fn user_delete_cascades_both_fields_in_one_transaction() {

@@ -279,7 +279,6 @@ impl ReviewStore {
         .await?
     }
 
-    /// Every reviewer's latest verdict, sorted by author.
     /// Remove every verdict the named identity cast, INSIDE a caller's write
     /// transaction -- the review half of a user delete. A deleted
     /// reviewer's approval must stop counting and their change request must
@@ -323,6 +322,7 @@ impl ReviewStore {
         Ok(doomed.len() as u32)
     }
 
+    /// Every reviewer's latest verdict, sorted by author.
     pub async fn list_reviews(&self, pr: u64) -> Result<Vec<PrReview>> {
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || {
