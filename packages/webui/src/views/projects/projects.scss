@@ -30,3 +30,71 @@
   flex: 1 1 auto;
   min-width: 0;
 }
+
+// The project overview's Code block: branch buttons, the tag strip and the
+// selected ref's commit list. Geometry only; colours come from the tokens.
+.noa-code {
+  min-width: 0;
+}
+
+.noa-code-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+  min-width: 0;
+}
+
+.noa-code-branch-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: rgb(var(--color-primary));
+  font: inherit;
+  cursor: pointer;
+}
+
+.noa-code-branch-button:hover {
+  text-decoration: underline;
+}
+
+.noa-code-branch-selected {
+  font-weight: 600;
+}
+
+.noa-code-tags {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-8, 0.5rem);
+  min-width: 0;
+}
+
+.noa-code-tag-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8, 0.5rem);
+  min-width: 0;
+}
+
+.noa-code-commits {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 0.5rem);
+  min-width: 0;
+}
+
+.noa-code-commits-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-8, 0.5rem);
+  min-width: 0;
+}
+
+.noa-code-commits-title {
+  margin: 0;
+  font-size: var(--text-sm, 0.875rem);
+}
+
+.noa-code-note {
+  margin: 0;
+  font-size: var(--text-sm, 0.875rem);
+}

@@ -142,6 +142,15 @@ const messages: Record<string, string> = {
   "noa::commits.col.message": "メッセージ",
   "noa::commits.col.author": "作成者",
   "noa::commits.col.date": "日時",
+  "noa::project.code.title": "コード",
+  "noa::project.code.empty": "このリポジトリにはまだブランチもタグもありません。",
+  "noa::project.code.col.branch": "ブランチ",
+  "noa::project.code.col.headCommit": "先頭コミット",
+  "noa::project.code.default": "デフォルト",
+  "noa::project.code.tags": "タグ",
+  "noa::project.code.commits": "コミット",
+  "noa::project.code.commitsEmpty": "この ref にはまだコミットがありません。",
+  "noa::project.code.truncated": "表示されているより多くのコミットがあります。",
 
   // ── merge requests ───────────────────────────────────────────────
   "noa::mr.title": "マージリクエスト",

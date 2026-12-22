@@ -92,8 +92,10 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 服务面（`plana` 的 JSON-RPC 2.0 方言；本车道跑 **dual** 线模式：老形状与 `kind` 帧都收，
 对声明了 `kind` 的对端才发 `kind` 帧；`PLANA_RPC_WIRE_MODE` 可改为 `legacy`/`strict`，但配错的
 值会让服务**拒绝启动**而不是回落默认）。`op` 延迟通道与事件总线**尚未**挂载——方法表里
-没有会延迟的调用）。方法表里的前十六方法回放 REST 的业务实现——两辆车，一套逻辑；接着七个是
-只读的浏览/比较端点（其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余五个没有），直接读存储，见下文解析规则；
+没有会延迟的调用）。方法表里有十六个方法回放 REST 的业务实现——两辆车，一套逻辑（按方法而非位置区分：
+见下表「对应 REST」列）；另有仓库引用的两个
+只读派生（`repos.refs.list` / `repos.commits`，无 REST 对等端点）与七个只读的浏览/比较端点
+（其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余五个没有）直接读存储，见下文解析规则；
 最后五个是 PR 评审模型（评论、审批与合并闸摘要），同样没有 REST 对等端点，其写方法以**连接身份**为作者。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
@@ -111,6 +113,8 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `repos.list` | `GET /api/v1/repos` | read |
 | `repos.get` | `GET /api/v1/repos/{name}` | read |
 | `repos.register` | `POST /api/v1/repos` | write |
+| `repos.refs.list` | — | read |
+| `repos.commits` | — | read |
 | `prs.list` | `GET /api/v1/prs` | read |
 | `prs.get` | `GET /api/v1/prs/{n}` | read |
 | `prs.create` | `POST /api/v1/prs` | write |
@@ -136,8 +140,8 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `prs.review.submit` | — | write |
 | `prs.review.summary` | —（合并闸的只读投影） | read |
 
-参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；前十六个方法的结果就是对应 REST 响应的 JSON 体
-（例如 `repos.list` 返回 `{"repos": [...]}`），后七个与评审五个的形状见下。
+参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那十六个方法的结果就是对应 REST 响应的 JSON 体
+（例如 `repos.list` 返回 `{"repos": [...]}`）；其余十四个方法（仓库引用两个、浏览/比较七个、评审五个）的形状见下。
 
 浏览/比较七个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`、`diff.file`
 在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
@@ -191,6 +195,21 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   4 个 `diff.file` 行 diff（`tokio::sync::Semaphore`）；一个调用等空闲名额超过 2 秒 → 同样 `truncated: true` 且
   `hunks: []`（复用"差异过大"的灰字降级，不新增错误类、不触发重试风暴）。两侧内容相同（都在 blob 上限内）→
   `hunks: []` 且两个标志皆为 false：相等的一对在拿车位之前就直接作答，既不等名额也不看期限，只做二进制判定。
+
+仓库引用两个方法（无 REST 对等端点）直接读共享的 RefStore 与快照存储：仓库名即镜像 job 名，引用按固定前缀派生，
+不需要额外登记。`mirror/<repo>/<branch>` 是分支（`<branch>` 可含斜杠，如 `feature/x`；前缀后既不以 `tags/` 也不以
+`pr/` 开头的都是分支——镜像的 PR head `mirror/<repo>/pr/<N>` 不是分支），`mirror/<repo>/tags/<tag>` 是标签。`repos.refs.list { repo }` 返回
+`{ repo, default_branch, branches: [{ name, snapshot, head_commit }], tags: [{ name, snapshot }] }`：
+分支按 `default_branch` 在前、其余按名字字母序，标签按名字字母序；`head_commit` 是分支顶端快照的紧凑提交视图
+（`CommitView = { snapshot, tree_hash, parents, workspace, author, timestamp, message }`，`snapshot` 即快照 id），
+悬空引用（快照记录缺失）保留该行且 `head_commit: null`，不会让整个列表失败；未知仓库 → 404。
+`repos.commits { repo, ref?, limit? }` 的 `ref` 缺省为仓库的 `default_branch`，解析时先试分支
+`mirror/<repo>/<ref>`，再试标签 `mirror/<repo>/tags/<ref>`，两处都没有 → 点名该 ref 的 404（未知仓库同样 404）。
+历史从顶端快照沿 `parents` **广度优先遍历全部父提交**（不是只走第一父），按快照 id 去重，输出按时间戳
+**从新到旧**排序（时间戳相同按快照 id 升序），所以合并提交的所有祖先都会出现；快照 id 为 `noa_empty` 的空分支
+返回空列表，顶端快照记录缺失（悬空）→ 404，遍历中缺失的父快照视为该支路的根被跳过。`limit` 缺省 30、上限 200，
+`0` 或 `>200` → `-32602`；返回前 `limit` 条，`truncated` 表示可达提交多于本次返回。结果形状为
+`{ repo, ref, commits: CommitView[], truncated }`，`ref` 回显实际使用的分支 / 标签名。
 
 评审五个直接读写评审存储（两张 redb 表：`pr_comments` 键 `(pr, seq)`、`pr_reviews` 键 `(pr, author)`），
 未知 PR 一律 404（`-32602` 带 `data.http_status = 404`）：

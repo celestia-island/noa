@@ -142,6 +142,15 @@ const messages: Record<string, string> = {
   "noa::commits.col.message": "Сообщение",
   "noa::commits.col.author": "Автор",
   "noa::commits.col.date": "Дата",
+  "noa::project.code.title": "Код",
+  "noa::project.code.empty": "В этом репозитории ещё нет ветвей и тегов.",
+  "noa::project.code.col.branch": "Ветка",
+  "noa::project.code.col.headCommit": "Последний коммит",
+  "noa::project.code.default": "По умолчанию",
+  "noa::project.code.tags": "Теги",
+  "noa::project.code.commits": "Коммиты",
+  "noa::project.code.commitsEmpty": "На этой ссылке ещё нет коммитов.",
+  "noa::project.code.truncated": "Коммитов больше, чем показано.",
 
   // ── merge requests ───────────────────────────────────────────────
   "noa::mr.title": "Запросы на слияние",

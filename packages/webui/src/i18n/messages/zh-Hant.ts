@@ -142,6 +142,15 @@ const messages: Record<string, string> = {
   "noa::commits.col.message": "訊息",
   "noa::commits.col.author": "作者",
   "noa::commits.col.date": "日期",
+  "noa::project.code.title": "程式碼",
+  "noa::project.code.empty": "此倉庫還沒有分支或標籤。",
+  "noa::project.code.col.branch": "分支",
+  "noa::project.code.col.headCommit": "最新提交",
+  "noa::project.code.default": "預設",
+  "noa::project.code.tags": "標籤",
+  "noa::project.code.commits": "提交",
+  "noa::project.code.commitsEmpty": "此引用上還沒有提交。",
+  "noa::project.code.truncated": "還有更早的提交未列出。",
 
   // ── merge requests ───────────────────────────────────────────────
   "noa::mr.title": "合併請求",
