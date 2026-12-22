@@ -1181,6 +1181,9 @@ fn status_rpc_error(status: StatusCode, body: Value) -> JsonRpcError {
         // A conflicted merge reports the colliding paths at the top level of
         // its REST body; carry them so an RPC client can show them too.
         "conflicts": body.get("conflicts").cloned().unwrap_or(Value::Null),
+        // A review-gated merge names every reason it stays closed; the
+        // counts alone read as "3 of 1 approvals" and hide the real cause.
+        "blocking": body.get("blocking").cloned().unwrap_or(Value::Null),
     }))
 }
 

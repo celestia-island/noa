@@ -546,37 +546,48 @@ pub async fn merge_pr(
     // be pinned: a missing policy, an unreadable one, or a lower
     // requirement than the base's is 422. A base with no requirement (0 or
     // absent) grants nothing to weaken, so any merged policy is acceptable.
-    if let Some(base_required) = policy.merge.as_ref().map(|rules| rules.required_approvals) {
-        if base_required > 0 {
-            let merged_policy =
-                crate::server::policy::load_policy_from_noa_tree(&object_store, &merged_tree_id.0)
-                    .await
-                    .map_err(err_json)?;
-            let (landed, weakened) = match merged_policy {
-                PolicyRead::Parsed(merged_policy) => {
-                    match merged_policy
-                        .merge
-                        .as_ref()
-                        .map(|rules| rules.required_approvals)
-                    {
-                        Some(merged_required) => {
-                            (merged_required.to_string(), merged_required < base_required)
-                        }
-                        None => ("missing".to_string(), true),
+    if let Some(base_rules) = policy.merge.as_ref() {
+        let merged_policy =
+            crate::server::policy::load_policy_from_noa_tree(&object_store, &merged_tree_id.0)
+                .await
+                .map_err(err_json)?;
+        // EVERY guard in `[merge]` is compared, not just the approval count:
+        // a merge that keeps `required_approvals` but drops
+        // `require_verify_claim` weakens the trust root exactly as much. The
+        // predicate is written as "nothing may go from on to off" so a guard
+        // added later is covered the day it lands.
+        let weakened_reason = match merged_policy {
+            PolicyRead::Malformed(reason) => {
+                Some(format!("the merged policy is unreadable ({reason})"))
+            }
+            PolicyRead::Parsed(merged) => match merged.merge.as_ref() {
+                None => Some("the merged tree has no [merge] policy".to_string()),
+                Some(landed) => {
+                    let mut reasons = Vec::new();
+                    if landed.required_approvals < base_rules.required_approvals {
+                        reasons.push(format!(
+                            "required_approvals {} -> {}",
+                            base_rules.required_approvals, landed.required_approvals
+                        ));
+                    }
+                    if base_rules.require_verify_claim && !landed.require_verify_claim {
+                        reasons.push("require_verify_claim true -> false".to_string());
+                    }
+                    if reasons.is_empty() {
+                        None
+                    } else {
+                        Some(reasons.join("; "))
                     }
                 }
-                PolicyRead::Malformed(_) => ("unreadable".to_string(), true),
-            };
-            if weakened {
-                return Err((
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(serde_json::json!({
-                        "error": format!(
-                            "merge blocked: this merge would weaken {POLICY_PATH} (required_approvals {base_required} -> {landed})"
-                        )
-                    })),
-                ));
-            }
+            },
+        };
+        if let Some(reason) = weakened_reason {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "error": format!("merge blocked: this merge would weaken {POLICY_PATH} ({reason})")
+                })),
+            ));
         }
     }
 
@@ -1692,7 +1703,7 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(
             body["error"],
-            "merge blocked: this merge would weaken .noa/policy.toml (required_approvals 1 -> missing)"
+            "merge blocked: this merge would weaken .noa/policy.toml (the merged tree has no [merge] policy)"
         );
         assert_pr_open(&app).await;
 
@@ -1728,7 +1739,7 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(
             body["error"],
-            "merge blocked: this merge would weaken .noa/policy.toml (required_approvals 1 -> unreadable)"
+            "merge blocked: this merge would weaken .noa/policy.toml (the merged policy is unreadable (TOML parse error at line 1, column 7\n  |\n1 | [merge\n  |       ^\nunclosed table, expected `]`\n))"
         );
 
         // Raising the requirement is not weakening.
