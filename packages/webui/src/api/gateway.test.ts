@@ -72,6 +72,7 @@ describe("rpc gateway adapter", () => {
     await rpc.listTree({ hash: "tree-1", path: "src" });
     await rpc.getBlob({ hash: "blob-1" });
     await rpc.diffPr({ number: 7 });
+    await rpc.diffFile({ base: "noa_a", head: "noa_b", path: "src/a.ts" });
     await rpc.listComments(7);
     await rpc.createComment(7, "looks good");
     await rpc.listReviews(7);
@@ -104,6 +105,7 @@ describe("rpc gateway adapter", () => {
       { method: "tree.list", params: { hash: "tree-1", path: "src" } },
       { method: "blob.get", params: { hash: "blob-1" } },
       { method: "diff.pr", params: { number: 7 } },
+      { method: "diff.file", params: { base: "noa_a", head: "noa_b", path: "src/a.ts" } },
       { method: "prs.comments.list", params: { number: 7 } },
       { method: "prs.comments.create", params: { number: 7, body: "looks good" } },
       { method: "prs.reviews.list", params: { number: 7 } },
