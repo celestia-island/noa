@@ -84,13 +84,22 @@ export const MrMilestone = defineComponent({
     const saving = ref(false);
     const error = ref<GatewayError | null>(null);
 
+    // The select is enabled only by a catalog read that settled WELL for THIS
+    // editor session: the lane's `settled` stays true after a failed read (it
+    // keeps its previous data), so the session tracks its own verdict.
+    const catalogReady = ref(false);
+
     async function openEditor(): Promise<void> {
       error.value = null;
       editing.value = true;
+      catalogReady.value = false;
       // Milestones change while the page sits open: re-read so the select
       // offers what the server has now (a failed read keeps the last list
       // and shows the failure inline).
       await catalog.reload();
+      // A failed read leaves only "No milestone" on the list: picking it would
+      // CLEAR the record by accident, so the select waits for a good read.
+      catalogReady.value = catalog.error.value === null && catalog.data.value !== null;
     }
 
     function closeEditor(): void {
@@ -154,10 +163,10 @@ export const MrMilestone = defineComponent({
                   size="sm"
                   hideLabel
                   label={t("mr.milestone.title")}
-                  // A failed catalog read leaves only "No milestone" on the
-                  // list: picking it would CLEAR the record by accident, so
-                  // the select waits for a good read (the line says so).
-                  disabled={saving.value || catalog.error.value !== null}
+                  // Disabled until a catalog read settled WELL for this editor
+                  // session (a failed read leaves only "No milestone" on the
+                  // list; picking it would clear the record by accident).
+                  disabled={saving.value || !catalogReady.value}
                   onUpdate:modelValue={(value: string) => {
                     void pick(value);
                   }}

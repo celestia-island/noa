@@ -249,6 +249,22 @@ impl MilestoneStore {
     /// because the name is canonicalised first) is refused and nothing is
     /// written; so are a malformed name, a blank or over-long title and an
     /// over-long description.
+    /// The latest due instant the console can render: the end of year 9999
+    /// (a timestamp beyond Date's range would break every page that lists
+    /// the milestone). Negative values are before the epoch and refused too.
+    pub const MAX_DUE_US: i64 = 253_402_300_799_999_999;
+
+    fn canonical_due_us(due_us: Option<i64>) -> std::result::Result<Option<i64>, anyhow::Error> {
+        match due_us {
+            None => Ok(None),
+            Some(value) if (0..=Self::MAX_DUE_US).contains(&value) => Ok(Some(value)),
+            Some(value) => Err(refuse(format!(
+                "milestone due date {value} is outside 0..={MAX}",
+                MAX = Self::MAX_DUE_US
+            ))),
+        }
+    }
+
     pub async fn create(
         &self,
         name: &str,
@@ -259,6 +275,7 @@ impl MilestoneStore {
         let name = canonical_name(name)?;
         let title = canonical_title(title)?;
         let description = canonical_description(description)?;
+        let due_us = Self::canonical_due_us(due_us)?;
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || {
             let txn = db.begin_write()?;
@@ -303,6 +320,10 @@ impl MilestoneStore {
             Some(raw) => Some(canonical_description(raw)?),
             None => None,
         };
+        let due_us = match patch.due_us {
+            Some(inner) => Some(Self::canonical_due_us(inner)?),
+            None => None,
+        };
         let Ok(name) = canonical_name(name) else {
             return Ok(None);
         };
@@ -325,7 +346,7 @@ impl MilestoneStore {
                 if let Some(description) = description {
                     record.description = description;
                 }
-                if let Some(due_us) = patch.due_us {
+                if let Some(due_us) = due_us {
                     record.due_us = due_us;
                 }
                 if let Some(state) = patch.state {
@@ -391,6 +412,37 @@ impl MilestoneStore {
     /// cannot leave the record pointing past the catalog. An unknown
     /// milestone is a refusal naming it (nothing written); an unknown
     /// request answers `Ok(None)` (the lane's typed 404).
+    /// Create a pull request record that carries a milestone, in ONE write
+    /// transaction: the catalog check and the record insert commit together,
+    /// so a milestone deleted in between can never leave a record pointing
+    /// past the catalog (the check-then-create window this replaces).
+    pub async fn create_pr(
+        &self,
+        mut record: PrRecord,
+        milestone: Option<&str>,
+    ) -> Result<PrRecord> {
+        let wanted = milestone.map(lookup_name);
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || {
+            let txn = db.begin_write()?;
+            let created = {
+                let milestones = txn.open_table(MILESTONES)?;
+                if let Some(name) = &wanted {
+                    if milestones.get(name.as_str())?.is_none() {
+                        return Err(refuse(format!("unknown milestone '{name}'")));
+                    }
+                }
+                record.milestone = wanted.clone();
+                record.number = PrStore::next_number_in(&txn)?;
+                PrStore::write_in(&txn, &record)?;
+                record
+            };
+            txn.commit()?;
+            Ok(created)
+        })
+        .await?
+    }
+
     pub async fn set_on_pr(&self, pr: u64, milestone: Option<&str>) -> Result<Option<PrRecord>> {
         let wanted = milestone.map(lookup_name);
         let db = Arc::clone(&self.db);
@@ -808,5 +860,105 @@ mod tests {
 
         // A milestone no request names deletes with a zero count.
         assert_eq!(store.delete("v1").await.unwrap(), Some(0));
+    }
+
+    /// A pull request created WITH a milestone checks the catalog and inserts
+    /// the record in ONE transaction: an unknown milestone refuses the create
+    /// and nothing is written (no record without a number, no gap), and a
+    /// record can never come to point past the catalog through this path.
+    #[tokio::test]
+    async fn create_pr_checks_the_catalog_and_inserts_in_one_transaction() {
+        let (_tmp, store, prs) = store().await;
+        store.create("v1", "Version one", None, None).await.unwrap();
+        let record = store
+            .create_pr(sample_pr(None), Some("V1"))
+            .await
+            .expect("a catalog milestone is accepted");
+        assert_eq!(record.number, 1, "the first record takes number 1");
+        assert_eq!(record.milestone.as_deref(), Some("v1"), "canonical name");
+        assert_eq!(
+            prs.get(1).await.unwrap().unwrap().milestone.as_deref(),
+            Some("v1")
+        );
+
+        let refused = store
+            .create_pr(sample_pr(None), Some("nope"))
+            .await
+            .expect_err("an unknown milestone refuses the create");
+        assert!(
+            refused.to_string().contains("unknown milestone"),
+            "{refused}"
+        );
+        // Nothing was written: the next create still takes number 2.
+        assert!(
+            prs.get(2).await.unwrap().is_none(),
+            "no half-written record"
+        );
+        let next = store.create_pr(sample_pr(None), None).await.unwrap();
+        assert_eq!(next.number, 2, "the refused create left no gap");
+        assert!(next.milestone.is_none());
+    }
+
+    /// A due instant is bounded to what the console can render (0..=end of
+    /// year 9999); beyond it nothing is written, on create or on update.
+    #[tokio::test]
+    async fn a_due_date_outside_the_renderable_range_is_refused() {
+        let (_tmp, store, _prs) = store().await;
+        let over = MilestoneStore::MAX_DUE_US + 1;
+        let error = store
+            .create("far", "Too far", None, Some(over))
+            .await
+            .expect_err("a due instant beyond year 9999 is refused");
+        assert!(error.to_string().contains("outside"), "{error}");
+        assert!(store.get("far").await.unwrap().is_none(), "nothing written");
+        let negative = store
+            .create("past", "Before the epoch", None, Some(-1))
+            .await
+            .expect_err("a negative due instant is refused");
+        assert!(negative.to_string().contains("outside"), "{negative}");
+
+        store
+            .create("ok", "Fine", None, Some(MilestoneStore::MAX_DUE_US))
+            .await
+            .unwrap();
+        let error = store
+            .update(
+                "ok",
+                MilestonePatch {
+                    title: None,
+                    description: None,
+                    due_us: Some(Some(over)),
+                    state: None,
+                },
+            )
+            .await
+            .expect_err("an update beyond the range is refused too");
+        assert!(error.to_string().contains("outside"), "{error}");
+        assert_eq!(
+            store.get("ok").await.unwrap().unwrap().due_us,
+            Some(MilestoneStore::MAX_DUE_US),
+            "the refused update changed nothing"
+        );
+    }
+
+    /// A minimal record for the create tests: every field the store needs,
+    /// nothing the test does not set.
+    fn sample_pr(milestone: Option<&str>) -> PrRecord {
+        PrRecord {
+            number: 0,
+            repo: "default".to_string(),
+            title: "Ship it".to_string(),
+            body: String::new(),
+            state: "open".to_string(),
+            base: "master".to_string(),
+            head: "feat-x".to_string(),
+            base_snapshot: "noa_base".to_string(),
+            author: "lab".to_string(),
+            created_by: Some("lab".to_string()),
+            created_at: 1,
+            milestone: milestone.map(str::to_string),
+            merge_snapshot: None,
+            metadata: None,
+        }
     }
 }

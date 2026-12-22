@@ -107,6 +107,15 @@ fn not_found(msg: impl ToString) -> (StatusCode, Json<serde_json::Value>) {
     )
 }
 
+/// A milestone-store refusal (an unknown milestone) is the handler's 400
+/// carrying the store's message; any other error is the generic 500.
+fn milestone_refusal(error: anyhow::Error, context: &str) -> (StatusCode, Json<serde_json::Value>) {
+    match crate::server::milestone_store::refusal_message(&error) {
+        Some(message) => bad_request(message),
+        None => err_json(format!("{context}: {error}")),
+    }
+}
+
 fn pr_store(state: &AppState) -> &PrStore {
     &state.pr_store
 }
@@ -142,43 +151,37 @@ pub async fn create_pr(
 
     // A milestone must exist in the catalog: the record stores its
     // canonical (lowercase) name, and an unknown one names itself in the
-    // refusal. The check and the create are two transactions; the only
-    // window is a milestone deleted in between, whose cascade then simply
-    // finds no record to clear -- harmless, and the field reads back as
-    // a name the catalog lacks (which the console paints as such).
+    // refusal. The check and the create commit in ONE transaction
+    // (`MilestoneStore::create_pr`), so a milestone deleted in between can
+    // never leave a record pointing past the catalog.
     let milestone = match body.milestone.as_deref().map(str::trim) {
-        Some(name) if !name.is_empty() => {
-            let Some(found) = state.milestone_store.get(name).await.map_err(err_json)? else {
-                return Err(bad_request(format!(
-                    "unknown milestone '{}'",
-                    name.chars().take(64).collect::<String>()
-                )));
-            };
-            Some(found.name)
-        }
+        Some(name) if !name.is_empty() => Some(name.to_string()),
         _ => None,
     };
 
-    let store = pr_store(&state);
-    let record = store
-        .create(PrRecord {
-            number: 0,
-            repo: body.repo.clone().unwrap_or_else(|| "default".to_string()),
-            title: body.title,
-            body: body.body,
-            state: "open".to_string(),
-            base: body.base,
-            head: body.head,
-            base_snapshot: base_ws.head.0.clone(),
-            created_by: Some(identity.name),
-            author: body.author,
-            created_at: jiff::Timestamp::now().as_second(),
-            milestone,
-            merge_snapshot: None,
-            metadata: body.metadata,
-        })
+    let record = state
+        .milestone_store
+        .create_pr(
+            PrRecord {
+                number: 0,
+                repo: body.repo.clone().unwrap_or_else(|| "default".to_string()),
+                title: body.title,
+                body: body.body,
+                state: "open".to_string(),
+                base: body.base,
+                head: body.head,
+                base_snapshot: base_ws.head.0.clone(),
+                created_by: Some(identity.name),
+                author: body.author,
+                created_at: jiff::Timestamp::now().as_second(),
+                milestone: None,
+                merge_snapshot: None,
+                metadata: body.metadata,
+            },
+            milestone.as_deref(),
+        )
         .await
-        .map_err(err_json)?;
+        .map_err(|error| milestone_refusal(error, "pull request create"))?;
     Ok((StatusCode::CREATED, Json(record)))
 }
 

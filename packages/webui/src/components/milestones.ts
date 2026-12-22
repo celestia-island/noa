@@ -16,7 +16,12 @@ export function dueDateToUs(iso: string): number {
 /** The server's `due_us` as the picker's ISO day; null when there is none. */
 export function dueUsToDate(us: number | null | undefined): string | null {
   if (us === null || us === undefined) return null;
-  return new Date(us / 1000).toISOString().slice(0, 10);
+  const millis = us / 1000;
+  // A value outside Date's range (a row written before the server bounded
+  // `due_us`) would make `toISOString` throw and take the whole page down;
+  // such a row reads as "no due date" instead.
+  if (!Number.isFinite(millis) || Math.abs(millis) > 8.64e15) return null;
+  return new Date(millis).toISOString().slice(0, 10);
 }
 
 /** The due day as a localized date-only string; "" when there is none. */

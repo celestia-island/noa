@@ -89,19 +89,28 @@ impl PrStore {
     }
 
     /// Creates a PR record with the next sequential number, atomically.
+    /// The next sequential record number, inside a caller's write
+    /// transaction (the catalog-checked create in `milestone_store` needs it
+    /// in the same transaction as its insert).
+    pub(crate) fn next_number_in(txn: &redb::WriteTransaction) -> Result<u64> {
+        let table = txn.open_table(PRS)?;
+        let last = table.last()?;
+        let next = last.map(|(k, _)| k.value() + 1).unwrap_or(1);
+        drop(table);
+        Ok(next)
+    }
+
     pub async fn create(&self, mut record: PrRecord) -> Result<PrRecord> {
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || {
             let txn = db.begin_write()?;
             {
-                let mut table = txn.open_table(PRS)?;
-                let next = table.last()?.map(|(k, _)| k.value() + 1).unwrap_or(1);
+                let next = Self::next_number_in(&txn)?;
                 record.number = next;
                 // to_vec_named: structs with skip_serializing_if must use the
                 // map representation, otherwise element-skipping breaks the
                 // positional (array) layout on read-back.
-                let data = rmp_serde::to_vec_named(&record)?;
-                table.insert(next, data.as_slice())?;
+                Self::write_in(&txn, &record)?;
             }
             txn.commit()?;
             Ok(record)

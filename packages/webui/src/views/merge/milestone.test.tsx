@@ -1,6 +1,6 @@
 import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { defineComponent, h, nextTick } from "vue";
 import { createMemoryHistory, createRouter, type Router } from "vue-router";
 
@@ -10,6 +10,7 @@ import { setRpcClientFactory } from "@/api/gateway";
 import { installNoaI18n } from "@/i18n";
 import { useSessionStore } from "@/stores/session";
 import MergeRequestDetailView from "./MergeRequestDetailView";
+import { dueDateToUs, dueLabel, dueUsToDate } from "@/components/milestones";
 import type { MilestoneRecord } from "@/bindings";
 import { FakeRpcHub, statusRefusal, type RecordedCall, type Responder } from "@/test/rpcFake";
 
@@ -299,7 +300,7 @@ describe("merge request milestone", () => {
       await milestoneButton(wrapper, "Edit")!.trigger("click");
       await settle(4);
       expect(wrapper.text()).toContain("The milestones could not be loaded.");
-      expect(wrapper.find(".noa-milestone-editor .hk-popup-select-trigger").attributes("disabled")).toBeDefined();
+      expect(wrapper.find(".noa-milestone-editor .hk-popup-select-trigger").attributes("data-disabled")).toBeDefined();
       // Nothing was written while the catalog was unreadable.
       expect(hub.count("prs.milestone.set")).toBe(0);
       expect(shelf.record.milestone).toBe("v1");
@@ -317,5 +318,68 @@ describe("merge request milestone", () => {
     } finally {
       wrapper.unmount();
     }
+  });
+
+  it("keeps the select disabled through the retry window after a failed first read", async () => {
+    // A request with NO milestone never resolved the catalog on mount, so the
+    // FIRST read happens on Edit. A failed first read clears `error` when the
+    // retry starts; the select must stay disabled until that retry settles,
+    // or a pick in the window would send { milestone: null } for a field the
+    // reader never meant to touch.
+    const shelf: Shelf = { catalog: [V1], record: { milestone: null } };
+    const base = responder(shelf);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    hub.respond = async (call: RecordedCall) => {
+      if (call.method === "milestones.list") {
+        if (hub.count("milestones.list") === 1) {
+          throw statusRefusal(500, "store unavailable")("milestones.list");
+        }
+        await held;
+      }
+      return base(call);
+    };
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    useSessionStore().identity = { name: "ada", role: "operator" };
+    const { wrapper } = await mountPage(pinia);
+    try {
+      await milestoneButton(wrapper, "Edit")!.trigger("click");
+      await settle(2);
+      // First read failed; the retry is now in flight (held).
+      const trigger = () => wrapper.find(".noa-milestone-editor .hk-popup-select-trigger");
+      expect(trigger().attributes("data-disabled")).toBeDefined();
+      // A second Edit (the reader re-opening the editor) is the retry: it
+      // must stay disabled while that read is held, then open.
+      await milestoneButton(wrapper, "Cancel")!.trigger("click");
+      await settle();
+      void milestoneButton(wrapper, "Edit")!.trigger("click");
+      await settle(2);
+      expect(trigger().attributes("data-disabled")).toBeDefined();
+      release();
+      await settle(6);
+      expect(hub.count("milestones.list")).toBe(2);
+      expect(trigger().attributes("data-disabled")).toBeUndefined();
+      expect(hub.count("prs.milestone.set")).toBe(0);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("pins the noon-UTC due spelling and reads it back as the same day in a far timezone", async () => {
+    expect(dueDateToUs("2027-06-30")).toBe(Date.parse("2027-06-30T12:00:00Z") * 1000);
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    try {
+      expect(dueUsToDate(Date.parse("2027-06-30T12:00:00Z") * 1000)).toBe("2027-06-30");
+      expect(dueLabel(Date.parse("2027-06-30T12:00:00Z") * 1000)).not.toContain("Jun 29");
+      expect(dueLabel(Date.parse("2027-06-30T12:00:00Z") * 1000)).not.toContain("June 29");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    // A row beyond Date's range reads as no due date instead of throwing.
+    expect(dueUsToDate(9e15 * 1000)).toBeNull();
+    expect(dueUsToDate(-5)).toBe("1970-01-01");
   });
 });
