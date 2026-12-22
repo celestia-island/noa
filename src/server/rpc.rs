@@ -7880,15 +7880,17 @@ mod tests {
     fn object_row_counts(state: &AppState) -> (u64, u64) {
         use redb::{ReadableDatabase, ReadableTableMetadata};
         let txn = state.db.begin_read().expect("object row count read txn");
-        let blobs = match txn.open_table(redb::TableDefinition::<&[u8], &[u8]>::new("blobs")) {
-            Ok(table) => table.len().unwrap_or(0),
-            Err(_) => 0,
+        let rows = |name: &'static str| -> u64 {
+            let definition = redb::TableDefinition::<&[u8], &[u8]>::new(name);
+            match txn.open_table(definition) {
+                Ok(table) => table.len().expect("object table length"),
+                // A table the store never created yet counts as empty; any
+                // other error is a real failure and must not read as zero.
+                Err(redb::TableError::TableDoesNotExist(_)) => 0,
+                Err(error) => panic!("object table {name} unreadable: {error}"),
+            }
         };
-        let trees = match txn.open_table(redb::TableDefinition::<&[u8], &[u8]>::new("trees")) {
-            Ok(table) => table.len().unwrap_or(0),
-            Err(_) => 0,
-        };
-        (blobs, trees)
+        (rows("blobs"), rows("trees"))
     }
 
     fn check_ids(result: &JsonValue) -> Vec<&str> {

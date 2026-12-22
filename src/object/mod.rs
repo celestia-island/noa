@@ -219,12 +219,6 @@ impl<O: ObjectStore + Clone> BufferedObjectStore<O> {
         }
     }
 
-    /// How many tree rows are buffered (test observability for the dry run).
-    #[must_use]
-    pub fn buffered_tree_count(&self) -> usize {
-        self.trees.lock().map(|map| map.len()).unwrap_or(0)
-    }
-
     /// Copy every buffered blob and tree into the inner store. A blob or tree
     /// already present is rewritten with identical bytes (content addressed),
     /// so a retry is idempotent.
@@ -275,30 +269,50 @@ impl<O: ObjectStore + Clone> ObjectStore for BufferedObjectStore<O> {
     }
 
     async fn get_blob(&self, id: &BlobId) -> Result<Vec<u8>> {
-        if let Ok(map) = self.blobs.lock() {
-            if let Some(bytes) = map.get(&id.0) {
-                return Ok(bytes.clone());
-            }
+        // The lock is taken and dropped inside ONE block so no guard is alive
+        // across the await; a poisoned lock still hands back its map (the
+        // buffered bytes are intact, and a read must not fail because another
+        // task panicked).
+        let buffered = {
+            let map = self
+                .blobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.get(&id.0).cloned()
+        };
+        match buffered {
+            Some(bytes) => Ok(bytes),
+            None => self.inner.get_blob(id).await,
         }
-        self.inner.get_blob(id).await
     }
 
     async fn has_blob(&self, id: &BlobId) -> Result<bool> {
-        if let Ok(map) = self.blobs.lock() {
-            if map.contains_key(&id.0) {
-                return Ok(true);
-            }
+        let buffered = {
+            let map = self
+                .blobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.contains_key(&id.0)
+        };
+        if buffered {
+            Ok(true)
+        } else {
+            self.inner.has_blob(id).await
         }
-        self.inner.has_blob(id).await
     }
 
     async fn blob_len(&self, id: &BlobId) -> Result<Option<usize>> {
-        if let Ok(map) = self.blobs.lock() {
-            if let Some(bytes) = map.get(&id.0) {
-                return Ok(Some(bytes.len()));
-            }
+        let buffered = {
+            let map = self
+                .blobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.get(&id.0).map(Vec::len)
+        };
+        match buffered {
+            Some(len) => Ok(Some(len)),
+            None => self.inner.blob_len(id).await,
         }
-        self.inner.blob_len(id).await
     }
 
     async fn put_tree(&self, entries: &TreeEntries) -> Result<TreeId> {
@@ -315,21 +329,32 @@ impl<O: ObjectStore + Clone> ObjectStore for BufferedObjectStore<O> {
     }
 
     async fn get_tree(&self, id: &TreeId) -> Result<TreeEntries> {
-        if let Ok(map) = self.trees.lock() {
-            if let Some(data) = map.get(&id.0) {
-                return Ok(rmp_serde::from_slice(data)?);
-            }
+        let buffered = {
+            let map = self
+                .trees
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.get(&id.0).cloned()
+        };
+        match buffered {
+            Some(data) => Ok(rmp_serde::from_slice(&data)?),
+            None => self.inner.get_tree(id).await,
         }
-        self.inner.get_tree(id).await
     }
 
     async fn has_tree(&self, id: &TreeId) -> Result<bool> {
-        if let Ok(map) = self.trees.lock() {
-            if map.contains_key(&id.0) {
-                return Ok(true);
-            }
+        let buffered = {
+            let map = self
+                .trees
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.contains_key(&id.0)
+        };
+        if buffered {
+            Ok(true)
+        } else {
+            self.inner.has_tree(id).await
         }
-        self.inner.has_tree(id).await
     }
 }
 
@@ -413,6 +438,117 @@ mod tests {
         async fn has_tree(&self, _id: &TreeId) -> Result<bool> {
             anyhow::bail!("trees are not part of this test store")
         }
+    }
+
+    /// An in-memory stand-in for the real store so the buffer can be tested
+    /// against ANY backend: counts every write it actually receives.
+    #[derive(Clone, Default)]
+    struct CountingStore {
+        writes: std::sync::Arc<std::sync::Mutex<usize>>,
+        blobs: std::sync::Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+        trees: std::sync::Arc<std::sync::Mutex<HashMap<String, TreeEntries>>>,
+    }
+
+    #[async_trait]
+    impl ObjectStore for CountingStore {
+        async fn put_blob(&self, content: &[u8]) -> Result<BlobId> {
+            let id = BlobId(sha256_hex(content));
+            *self.writes.lock().unwrap() += 1;
+            self.blobs
+                .lock()
+                .unwrap()
+                .insert(id.0.clone(), content.to_vec());
+            Ok(id)
+        }
+
+        async fn get_blob(&self, id: &BlobId) -> Result<Vec<u8>> {
+            self.blobs
+                .lock()
+                .unwrap()
+                .get(&id.0)
+                .cloned()
+                .ok_or_else(|| crate::error::NoaError::ObjectNotFound { id: id.0.clone() }.into())
+        }
+
+        async fn has_blob(&self, id: &BlobId) -> Result<bool> {
+            Ok(self.blobs.lock().unwrap().contains_key(&id.0))
+        }
+
+        async fn put_tree(&self, entries: &TreeEntries) -> Result<TreeId> {
+            let data = rmp_serde::to_vec(entries)?;
+            let id = TreeId(sha256_hex(&data));
+            *self.writes.lock().unwrap() += 1;
+            self.trees
+                .lock()
+                .unwrap()
+                .insert(id.0.clone(), entries.clone());
+            Ok(id)
+        }
+
+        async fn get_tree(&self, id: &TreeId) -> Result<TreeEntries> {
+            self.trees
+                .lock()
+                .unwrap()
+                .get(&id.0)
+                .cloned()
+                .ok_or_else(|| crate::error::NoaError::ObjectNotFound { id: id.0.clone() }.into())
+        }
+
+        async fn has_tree(&self, id: &TreeId) -> Result<bool> {
+            Ok(self.trees.lock().unwrap().contains_key(&id.0))
+        }
+    }
+
+    fn entry(name: &str, content: &str) -> TreeEntry {
+        TreeEntry {
+            name: name.to_string(),
+            kind: EntryKind::Blob,
+            id: sha256_hex(content.as_bytes()),
+        }
+    }
+
+    /// The buffer is a dry run over any store: puts are visible to the
+    /// evaluation (has/get answer from the buffer) and reach the backend
+    /// ONLY on flush; a dropped buffer leaves the backend untouched -- the
+    /// property the read-only merge preview and a blocked merge rely on.
+    #[tokio::test]
+    async fn buffered_store_writes_through_only_on_flush() {
+        let inner = CountingStore::default();
+        let seeded = inner.put_blob(b"seeded").await.unwrap();
+        assert_eq!(*inner.writes.lock().unwrap(), 1, "one seeding write");
+
+        let buffer = BufferedObjectStore::new(inner.clone());
+        let blob = buffer.put_blob(b"merged content").await.unwrap();
+        assert_eq!(
+            blob.0,
+            sha256_hex(b"merged content"),
+            "content-addressed like the real store"
+        );
+        let tree = buffer
+            .put_tree(&TreeEntries(vec![entry("a.txt", "merged content")]))
+            .await
+            .unwrap();
+
+        // The evaluation sees its own writes, and reads fall through to the
+        // backend for objects it never wrote.
+        assert!(buffer.has_blob(&blob).await.unwrap());
+        assert!(buffer.has_tree(&tree).await.unwrap());
+        assert_eq!(buffer.get_blob(&blob).await.unwrap(), b"merged content");
+        assert_eq!(buffer.get_blob(&seeded).await.unwrap(), b"seeded");
+        assert_eq!(buffer.blob_len(&blob).await.unwrap(), Some(14));
+        // ...while the backend has seen nothing but the seed.
+        assert_eq!(*inner.writes.lock().unwrap(), 1, "the buffer wrote nothing");
+        assert!(!inner.has_blob(&blob).await.unwrap());
+        assert!(!inner.has_tree(&tree).await.unwrap());
+
+        // Flush copies everything in; a second flush rewrites identical bytes
+        // (content addressed) and is therefore idempotent in effect.
+        buffer.flush().await.unwrap();
+        assert_eq!(*inner.writes.lock().unwrap(), 3, "one blob + one tree");
+        assert_eq!(inner.get_blob(&blob).await.unwrap(), b"merged content");
+        assert_eq!(inner.get_tree(&tree).await.unwrap().0.len(), 1);
+        buffer.flush().await.unwrap();
+        assert_eq!(inner.get_tree(&tree).await.unwrap().0.len(), 1);
     }
 
     #[tokio::test]
