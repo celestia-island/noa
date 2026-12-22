@@ -252,7 +252,6 @@ impl RunRegistry {
                     .iter()
                     .enumerate()
                     .min_by_key(|(_, kept)| key(kept))
-                    .map(|(index, kept)| (index, kept))
                     .expect("out is non-empty after limit > 0");
                 if key(&run) > key(oldest) {
                     out[oldest_index] = run;
