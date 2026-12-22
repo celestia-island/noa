@@ -497,7 +497,10 @@ export default defineComponent({
               placeholder={t("search.placeholder")}
               submitOnEnter={submitSearch}
               autocomplete="off"
-              {...{ autofocus: true }}
+              // The server refuses a query longer than 200 characters; the
+              // field stops at the same cap so the dialog cannot submit a
+              // term that would only answer the error page.
+              {...{ maxlength: "200", autofocus: true }}
             />
           ),
         }}

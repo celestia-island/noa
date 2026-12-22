@@ -4667,12 +4667,15 @@ async fn search_query(
                     .filter(|issue| {
                         needle_in(
                             &needle,
+                            // The 64 KiB body is tried LAST: the cheap fields
+                            // answer first on the common hit, and the body is
+                            // only lowercased when they all miss.
                             &[
                                 &issue.title,
-                                &issue.body,
                                 &issue.project,
                                 &issue.author,
                                 &format!("#{}", issue.number),
+                                &issue.body,
                             ],
                         )
                     })
@@ -10843,6 +10846,73 @@ mod tests {
         let result = search(&app, TOKEN, json!({ "q": "cap-0" })).await;
         assert_eq!(result["runs"][0]["number"], 1, "{result}");
         assert_eq!(result["runs"][0]["kind"], "cap-0", "{result}");
+    }
+
+    /// The run corpus is capped at fifty hits and answers the NEWEST by
+    /// `started_us` across every repo -- a lex-greatest repo with plenty of
+    /// matches must not crowd out a newer run from another repo.
+    #[tokio::test]
+    async fn search_returns_the_newest_runs_across_repos() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        for index in 0..(MAX_SEARCH_HITS + 2) as u64 {
+            state
+                .run_registry
+                .record(RunRecord {
+                    repo: "beta".to_string(),
+                    number: 0,
+                    head_sha: "cd".repeat(20),
+                    kind: "common-kind".to_string(),
+                    status: "success".to_string(),
+                    actor: "lab".to_string(),
+                    started_us: 100 + index,
+                    finished_us: None,
+                    log_ref: None,
+                    summary: None,
+                })
+                .await
+                .unwrap();
+        }
+        state
+            .run_registry
+            .record(RunRecord {
+                repo: "alpha".to_string(),
+                number: 0,
+                head_sha: "ef".repeat(20),
+                kind: "common-kind".to_string(),
+                status: "success".to_string(),
+                actor: "lab".to_string(),
+                started_us: 9_000,
+                finished_us: None,
+                log_ref: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+
+        let result = search(&app, TOKEN, json!({ "q": "common-kind" })).await;
+        let runs = result["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), MAX_SEARCH_HITS, "{result}");
+        assert_eq!(
+            runs[0]["repo"], "alpha",
+            "the newest run wins across repos: {result}"
+        );
+        assert_eq!(runs[0]["started_us"], 9_000, "{result}");
+        // The rest are the newest forty-nine beta runs, newest first.
+        let stamps: Vec<u64> = runs
+            .iter()
+            .skip(1)
+            .map(|run| run["started_us"].as_u64().unwrap())
+            .collect();
+        assert_eq!(stamps.len(), MAX_SEARCH_HITS - 1, "{result}");
+        assert!(
+            stamps.windows(2).all(|pair| pair[0] > pair[1]),
+            "newest first: {stamps:?}"
+        );
+        assert_eq!(
+            *stamps.first().unwrap(),
+            100 + (MAX_SEARCH_HITS + 1) as u64,
+            "{result}"
+        );
     }
 
     /// `kinds` narrows the corpora (absent or empty = all, the lane's filter

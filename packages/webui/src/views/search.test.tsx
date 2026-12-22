@@ -259,6 +259,20 @@ describe("search page", () => {
     }
   });
 
+  it("hides the Users group when users_searchable is false even if the answer carried users", async () => {
+    // The GATE is `users_searchable`: a non-empty `users` array on an answer
+    // that says accounts were not searched must not paint the Users group.
+    hub.respond = (call) =>
+      call.method === "search.query" ? { ...OPERATOR, users: FULL.users, users_searchable: false } : [];
+    const { wrapper } = await mountPage("/search?q=zephyr", "operator");
+    try {
+      expect(cardTitles(wrapper)).not.toContain("Users");
+      expect(wrapper.text()).not.toContain("zephyr-fan");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it("surfaces a failed read through PageState and Retry re-issues the query", async () => {
     let attempts = 0;
     hub.respond = (call) => {
