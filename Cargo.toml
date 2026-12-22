@@ -87,7 +87,7 @@ tokio = { version = "^1", features = ["full"] }
 # with default-features=false + ring is the only way to stop the leak 鈥?noa is
 # the sole consumer of aws-smithy-http-client, so this is the true root.
 tokio-rustls = { version = "^0.26", default-features = false, features = ["ring", "logging", "tls12"] }
-toml = "^1.1"
+toml = "^1"
 tracing = "^0.1"
 tracing-subscriber = "^0.3"
 [features]
