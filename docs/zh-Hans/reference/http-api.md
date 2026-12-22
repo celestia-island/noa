@@ -339,7 +339,7 @@ issue 八个同样只在 RPC 车道，直接读写 issue 存储（三张 redb �
 `issue_comments` 键 `(issue, seq)`；`issue_labels` 键 `(issue, name)`、值为空）。`IssueRecord = { number, project, title, body, author, state, created_us, updated_us }`，
 `state` ∈ `open|closed`；`author` 恒为**连接身份**的名字（`me` 的来源），从不是 token。
 `IssueComment = { seq, author, body, created_us }`，`seq` 是**每 issue 独立**的自增序号（从 1 起）。
-未知 issue 一律 404（`-32602` 带 `data.http_status = 404`；存在性先于字段校验：号码不存在时，即使字段也不合法，答案仍是 404）：
+未知 issue 一律 404（`-32602` 带 `data.http_status = 404`；存在性先于字段校验：号码不存在时，即使字段也不合法，答案仍是 404；JSON 类型/结构错误在进处理器前就已被拒）：
 
 - `issues.list { project?, state? }`（read）：返回 `{ issues: IssueRecord[], truncated: bool }`，按 `number` 升序；
   `project` 按存储值**精确匹配**、缺省或空串 = 不过滤；`state` ∈ `open|closed`（去空白、**大小写不敏感**）、缺省或空串 = 全部，其他拼写 → `-32602`。

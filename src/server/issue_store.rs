@@ -305,9 +305,10 @@ impl IssueStore {
     }
 
     /// Apply a partial edit to one issue: only the fields given change, all
-    /// given fields are validated BEFORE anything is written, and a change
-    /// bumps `updated_us`. Calling it with neither field returns the stored
-    /// record unchanged. `None` = no issue by that number.
+    /// given fields are validated BEFORE anything is written, and a REAL
+    /// change bumps `updated_us`. Calling it with neither field, or with
+    /// values equal to the stored ones, returns the stored record unchanged
+    /// and leaves `updated_us` alone. `None` = no issue by that number.
     pub async fn update(
         &self,
         number: u64,
