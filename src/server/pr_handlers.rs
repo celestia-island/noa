@@ -1830,5 +1830,25 @@ mod tests {
             body["error"],
             "merge blocked: this merge would weaken .noa/policy.toml (require_verify_claim true -> false)"
         );
+
+        // The guard must run whenever the base DECLARES a [merge] table, not
+        // only when an approval count is in force: a base with no review gate
+        // but a verify guard still loses something when the PR drops it.
+        let (_tmp, db, app) = make_app().await;
+        let number = seed_open_pr_with_base_policy(
+            &app,
+            &db,
+            "[merge]\nrequired_approvals = 0\nrequire_verify_claim = true\n",
+            Some("[merge]\nrequired_approvals = 0\nrequire_verify_claim = false\n"),
+        )
+        .await;
+        let head_tree = workspaces_head_tree(&app, &db).await;
+        claim_verify(&db, number, &head_tree).await;
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            "merge blocked: this merge would weaken .noa/policy.toml (require_verify_claim true -> false)"
+        );
     }
 }
