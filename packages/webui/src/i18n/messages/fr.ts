@@ -151,6 +151,10 @@ const messages: Record<string, string> = {
   "noa::project.code.commits": "Commits",
   "noa::project.code.commitsEmpty": "Aucun commit sur cette référence pour l'instant.",
   "noa::project.code.truncated": "Il existe davantage de commits que ceux affichés.",
+  "noa::project.code.browse": "Parcourir les fichiers",
+  "noa::project.code.ref": "Branche ou étiquette",
+  "noa::project.code.backToDefault": "Parcourir la branche par défaut",
+  "noa::project.code.backToRoot": "Revenir à la racine du dépôt",
 
   // ── merge requests ───────────────────────────────────────────────
   "noa::mr.title": "Demandes de fusion",
@@ -273,6 +277,8 @@ const messages: Record<string, string> = {
   "noa::snapshots.browse.empty": "Ce répertoire ne contient aucune entrée.",
   "noa::snapshots.kind.dir": "Répertoire",
   "noa::snapshots.kind.file": "Fichier",
+
+  "noa::snapshots.kind.gitlink": "sous-module",
 
   // ── users / access ───────────────────────────────────────────────
   "noa::users.title": "Utilisateurs",

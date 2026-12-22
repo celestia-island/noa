@@ -151,6 +151,10 @@ const messages: Record<string, string> = {
   "noa::project.code.commits": "提交",
   "noa::project.code.commitsEmpty": "此引用上還沒有提交。",
   "noa::project.code.truncated": "還有更早的提交未列出。",
+  "noa::project.code.browse": "瀏覽檔案",
+  "noa::project.code.ref": "分支或標籤",
+  "noa::project.code.backToDefault": "瀏覽預設分支",
+  "noa::project.code.backToRoot": "返回儲存庫根目錄",
 
   // ── merge requests ───────────────────────────────────────────────
   "noa::mr.title": "合併請求",
@@ -273,6 +277,8 @@ const messages: Record<string, string> = {
   "noa::snapshots.browse.empty": "此目錄沒有任何項目。",
   "noa::snapshots.kind.dir": "目錄",
   "noa::snapshots.kind.file": "檔案",
+
+  "noa::snapshots.kind.gitlink": "子模組",
 
   // ── users / access ───────────────────────────────────────────────
   "noa::users.title": "使用者",

@@ -17,12 +17,13 @@ import {
 
 import { gateway } from "@/api/gateway";
 import type { MergeRequestRecord, RunRecord } from "@/api/types";
-import type { RepoCommitsResult, RepoRefsResult } from "@/bindings";
+import type { RepoCommitsResult } from "@/bindings";
 import { useAsyncData, useErrorCopy } from "@/composables/useAsyncData";
 import { PageState } from "@/components/PageState";
 import { useRelativeTime, useT } from "@/i18n";
 import { useSessionStore } from "@/stores/session";
 
+import { fallbackBranch, refsResultOf, sortedBranches, sortedTags } from "./repoRefs";
 import "./projects.scss";
 
 /** Route params can be a string or a repeated segment; the console treats a
@@ -58,26 +59,6 @@ function shortSnapshot(id: string): string {
   return bare.length > 12 ? bare.slice(0, 12) : bare;
 }
 
-/** A refs read narrowed to the shape the page renders: a malformed answer
- *  (an empty list from a generic fallback, or a half-built object) reads as
- *  "no refs data" instead of crashing the page on a property read. */
-function refsResultOf(data: RepoRefsResult | null): RepoRefsResult | null {
-  if (!data || Array.isArray(data) || typeof data.repo !== "string") return null;
-  if (!Array.isArray(data.branches) || !Array.isArray(data.tags)) return null;
-  return data;
-}
-
-/** The branch a repo opens on when its registered default is not among its
- *  branches (a mirror job auto-registers as "master" while tracking "main"):
- *  the alphabetically first branch that has a head commit, so a dangling-only
- *  repo still opens on its one branch and nothing opens on a ref that is not
- *  there. */
-function fallbackBranch(data: RepoRefsResult | null | undefined): string {
-  const byName = [...(data?.branches ?? [])].sort((a, b) =>
-    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
-  );
-  return (byName.find((branch) => branch.head_commit) ?? byName[0])?.name ?? "";
-}
 /**
  * A project's landing page: what this repository is, how to clone it, its
  * branches/tags and the selected ref's commit history (the Code block), and
@@ -224,31 +205,20 @@ export default defineComponent({
     const branchRows = computed(() => {
       const data = projectRefs.value;
       if (!data) return [];
-      return [...data.branches]
-        .sort((a, b) => {
-          const aDefault = a.name === data.default_branch;
-          const bDefault = b.name === data.default_branch;
-          if (aDefault !== bDefault) return aDefault ? -1 : 1;
-          return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
-        })
-        .map((branch) => {
-          const head = branch.head_commit;
-          return {
-            name: branch.name,
-            isDefault: branch.name === data.default_branch,
-            isSelected: branch.name === selectedRef.value,
-            snapshot: head?.snapshot ?? "",
-            message: head?.message ?? "",
-            author: head?.author ?? "",
-            when: head ? relativeTime(head.timestamp / 1000) : "",
-          };
-        });
+      return sortedBranches(data).map((branch) => {
+        const head = branch.head_commit;
+        return {
+          name: branch.name,
+          isDefault: branch.name === data.default_branch,
+          isSelected: branch.name === selectedRef.value,
+          snapshot: head?.snapshot ?? "",
+          message: head?.message ?? "",
+          author: head?.author ?? "",
+          when: head ? relativeTime(head.timestamp / 1000) : "",
+        };
+      });
     });
-    const tagRows = computed(() =>
-      [...(projectRefs.value?.tags ?? [])].sort((a, b) =>
-        a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
-      ),
-    );
+    const tagRows = computed(() => sortedTags(projectRefs.value));
     const commitsMatchSelection = computed(
       () =>
         commits.data.value?.repo === projectName.value &&
@@ -284,6 +254,17 @@ export default defineComponent({
       else query["ref"] = next;
       void router.replace({ query });
     }
+
+    // The code browser route: one branch's files. A branch row offers its own
+    // link (the name button above still swaps the inline commit list).
+    function codeRefHref(ref: string): string {
+      return `/projects/${encodeURIComponent(projectName.value)}/code?ref=${encodeURIComponent(ref)}`;
+    }
+    const codeBrowseHref = computed(() => {
+      const base = `/projects/${encodeURIComponent(projectName.value)}/code`;
+      const current = selectedRef.value;
+      return current ? `${base}?ref=${encodeURIComponent(current)}` : base;
+    });
 
     const recentMergeRequests = computed(() =>
       [...(mergeRequests.data.value ?? [])]
@@ -370,8 +351,16 @@ export default defineComponent({
 
     function renderCodeCard() {
       return (
-        <HkCard title={t("project.code.title")}>
+        <HkCard>
           {{
+            header: () => (
+              <div class="noa-code-head">
+                <h3 class="hk-card-title">{t("project.code.title")}</h3>
+                <RouterLink class="noa-link" to={codeBrowseHref.value}>
+                  {t("project.code.browse")}
+                </RouterLink>
+              </div>
+            ),
             default: () => {
               if (refs.error.value) {
                 return (
@@ -425,6 +414,12 @@ export default defineComponent({
                                   {t("project.code.default")}
                                 </HkBadge>
                               ) : null}
+                              <RouterLink
+                                class="noa-link noa-code-branch-browse"
+                                to={codeRefHref(name)}
+                              >
+                                {t("project.code.browse")}
+                              </RouterLink>
                             </span>
                           );
                         },
