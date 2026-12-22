@@ -218,6 +218,21 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "{count} aprobación(es) corresponden a un head anterior",
   "noa::mr.review.overviewChip": "Revisión: {approvals} de {required} aprobaciones",
 
+  // ── labels (slice 4a) ──
+  "noa::mr.labels.title": "Etiquetas",
+  "noa::mr.labels.edit": "Editar",
+  "noa::mr.labels.editor.title": "Editar etiquetas",
+  "noa::mr.labels.editor.empty": "Aún no existe ninguna etiqueta. Crea una abajo.",
+  "noa::mr.labels.editor.save": "Guardar etiquetas",
+  "noa::mr.labels.editor.saving": "Guardando…",
+  "noa::mr.labels.create.name": "Nombre",
+  "noa::mr.labels.create.namePlaceholder": "p. ej. bug",
+  "noa::mr.labels.create.color": "Color",
+  "noa::mr.labels.create.description": "Descripción (opcional)",
+  "noa::mr.labels.create.submit": "Crear etiqueta",
+  "noa::mr.labels.create.creating": "Creando…",
+  "noa::mr.labels.loadError": "No se pudieron cargar las etiquetas.",
+
   // ── change sets and the file viewer ──────────────────────────────
   "noa::mr.changes.summary": "Archivos modificados: {count}",
   "noa::mr.changes.source.headTip": "Comparación de la punta de la rama con su base",

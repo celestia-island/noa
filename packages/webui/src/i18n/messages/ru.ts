@@ -218,6 +218,21 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "{count} одобрение(я) относятся к старому head",
   "noa::mr.review.overviewChip": "Ревью: одобрений {approvals} из {required}",
 
+  // ── labels (slice 4a) ──
+  "noa::mr.labels.title": "Метки",
+  "noa::mr.labels.edit": "Изменить",
+  "noa::mr.labels.editor.title": "Редактировать метки",
+  "noa::mr.labels.editor.empty": "Меток пока нет. Создайте одну ниже.",
+  "noa::mr.labels.editor.save": "Сохранить метки",
+  "noa::mr.labels.editor.saving": "Сохранение…",
+  "noa::mr.labels.create.name": "Название",
+  "noa::mr.labels.create.namePlaceholder": "например, bug",
+  "noa::mr.labels.create.color": "Цвет",
+  "noa::mr.labels.create.description": "Описание (необязательно)",
+  "noa::mr.labels.create.submit": "Создать метку",
+  "noa::mr.labels.create.creating": "Создание…",
+  "noa::mr.labels.loadError": "Не удалось загрузить метки.",
+
   // ── change sets and the file viewer ──────────────────────────────
   "noa::mr.changes.summary": "Изменено файлов: {count}",
   "noa::mr.changes.source.headTip": "Сравнение конца ветки с её базой",

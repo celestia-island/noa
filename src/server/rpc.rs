@@ -45,6 +45,11 @@
 //! | prs.reviews.list | -- | read |
 //! | prs.review.submit | -- | write |
 //! | prs.review.summary | -- | read |
+//! | labels.list | -- | read |
+//! | labels.create | -- | write |
+//! | labels.delete | -- | write |
+//! | prs.labels.list | -- | read |
+//! | prs.labels.set | -- | write |
 //!
 //! Deliberately NOT exposed: github.token (it mints a live GitHub
 //! credential; that blast radius stays on the HTTP lane) and admin.export
@@ -87,6 +92,20 @@
 //! while a `changes_requested` keeps its veto across heads until its
 //! requester re-reviews. A missing head workspace or snapshot is the typed
 //! 404 the merge path answers.
+//!
+//! Five label rows have no REST twin either: the label CATALOG (`labels.*`)
+//! and the labels attached to one request (`prs.labels.*`). The catalog is
+//! global: a name is 1..=32 characters matching `^[a-z0-9][a-z0-9-]*$`,
+//! stored lowercased so uniqueness is case-insensitive; the colour is
+//! `#rrggbb` and the description optional. `labels.list` and
+//! `prs.labels.list` are reads; `labels.create`, `labels.delete` and
+//! `prs.labels.set` are writes (operator or admin). `prs.labels.set`
+//! replaces the request's WHOLE set in one write transaction and refuses any
+//! name the catalog does not hold (INVALID_PARAMS naming the unknown ones,
+//! nothing written); `labels.delete` cascades to every attachment in the same
+//! transaction, so no request is left wearing a label the catalog has
+//! forgotten. An unknown request is the typed 404 on both `prs.labels.*`
+//! methods; an unknown catalog label on `labels.delete` is the typed 404 too.
 //!
 //! Two further read rows have no REST twin either: `repos.refs.list` derives
 //! a repo's branches and tags from the shared RefStore -- branches are
@@ -138,7 +157,9 @@ use plana_rpc_server::{
 use super::{
     constant_time_eq, github_broker,
     handlers::{self, AppState, PaginationParams},
-    health, mirror,
+    health,
+    label_store::{self, LabelRecord},
+    mirror,
     policy::{unreadable_reason, PolicyRead},
     pr_handlers::{self, CreatePrBody, ListPrsParams, MergePrBody},
     pr_store::PrRecord,
@@ -212,7 +233,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 30] = [
+pub const METHOD_TABLE: [(&str, Capability); 35] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -249,6 +270,14 @@ pub const METHOD_TABLE: [(&str, Capability); 30] = [
     ("prs.reviews.list", Capability::Read),
     ("prs.review.submit", Capability::Write),
     ("prs.review.summary", Capability::Read),
+    // The label group (slice 4a): the global catalog and each request's
+    // attachments. Listing either is read; creating/deleting a catalog label
+    // and replacing a request's set are writes.
+    ("labels.list", Capability::Read),
+    ("labels.create", Capability::Write),
+    ("labels.delete", Capability::Write),
+    ("prs.labels.list", Capability::Read),
+    ("prs.labels.set", Capability::Write),
 ];
 
 /// The capability a method requires. TOTAL by construction: an unknown name
@@ -704,6 +733,57 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                 }
             }
         })
+        // --- labels: the catalog and the request's attachments ---
+        .method_ctx("labels.list", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    no_params(&ctx.params)?;
+                    labels_list(&state).await
+                }
+            }
+        })
+        .method_ctx("labels.create", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: LabelCreateParams = parse_params(ctx.params)?;
+                    label_create(&state, params).await
+                }
+            }
+        })
+        .method_ctx("labels.delete", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: LabelDeleteParams = parse_params(ctx.params)?;
+                    label_delete(&state, params).await
+                }
+            }
+        })
+        .method_ctx("prs.labels.list", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: PrNumberParams = parse_params(ctx.params)?;
+                    pr_labels_list(&state, params).await
+                }
+            }
+        })
+        .method_ctx("prs.labels.set", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: PrLabelsSetParams = parse_params(ctx.params)?;
+                    pr_labels_set(&state, params).await
+                }
+            }
+        })
         .method_ctx("runs.list", {
             let state = state.clone();
             move |ctx: RpcRequestCtx| {
@@ -1091,6 +1171,82 @@ pub struct ReviewSummary {
     pub can_merge: bool,
     /// Human-readable reasons the merge is blocked (empty = none).
     pub blocking: Vec<String>,
+}
+
+/// labels.list and prs.labels.list result: the catalog, or one request's
+/// labels, sorted by name.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/labels_list_result.ts"
+)]
+pub struct LabelsListResult {
+    /// Every label, sorted by name.
+    pub labels: Vec<LabelRecord>,
+}
+
+/// labels.create params: the new catalog label.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/label_create_params.ts"
+)]
+pub struct LabelCreateParams {
+    /// 1..=32 characters matching `^[a-z0-9][a-z0-9-]*$`; stored lowercased.
+    pub name: String,
+    /// `#rrggbb` hex colour.
+    pub color: String,
+    /// Optional description (trimmed; blank means absent).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub description: Option<String>,
+}
+
+/// labels.delete params: the catalog label to delete.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/label_delete_params.ts"
+)]
+pub struct LabelDeleteParams {
+    /// Label name (matched case-insensitively).
+    pub name: String,
+}
+
+/// labels.delete result.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/label_delete_result.ts"
+)]
+pub struct LabelDeleteResult {
+    /// Whether a catalog label by that name existed.
+    pub deleted: bool,
+}
+
+/// prs.labels.set params: the request plus its new complete label set.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_labels_set_params.ts"
+)]
+pub struct PrLabelsSetParams {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// The new complete set of label names; every one must exist in the catalog.
+    pub labels: Vec<String>,
+}
+
+/// prs.labels.set result: the request's labels after the replacement.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_labels_set_result.ts"
+)]
+pub struct PrLabelsSetResult {
+    /// The stored labels, sorted by name.
+    pub labels: Vec<LabelRecord>,
 }
 
 /// One entry of `tree.list`, with its full path from the tree root.
@@ -2827,6 +2983,88 @@ async fn merge_rules(state: &AppState, record: &PrRecord) -> Result<PolicyRead, 
             }
         })?;
     Ok(policy)
+}
+
+// --- labels: the catalog and the request's attachments ---------------------
+//
+// Like the review group, these have no REST handler to replay: they read and
+// write the label store directly under the same conventions (ONE named params
+// object in, a [wire_result]-typed struct out, a typed 404 for an unknown
+// ticket). A refusal the store states itself (a duplicate name, a bad name or
+// colour, an unknown label in a set) is INVALID_PARAMS carrying the store's
+// own message; a storage fault stays the constant internal error.
+
+/// Map a label-store failure: a stated refusal is the caller's INVALID_PARAMS
+/// with the store's message; anything else is the server's internal error.
+fn label_store_error(context: &str, error: anyhow::Error) -> JsonRpcError {
+    match label_store::refusal_message(&error) {
+        Some(message) => JsonRpcError::invalid_params(&message),
+        None => internal_error(context, error),
+    }
+}
+
+/// `labels.list`: the whole catalog, sorted by name.
+async fn labels_list(state: &AppState) -> Result<Value, JsonRpcError> {
+    let labels = state
+        .label_store
+        .list()
+        .await
+        .map_err(|error| internal_error("labels.list read", error))?;
+    wire_result(&LabelsListResult { labels }, "labels.list")
+}
+
+/// `labels.create`: add one catalog label; a bad name or colour, or a
+/// duplicate name (case-insensitive), is INVALID_PARAMS carrying the store's
+/// message and writes nothing.
+async fn label_create(state: &AppState, params: LabelCreateParams) -> Result<Value, JsonRpcError> {
+    let label = state
+        .label_store
+        .create(&params.name, &params.color, params.description.as_deref())
+        .await
+        .map_err(|error| label_store_error("labels.create write", error))?;
+    wire_result(&label, "labels.create")
+}
+
+/// `labels.delete`: delete one catalog label and cascade every attachment in
+/// the same write transaction; an unknown name is the typed 404.
+async fn label_delete(state: &AppState, params: LabelDeleteParams) -> Result<Value, JsonRpcError> {
+    let deleted = state
+        .label_store
+        .delete(&params.name)
+        .await
+        .map_err(|error| internal_error("labels.delete write", error))?;
+    if !deleted {
+        return Err(not_found_error(format!(
+            "label '{}' not found",
+            params.name
+        )));
+    }
+    wire_result(&LabelDeleteResult { deleted }, "labels.delete")
+}
+
+/// `prs.labels.list`: the labels attached to one request, sorted by name; an
+/// unknown request is the typed 404.
+async fn pr_labels_list(state: &AppState, params: PrNumberParams) -> Result<Value, JsonRpcError> {
+    review_target(state, params.number).await?;
+    let labels = state
+        .label_store
+        .labels_of(params.number)
+        .await
+        .map_err(|error| internal_error("prs.labels.list read", error))?;
+    wire_result(&LabelsListResult { labels }, "prs.labels.list")
+}
+
+/// `prs.labels.set`: replace the request's WHOLE label set in one write
+/// transaction. An unknown request is the typed 404; an unknown label name is
+/// INVALID_PARAMS naming it, and the existing set stands untouched.
+async fn pr_labels_set(state: &AppState, params: PrLabelsSetParams) -> Result<Value, JsonRpcError> {
+    review_target(state, params.number).await?;
+    let labels = state
+        .label_store
+        .set_labels(params.number, &params.labels)
+        .await
+        .map_err(|error| label_store_error("prs.labels.set write", error))?;
+    wire_result(&PrLabelsSetResult { labels }, "prs.labels.set")
 }
 
 #[cfg(test)]
@@ -4615,6 +4853,7 @@ mod tests {
             ("prs.comments.list", json!({ "number": 999 })),
             ("prs.reviews.list", json!({ "number": 999 })),
             ("prs.review.summary", json!({ "number": 999 })),
+            ("prs.labels.list", json!({ "number": 999 })),
             ("repos.refs.list", json!({ "repo": "missing-repo" })),
             ("repos.commits", json!({ "repo": "missing-repo" })),
         ];
@@ -4731,6 +4970,8 @@ mod tests {
             "prs.comments.list",
             "prs.reviews.list",
             "prs.review.summary",
+            "labels.list",
+            "prs.labels.list",
             "repos.refs.list",
             "repos.commits",
         ] {
@@ -4738,7 +4979,13 @@ mod tests {
         }
         // The review lane: reading the model is part of the read surface;
         // posting a comment or a verdict is a write (operator or admin).
-        for method in ["prs.comments.create", "prs.review.submit"] {
+        for method in [
+            "prs.comments.create",
+            "prs.review.submit",
+            "labels.create",
+            "labels.delete",
+            "prs.labels.set",
+        ] {
             assert_eq!(required_capability(method), Capability::Write, "{method}");
         }
     }
@@ -4853,6 +5100,11 @@ mod tests {
             "prs.reviews.list",
             "prs.review.submit",
             "prs.review.summary",
+            "labels.list",
+            "labels.create",
+            "labels.delete",
+            "prs.labels.list",
+            "prs.labels.set",
             "repos.refs.list",
             "repos.commits",
         ];
@@ -6245,6 +6497,311 @@ mod tests {
                 "limit {limit}: {body}"
             );
             assert!(body.get("result").is_none(), "limit {limit}: {body}");
+        }
+    }
+
+    // --- labels: the catalog and the request's attachments ---
+
+    /// The catalog labels plus one open PR for the label lane.
+    async fn seed_labels(state: &AppState) -> u64 {
+        state
+            .label_store
+            .create("bug", "#dc2626", Some("something is broken"))
+            .await
+            .unwrap();
+        state
+            .label_store
+            .create("docs", "#059669", None)
+            .await
+            .unwrap();
+        seed_reviewable_pr(state).await
+    }
+
+    /// A reader reads both list methods and the guard refuses all three
+    /// writes (-32005) before any handler; an operator writes: create the
+    /// catalog row, replace the request's set, list it back, and deleting the
+    /// catalog row cascades the attachment away in the same transaction.
+    #[tokio::test]
+    async fn a_reader_reads_labels_and_the_guard_refuses_the_writes() {
+        let (_tmp, app, reader, operator, state) = fixture_with_operator().await;
+        let number = seed_labels(&state).await;
+
+        // Both list methods answer a reader.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("labels.list", json!({})),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let names: Vec<&str> = body["result"]["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|label| label["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["bug", "docs"], "{body}");
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.labels.list", json!({ "number": number })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["result"]["labels"].as_array().unwrap().len(),
+            0,
+            "{body}"
+        );
+
+        // All three writes are refused by the guard: -32005, naming the
+        // capability, before the handler is reached.
+        for (method, params) in [
+            ("labels.create", json!({ "name": "x", "color": "#2563eb" })),
+            ("labels.delete", json!({ "name": "bug" })),
+            (
+                "prs.labels.set",
+                json!({ "number": number, "labels": ["bug"] }),
+            ),
+        ] {
+            let (status, body) = post(&app, RPC_PATH, call(method, params), Some(&reader)).await;
+            assert_eq!(status, StatusCode::OK, "{method}: {body}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::AUTH_ERROR,
+                "{method}: {body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("lacks 'write'"),
+                "{method}: {body}"
+            );
+        }
+        // Nothing a refused call asked to write landed.
+        let (_, body) = post(&app, RPC_PATH, call("labels.list", json!({})), Some(TOKEN)).await;
+        assert_eq!(body["result"]["labels"].as_array().unwrap().len(), 2);
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.labels.list", json!({ "number": number })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(body["result"]["labels"].as_array().unwrap().len(), 0);
+
+        // An operator writes: the name and colour are stored canonical.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "labels.create",
+                json!({ "name": "UI", "color": "#7C3AED", "description": "  frontend  " }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["name"], "ui", "{body}");
+        assert_eq!(body["result"]["color"], "#7c3aed", "{body}");
+        assert_eq!(body["result"]["description"], "frontend", "{body}");
+
+        // Setting replaces the whole set: duplicates collapse, sorted by name.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.labels.set",
+                json!({ "number": number, "labels": ["ui", "bug", "bug"] }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let names: Vec<&str> = body["result"]["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|label| label["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["bug", "ui"], "{body}");
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.labels.list", json!({ "number": number })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let names: Vec<&str> = body["result"]["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|label| label["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["bug", "ui"], "{body}");
+
+        // A second set replaces the first.
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.labels.set",
+                json!({ "number": number, "labels": ["docs"] }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(
+            body["result"]["labels"].as_array().unwrap().len(),
+            1,
+            "{body}"
+        );
+
+        // Deleting the catalog row cascades: the PR loses 'docs' in the same
+        // write transaction, and the name is matched case-insensitively.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("labels.delete", json!({ "name": "DOCS" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"], json!({ "deleted": true }), "{body}");
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.labels.list", json!({ "number": number })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(
+            body["result"]["labels"].as_array().unwrap().len(),
+            0,
+            "{body}"
+        );
+
+        // Deleting an unknown label is the typed 404, naming it.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("labels.delete", json!({ "name": "docs" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 404, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("docs"),
+            "{body}"
+        );
+    }
+
+    /// The lane's refusals: bad names and colours and duplicates are
+    /// INVALID_PARAMS carrying the store's message; setting an unknown label
+    /// names it and leaves the previous set standing; an unknown PR is the
+    /// typed 404 on both prs.labels.* methods.
+    #[tokio::test]
+    async fn label_writes_validate_params_and_refuse_unknown_names() {
+        let (_tmp, app, _reader, _operator, state) = fixture_with_operator().await;
+        let number = seed_labels(&state).await;
+
+        for (params, needle) in [
+            (
+                json!({ "name": "bad name", "color": "#2563eb" }),
+                "must match",
+            ),
+            (json!({ "name": "ok", "color": "blue" }), "#rrggbb"),
+            (
+                json!({ "name": "BUG", "color": "#2563eb" }),
+                "already exists",
+            ),
+        ] {
+            let (status, body) =
+                post(&app, RPC_PATH, call("labels.create", params), Some(TOKEN)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(needle),
+                "{body}"
+            );
+        }
+
+        // Set first, then a set with an unknown name: the unknown one is
+        // named, nothing is written, and the previous set stands.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.labels.set",
+                json!({ "number": number, "labels": ["bug"] }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.labels.set",
+                json!({ "number": number, "labels": ["docs", "nope"] }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("'nope'"),
+            "{body}"
+        );
+        assert!(body.get("result").is_none(), "{body}");
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.labels.list", json!({ "number": number })),
+            Some(TOKEN),
+        )
+        .await;
+        let names: Vec<&str> = body["result"]["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|label| label["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["bug"], "{body}");
+
+        // Unknown PR: both prs.labels.* methods are the typed 404.
+        for (method, params) in [
+            ("prs.labels.list", json!({ "number": 999 })),
+            ("prs.labels.set", json!({ "number": 999, "labels": [] })),
+        ] {
+            let (status, body) = post(&app, RPC_PATH, call(method, params), Some(TOKEN)).await;
+            assert_eq!(status, StatusCode::OK, "{method}: {body}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{method}: {body}"
+            );
+            assert_eq!(
+                body["error"]["data"]["http_status"], 404,
+                "{method}: {body}"
+            );
         }
     }
 

@@ -1,6 +1,7 @@
 pub mod backup;
 pub mod git_http;
 mod handlers;
+pub mod label_store;
 pub mod mirror;
 pub mod mirror_github;
 pub mod mirror_store;

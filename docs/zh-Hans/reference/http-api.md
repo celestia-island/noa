@@ -96,7 +96,8 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 见下表「对应 REST」列）；另有仓库引用的两个
 只读派生（`repos.refs.list` / `repos.commits`，无 REST 对等端点）与七个只读的浏览/比较端点
 （其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余五个没有）直接读存储，见下文解析规则；
-最后五个是 PR 评审模型（评论、审批与合并闸摘要），同样没有 REST 对等端点，其写方法以**连接身份**为作者。
+最后五个是 PR 评审模型（评论、审批与合并闸摘要），同样没有 REST 对等端点，其写方法以**连接身份**为作者；
+再后面五个是标签（目录与 PR 归属），同样只在 RPC 车道。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
 （浏览器 WebSocket 唯一可用的承载）。bootstrap token 与用户 token 走同一条判定（常量时间），
@@ -139,9 +140,14 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `prs.reviews.list` | — | read |
 | `prs.review.submit` | — | write |
 | `prs.review.summary` | —（合并闸的只读投影） | read |
+| `labels.list` | — | read |
+| `labels.create` | — | write |
+| `labels.delete` | — | write |
+| `prs.labels.list` | — | read |
+| `prs.labels.set` | — | write |
 
 参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那十六个方法的结果就是对应 REST 响应的 JSON 体
-（例如 `repos.list` 返回 `{"repos": [...]}`）；其余十四个方法（仓库引用两个、浏览/比较七个、评审五个）的形状见下。
+（例如 `repos.list` 返回 `{"repos": [...]}`）；其余十九个方法（仓库引用两个、浏览/比较七个、评审五个、标签五个）的形状见下。
 
 浏览/比较七个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`、`diff.file`
 在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
@@ -237,6 +243,23 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   "head has moved: N approval(s) are for an older head"，以及 base 策略读不出来时的 "base policy is unreadable: …"），
   空 = 该闸放行。**base 策略读不出来时 `required` 为 `null`、`can_merge` 为 `false`**（与合并的 422
   同源、fail closed）；base 或 head 工作区/快照缺失 → 404（summary 与 submit 都读当前 head）。
+标签五个同样只在 RPC 车道，直接读写标签存储（两张 redb 表：`labels` 目录，键为小写名称；
+`pr_labels` 归属，键 `(pr, name)`、值为空）。目录是全局的：`LabelRecord = { name, color, description? }`，
+名称先 trim 再转小写并校验 `^[a-z0-9][a-z0-9-]{0,31}$`（1–32 字符），所以唯一性**大小写不敏感**
+（`Bug` 与 `bug` 是同一个标签）；`color` 必须是 `#rrggbb`（按小写十六进制存储），`description` 可选
+（去首尾空白，空串视为缺省）。未知 PR 一律 404（`-32602` 带 `data.http_status = 404`）：
+
+- `labels.list {}`：返回 `{ labels: LabelRecord[] }`，按名称升序（read）。
+- `labels.create { name, color, description? }`（write）：新建目录标签并返回 `LabelRecord`；名称/颜色不合法
+  或重名（大小写不敏感）→ `-32602`，消息给出原因，不写入任何东西。
+- `labels.delete { name }`（write）：删除目录行并**级联**删除每条引用它的 `pr_labels` 行——与目录删除在
+  **同一个写事务**里，所以不会留下穿着目录已不认识的标签的 PR；返回 `{ deleted: bool }`
+  （目录里没有该名称 → 404；名称按大小写不敏感匹配）。
+- `prs.labels.list { number }`：返回 `{ labels: LabelRecord[] }`，按名称升序；目录行已不在的归属行被
+  **跳过**，不凭空造记录。
+- `prs.labels.set { number, labels: string[] }`（write）：**整体替换**该 PR 的标签集合（一个写事务内先删旧行
+  再插新行）；输入去重并按名称排序；每个名称都必须存在于目录，否则 `-32602` 并点名未知名称（一个都不写，
+  原集合保持不动）；返回 `{ labels: LabelRecord[] }`（存储后的集合，按名称排序）。
 `#[derive(TS)]` 在 `cargo test` 时导出到 `packages/webui/src/bindings/`（每类型一个文件），
 测试还会核对 bindings 目录里的文件与 `#[ts(export_to)]` 声明**完全一致**（无缺、无孤儿）。
 改了 Rust 结构而不提交生成的 TS，CI 会红。
