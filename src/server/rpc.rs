@@ -45,6 +45,7 @@
 //! | prs.reviews.list | -- | read |
 //! | prs.review.submit | -- | write |
 //! | prs.review.summary | -- | read |
+//! | prs.mergeStatus | -- | read |
 //! | labels.list | -- | read |
 //! | labels.create | -- | write |
 //! | labels.delete | -- | write |
@@ -112,6 +113,24 @@
 //! while a `changes_requested` keeps its veto across heads until its
 //! requester re-reviews. A missing head workspace or snapshot is the typed
 //! 404 the merge path answers.
+//!
+//! One read row previews the merge gate itself (slice 5b): `prs.mergeStatus {
+//! number }` answers `{ mergeable, checks, conflicts, blocking }` from the
+//! SAME evaluation `prs.merge` enforces
+//! (`pr_handlers::evaluate_merge`), without writing a snapshot, advancing a
+//! workspace or touching the record. Each `MergeCheck` is `{ id, ok, detail }`;
+//! the stable ids are `state_open`, `workspaces`, `snapshots`,
+//! `policy_readable`, `verify_claim`, `approvals`, `conflicts` and
+//! `policy_preserved`, in that evaluation order and only the checks that
+//! apply (an unreadable base policy stops before the gates; a policy with no
+//! `[merge]` table reports `verify_claim` and `approvals` as ok with detail
+//! `no gate`, and omits `policy_preserved`; a conflict stops before
+//! `policy_preserved`). `mergeable` is every check ok; a malformed base
+//! policy, a conflict or a missing workspace is a reported check, NOT an error
+//! -- only an unknown PR (typed 404) or an unexpected store fault is an RPC
+//! error. `conflicts` lists the conflicting paths; `blocking` lists the
+//! human-readable reasons (the approvals check contributes the review gate's
+//! own `blocking` array verbatim, matching `prs.merge`'s 422).
 //!
 //! Six label rows have no REST twin either: the label CATALOG (`labels.*`),
 //! the labels attached to one request (`prs.labels.list` / `prs.labels.set`)
@@ -361,7 +380,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 55] = [
+pub const METHOD_TABLE: [(&str, Capability); 56] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -398,6 +417,9 @@ pub const METHOD_TABLE: [(&str, Capability); 55] = [
     ("prs.reviews.list", Capability::Read),
     ("prs.review.submit", Capability::Write),
     ("prs.review.summary", Capability::Read),
+    // The merge preview (slice 5b): the same gate `prs.merge` enforces,
+    // reported check by check without the writes. A read.
+    ("prs.mergeStatus", Capability::Read),
     // The label group (slice 4a): the global catalog and each request's
     // attachments. Listing either is read; creating/deleting a catalog label
     // and replacing a request's set are writes.
@@ -893,6 +915,16 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                 async move {
                     let params: PrNumberParams = parse_params(ctx.params)?;
                     review_summary_rpc(&state, params).await
+                }
+            }
+        })
+        .method_ctx("prs.mergeStatus", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: PrNumberParams = parse_params(ctx.params)?;
+                    merge_status_rpc(&state, params).await
                 }
             }
         })
@@ -1548,6 +1580,29 @@ pub struct ReviewSummary {
     /// Whether the review gate alone would let the merge through.
     pub can_merge: bool,
     /// Human-readable reasons the merge is blocked (empty = none).
+    pub blocking: Vec<String>,
+}
+
+/// prs.mergeStatus result: the merge gate previewed without writing -- the
+/// same evaluation `prs.merge` enforces, reported as check lines.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/merge_status_result.ts"
+)]
+pub struct MergeStatusResult {
+    /// Whether every applicable check passed (`checks.iter().all(|c| c.ok)`).
+    pub mergeable: bool,
+    /// The checks that apply to this request, in evaluation order: stable
+    /// ids `state_open`, `workspaces`, `snapshots`, `policy_readable`,
+    /// `verify_claim`, `approvals`, `conflicts`, `policy_preserved`.
+    pub checks: Vec<pr_handlers::MergeCheck>,
+    /// Paths that conflict in the three-way merge (empty unless the
+    /// `conflicts` check failed).
+    pub conflicts: Vec<String>,
+    /// Human-readable reasons the merge is blocked (empty = mergeable). The
+    /// approvals check contributes the review gate's own reasons verbatim --
+    /// the same array `prs.merge`'s 422 carries.
     pub blocking: Vec<String>,
 }
 
@@ -3795,6 +3850,36 @@ async fn review_summary_rpc(
         },
         "prs.review.summary",
     )
+}
+
+/// `prs.mergeStatus`: the merge gate previewed -- the SAME evaluation
+/// `prs.merge` enforces, with every applicable check reported instead of a
+/// refusal status. An unknown PR is the typed 404; a gate refusal is a
+/// successful result with `mergeable: false` and the failed checks (a
+/// malformed base policy, a conflict or a missing workspace is a check, not
+/// an error); only an unexpected store fault is an RPC error.
+async fn merge_status_rpc(state: &AppState, params: PrNumberParams) -> Result<Value, JsonRpcError> {
+    let record = review_target(state, params.number).await?;
+    let status = match pr_handlers::evaluate_merge(state, &record).await {
+        Ok(evaluation) => merge_status_result(evaluation.report),
+        Err(error) => match error.into_report() {
+            Ok(report) => merge_status_result(report),
+            Err(error) => return Err(internal_error("prs.mergeStatus evaluate", error)),
+        },
+    };
+    wire_result(&status, "prs.mergeStatus")
+}
+
+/// Project a merge report onto the wire result: `mergeable` is every check
+/// ok, and the conflicts / blocking arrays ride beside the check lines.
+fn merge_status_result(report: pr_handlers::MergeReport) -> MergeStatusResult {
+    let mergeable = report.checks.iter().all(|check| check.ok);
+    MergeStatusResult {
+        mergeable,
+        checks: report.checks,
+        conflicts: report.conflicts,
+        blocking: report.blocking,
+    }
 }
 
 /// The head workspace tip's tree hash -- the identity a verdict is stamped
@@ -6572,7 +6657,7 @@ mod tests {
         assert_eq!(split_path("src/"), ("src", ""));
     }
 
-    /// All seven browse methods, the two repo-ref reads and the three review
+    /// All seven browse methods, the two repo-ref reads and the four review
     /// reads are Read: a reader token reaches the handler (the fixture ids
     /// are absent on purpose, so the answer must be the handler's typed
     /// 404/result, never the guard's AUTH_ERROR).
@@ -6597,6 +6682,7 @@ mod tests {
             ("prs.comments.list", json!({ "number": 999 })),
             ("prs.reviews.list", json!({ "number": 999 })),
             ("prs.review.summary", json!({ "number": 999 })),
+            ("prs.mergeStatus", json!({ "number": 999 })),
             ("prs.labels.list", json!({ "number": 999 })),
             ("repos.refs.list", json!({ "repo": "missing-repo" })),
             ("repos.commits", json!({ "repo": "missing-repo" })),
@@ -6714,6 +6800,7 @@ mod tests {
             "prs.comments.list",
             "prs.reviews.list",
             "prs.review.summary",
+            "prs.mergeStatus",
             "labels.list",
             "prs.labels.list",
             "prs.labels.bulk",
@@ -6864,6 +6951,7 @@ mod tests {
             "prs.reviews.list",
             "prs.review.submit",
             "prs.review.summary",
+            "prs.mergeStatus",
             "labels.list",
             "labels.create",
             "labels.delete",
@@ -7096,7 +7184,7 @@ mod tests {
         assert_eq!(summary["can_merge"], true, "required 0 is no gate");
     }
 
-    /// An unknown ticket is a typed 404 on all five; the body and verdict
+    /// An unknown ticket is a typed 404 on all six; the body and verdict
     /// are validated at the lane (empty, over the cap, a verdict it cannot
     /// name) and nothing invalid is ever stored.
     #[tokio::test]
@@ -7113,6 +7201,7 @@ mod tests {
                 json!({ "number": 999, "verdict": "approved" }),
             ),
             ("prs.review.summary", json!({ "number": 999 })),
+            ("prs.mergeStatus", json!({ "number": 999 })),
         ] {
             let (status, body) = post(&app, RPC_PATH, call(method, params), Some(TOKEN)).await;
             assert_eq!(status, StatusCode::OK, "{method}: {body}");
@@ -7760,6 +7849,422 @@ mod tests {
                     .contains("head snapshot 'noa_missing_head'"),
                 "{method}: {body}"
             );
+        }
+    }
+
+    // --- merge status: the merge gate previewed (slice 5b) ---
+
+    async fn read_merge_status(app: &Router, token: &str, number: u64) -> JsonValue {
+        let (status, body) = post(
+            app,
+            RPC_PATH,
+            call("prs.mergeStatus", json!({ "number": number })),
+            Some(token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["result"].clone()
+    }
+
+    fn check_entry<'a>(result: &'a JsonValue, id: &str) -> &'a JsonValue {
+        result["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("missing check '{id}': {result}"))
+    }
+
+    fn check_ids(result: &JsonValue) -> Vec<&str> {
+        result["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect()
+    }
+
+    async fn head_tree_hash(state: &AppState, workspace: &str) -> String {
+        let ws = state
+            .workspace_manager()
+            .unwrap()
+            .get(workspace)
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .snapshot_store()
+            .unwrap()
+            .get(&ws.head)
+            .await
+            .unwrap()
+            .tree_hash
+    }
+
+    /// One open PR over a BASE tree carrying `base_policy` and a HEAD tree
+    /// carrying `head_policy` (None = the same policy blob, Some("") =
+    /// deleted on the head, Some(text) = replaced).
+    async fn seed_policy_pr(state: &AppState, base_policy: &str, head_policy: Option<&str>) -> u64 {
+        let base_blob = put_blob(state, base_policy.as_bytes().to_vec()).await;
+        let base_tree = put_tree(
+            state,
+            vec![
+                blob_entry("a.txt", "111"),
+                blob_entry(".noa/policy.toml", &base_blob),
+            ],
+        )
+        .await;
+        let mut head_entries = vec![blob_entry("a.txt", "111")];
+        match head_policy {
+            None => head_entries.push(blob_entry(".noa/policy.toml", &base_blob)),
+            Some("") => {}
+            Some(text) => {
+                let blob = put_blob(state, text.as_bytes().to_vec()).await;
+                head_entries.push(blob_entry(".noa/policy.toml", &blob));
+            }
+        }
+        let head_tree = put_tree(state, head_entries).await;
+        let base_snap = put_snapshot(state, &base_tree, "master", 1000).await;
+        let head_snap = put_snapshot(state, &head_tree, "feat-x", 2000).await;
+        put_workspace(state, "master", &base_snap).await;
+        put_workspace(state, "feat-x", &head_snap).await;
+        put_pr(state, &base_snap.0, "feat-x", "open", None).await
+    }
+
+    async fn approve_head(state: &AppState, number: u64, reviewer: &str) {
+        let head = head_tree_hash(state, "feat-x").await;
+        state
+            .review_store
+            .set_review(number, reviewer, ReviewVerdict::Approved, &head, 1)
+            .await
+            .unwrap();
+    }
+
+    /// Ready PR -- approvals met, no verify claim required, clean merge:
+    /// every applicable check is ok and the result is mergeable. A reader
+    /// gets the same preview; the preview writes nothing.
+    #[tokio::test]
+    async fn merge_status_reports_a_ready_merge_with_every_check_ok() {
+        let (_tmp, app, reader, state) = fixture().await;
+        let number = seed_policy_pr(&state, "[merge]\nrequired_approvals = 1\n", None).await;
+        approve_head(&state, number, "bob").await;
+
+        let status = read_merge_status(&app, TOKEN, number).await;
+        assert_eq!(status["mergeable"], true, "{status}");
+        assert_eq!(status["conflicts"], json!([]));
+        assert_eq!(status["blocking"], json!([]));
+        assert_eq!(
+            check_ids(&status),
+            [
+                "state_open",
+                "workspaces",
+                "snapshots",
+                "policy_readable",
+                "verify_claim",
+                "approvals",
+                "conflicts",
+                "policy_preserved",
+            ]
+        );
+        for check in status["checks"].as_array().unwrap() {
+            assert_eq!(check["ok"], true, "{check}");
+        }
+        assert_eq!(check_entry(&status, "verify_claim")["detail"], "no gate");
+        assert_eq!(
+            check_entry(&status, "approvals")["detail"],
+            "1 of 1 approvals, 0 change requests"
+        );
+        // Still open: evaluating the gate does not merge or advance anything.
+        let record = state.pr_store.get(number).await.unwrap().unwrap();
+        assert_eq!(record.state, "open");
+        assert!(record.merge_snapshot.is_none());
+        // A reader previews the same gate.
+        let reader_status = read_merge_status(&app, &reader, number).await;
+        assert_eq!(reader_status, status);
+    }
+
+    /// Conflicts: mergeable false, the colliding path in `conflicts`, the
+    /// `conflicts` check false -- and the merge lane still answers the same
+    /// 409 shape with those paths.
+    #[tokio::test]
+    async fn merge_status_reports_a_conflict_and_merge_still_answers_409() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let base_tree = put_tree(&state, vec![blob_entry("a.txt", "111")]).await;
+        let base_snap = put_snapshot(&state, &base_tree, "master", 1000).await;
+        let number = put_pr(&state, &base_snap.0, "feat-x", "open", None).await;
+        let ours_tree = put_tree(&state, vec![blob_entry("a.txt", "333")]).await;
+        let theirs_tree = put_tree(&state, vec![blob_entry("a.txt", "444")]).await;
+        let ours = put_snapshot(&state, &ours_tree, "master", 2000).await;
+        let theirs = put_snapshot(&state, &theirs_tree, "feat-x", 2000).await;
+        put_workspace(&state, "master", &ours).await;
+        put_workspace(&state, "feat-x", &theirs).await;
+
+        let status = read_merge_status(&app, TOKEN, number).await;
+        assert_eq!(status["mergeable"], false, "{status}");
+        assert_eq!(status["conflicts"], json!(["a.txt"]), "{status}");
+        assert_eq!(
+            check_ids(&status),
+            [
+                "state_open",
+                "workspaces",
+                "snapshots",
+                "policy_readable",
+                "verify_claim",
+                "approvals",
+                "conflicts",
+            ]
+        );
+        // No [merge] table: both gates report "no gate" and the
+        // policy-preservation check does not apply.
+        assert_eq!(check_entry(&status, "verify_claim")["detail"], "no gate");
+        assert_eq!(check_entry(&status, "approvals")["detail"], "no gate");
+        let conflicts = check_entry(&status, "conflicts");
+        assert_eq!(conflicts["ok"], false, "{status}");
+        assert_eq!(conflicts["detail"], "merge conflict in PR #1");
+        assert_eq!(status["blocking"], json!(["merge conflict in PR #1"]));
+
+        let (http, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.merge", json!({ "number": number, "squash": true })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(http, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 409, "{body}");
+        assert_eq!(
+            body["error"]["data"]["conflicts"],
+            json!(["a.txt"]),
+            "{body}"
+        );
+        assert_eq!(body["error"]["message"], "merge conflict in PR #1");
+        assert_eq!(
+            state.pr_store.get(number).await.unwrap().unwrap().state,
+            "open"
+        );
+    }
+
+    /// Unmet approvals: the approvals check carries the gate's blocking text
+    /// and the merge lane still answers 422 with the same `blocking` array.
+    #[tokio::test]
+    async fn merge_status_reports_unmet_approvals_and_merge_keeps_its_422_blocking() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let number = seed_policy_pr(&state, "[merge]\nrequired_approvals = 1\n", None).await;
+
+        let status = read_merge_status(&app, TOKEN, number).await;
+        assert_eq!(status["mergeable"], false, "{status}");
+        let approvals = check_entry(&status, "approvals");
+        assert_eq!(approvals["ok"], false, "{status}");
+        assert_eq!(approvals["detail"], "needs 1 more approval");
+        assert_eq!(status["blocking"], json!(["needs 1 more approval"]));
+        assert_eq!(status["conflicts"], json!([]));
+        assert_eq!(check_entry(&status, "policy_preserved")["ok"], true);
+
+        let (http, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.merge", json!({ "number": number, "squash": true })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(http, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 422, "{body}");
+        assert_eq!(
+            body["error"]["message"],
+            "merge blocked: needs 1 more approval (0 of 1 approvals, 0 change requests)"
+        );
+        assert_eq!(
+            body["error"]["data"]["blocking"],
+            json!(["needs 1 more approval"]),
+            "{body}"
+        );
+    }
+
+    /// The verify-claim gate: false and named while the claim is missing,
+    /// ok once a kind=verify run on the head tree identity exists.
+    #[tokio::test]
+    async fn merge_status_reports_the_verify_claim_gate() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let number = seed_policy_pr(&state, "[merge]\nrequire_verify_claim = true\n", None).await;
+        let head = head_tree_hash(&state, "feat-x").await;
+
+        let missing = read_merge_status(&app, TOKEN, number).await;
+        assert_eq!(missing["mergeable"], false, "{missing}");
+        let verify = check_entry(&missing, "verify_claim");
+        assert_eq!(verify["ok"], false, "{missing}");
+        let detail = verify["detail"].as_str().unwrap();
+        assert!(detail.contains("no verification claim"), "{detail}");
+        assert!(detail.contains(&head), "{detail}");
+        assert_eq!(missing["blocking"], json!([detail]));
+
+        let repo = state.pr_store.get(number).await.unwrap().unwrap().repo;
+        state
+            .run_registry
+            .record(RunRecord {
+                repo,
+                number: 0,
+                head_sha: head,
+                kind: "verify".to_string(),
+                status: "success".to_string(),
+                actor: "verify-bot".to_string(),
+                started_us: 1,
+                finished_us: Some(2),
+                log_ref: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        let claimed = read_merge_status(&app, TOKEN, number).await;
+        assert_eq!(claimed["mergeable"], true, "{claimed}");
+        assert_eq!(check_entry(&claimed, "verify_claim")["ok"], true);
+        assert_eq!(
+            check_entry(&claimed, "verify_claim")["detail"],
+            "verification claim present"
+        );
+    }
+
+    /// A malformed base policy is a failed `policy_readable` check, never an
+    /// error; the merge lane still answers the same 422 fail-closed.
+    #[tokio::test]
+    async fn merge_status_reports_a_malformed_base_policy_as_a_check() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let number = seed_policy_pr(&state, "[merge]\nrequired_approvals = \"one\"\n", None).await;
+
+        let status = read_merge_status(&app, TOKEN, number).await;
+        assert_eq!(status["mergeable"], false, "{status}");
+        assert_eq!(
+            check_ids(&status),
+            ["state_open", "workspaces", "snapshots", "policy_readable"]
+        );
+        let policy = check_entry(&status, "policy_readable");
+        assert_eq!(policy["ok"], false, "{status}");
+        let detail = policy["detail"].as_str().unwrap();
+        assert!(detail.starts_with("base policy is unreadable"), "{detail}");
+        assert!(detail.contains(".noa/policy.toml"), "{detail}");
+        assert_eq!(status["blocking"], json!([detail]));
+
+        let (http, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.merge", json!({ "number": number, "squash": true })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(http, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 422, "{body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("merge blocked: base policy is unreadable"),
+            "{message}"
+        );
+    }
+
+    /// A request no longer open reports `state_open` false and stops there.
+    #[tokio::test]
+    async fn merge_status_reports_a_closed_or_merged_request_as_not_open() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let tree = put_tree(&state, vec![blob_entry("a.txt", "111")]).await;
+        let snap = put_snapshot(&state, &tree, "master", 1000).await;
+        put_workspace(&state, "master", &snap).await;
+        put_workspace(&state, "feat-x", &snap).await;
+        for pr_state in ["closed", "merged"] {
+            let number = put_pr(&state, &snap.0, "feat-x", pr_state, None).await;
+            let status = read_merge_status(&app, TOKEN, number).await;
+            assert_eq!(status["mergeable"], false, "{pr_state}: {status}");
+            assert_eq!(check_ids(&status), ["state_open"], "{pr_state}: {status}");
+            let open = check_entry(&status, "state_open");
+            assert_eq!(open["ok"], false, "{pr_state}: {status}");
+            assert_eq!(
+                open["detail"],
+                format!("PR #{number} is not open (state: {pr_state})")
+            );
+        }
+    }
+
+    /// A clean merge that would land a weaker policy fails the
+    /// `policy_preserved` check; the merge lane still answers the same 422.
+    #[tokio::test]
+    async fn merge_status_reports_a_weakening_merge_on_the_policy_preserved_check() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let number = seed_policy_pr(
+            &state,
+            "[merge]\nrequired_approvals = 1\n",
+            Some("[merge]\nrequired_approvals = 0\n"),
+        )
+        .await;
+        approve_head(&state, number, "bob").await;
+
+        let status = read_merge_status(&app, TOKEN, number).await;
+        assert_eq!(status["mergeable"], false, "{status}");
+        assert_eq!(check_entry(&status, "approvals")["ok"], true, "{status}");
+        let preserved = check_entry(&status, "policy_preserved");
+        assert_eq!(preserved["ok"], false, "{status}");
+        assert_eq!(
+            preserved["detail"],
+            "this merge would weaken .noa/policy.toml (required_approvals 1 -> 0)"
+        );
+        assert_eq!(
+            status["blocking"],
+            json!(["this merge would weaken .noa/policy.toml (required_approvals 1 -> 0)"])
+        );
+
+        let (http, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.merge", json!({ "number": number, "squash": true })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(http, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 422, "{body}");
+        assert_eq!(
+            body["error"]["message"],
+            "merge blocked: this merge would weaken .noa/policy.toml (required_approvals 1 -> 0)"
+        );
+    }
+
+    /// A missing workspace is a failed `workspaces` check, not an error.
+    #[tokio::test]
+    async fn merge_status_reports_a_missing_workspace_as_a_check_not_an_error() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let tree = put_tree(&state, vec![blob_entry("a.txt", "111")]).await;
+        let snap = put_snapshot(&state, &tree, "master", 1000).await;
+        put_workspace(&state, "master", &snap).await;
+        let number = put_pr(&state, &snap.0, "feat-x", "open", None).await;
+
+        let (http, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.mergeStatus", json!({ "number": number })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(http, StatusCode::OK, "{body}");
+        assert!(body.get("error").is_none(), "{body}");
+        let status = body["result"].clone();
+        assert_eq!(status["mergeable"], false, "{status}");
+        assert_eq!(check_ids(&status), ["state_open", "workspaces"]);
+        let workspaces = check_entry(&status, "workspaces");
+        assert_eq!(workspaces["ok"], false);
+        assert_eq!(workspaces["detail"], "head workspace not found: feat-x");
+    }
+
+    /// An unknown request is the typed 404 on the merge-status read too.
+    #[tokio::test]
+    async fn merge_status_answers_the_typed_404_for_an_unknown_request() {
+        let (_tmp, app, reader) = service().await;
+        for token in [TOKEN, reader.as_str()] {
+            let (http, body) = post(
+                &app,
+                RPC_PATH,
+                call("prs.mergeStatus", json!({ "number": 999 })),
+                Some(token),
+            )
+            .await;
+            assert_eq!(http, StatusCode::OK, "{body}");
+            assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+            assert_eq!(body["error"]["data"]["http_status"], 404, "{body}");
         }
     }
 

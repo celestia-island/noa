@@ -39,6 +39,22 @@ const MR = {
 
 const SUMMARY = { approvals: 1, changes_requested: 0, stale: 0, required: 1, can_merge: true, blocking: [] };
 
+const MERGE_STATUS = {
+  mergeable: true,
+  checks: [
+    { id: "state_open", ok: true, detail: "open" },
+    { id: "workspaces", ok: true, detail: "base and head workspaces found" },
+    { id: "snapshots", ok: true, detail: "head, base and merge-base snapshots found" },
+    { id: "policy_readable", ok: true, detail: "policy readable" },
+    { id: "verify_claim", ok: true, detail: "no gate" },
+    { id: "approvals", ok: true, detail: "1 of 1 approvals, 0 change requests" },
+    { id: "conflicts", ok: true, detail: "no conflicts" },
+    { id: "policy_preserved", ok: true, detail: "no weakening" },
+  ],
+  conflicts: [],
+  blocking: [],
+};
+
 const V1: MilestoneRecord = { name: "v1", title: "Version 1", description: "first cut", due_us: 1_800_000_000_000_000, state: "open" };
 const V2: MilestoneRecord = { name: "v2", title: "Version 2", state: "open" };
 const OLD: MilestoneRecord = { name: "old", title: "Old release", state: "closed" };
@@ -96,6 +112,8 @@ function responder(shelf: Shelf): Responder {
         return { ...MR, ...(shelf.record.milestone ? { milestone: shelf.record.milestone } : {}) };
       case "prs.review.summary":
         return SUMMARY;
+      case "prs.mergeStatus":
+        return MERGE_STATUS;
       case "snapshots.list":
         return [];
       case "prs.comments.list":

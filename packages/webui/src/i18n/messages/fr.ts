@@ -220,6 +220,21 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "{count} approbation(s) portent sur un head plus ancien",
   "noa::mr.review.overviewChip": "Revue : {approvals} approbations sur {required}",
 
+  // ── merge checks (slice 5b) ──
+  "noa::mr.mergeStatus.title": "Vérifications de fusion",
+  "noa::mr.mergeStatus.mergeable": "Fusionnable",
+  "noa::mr.mergeStatus.blocked": "Bloquée",
+  "noa::mr.mergeStatus.conflicts": "Fichiers en conflit",
+  "noa::mr.mergeStatus.conflictHint": "Résolvez les conflits dans {files} avant de fusionner.",
+  "noa::mr.mergeStatus.check.state_open": "La demande est ouverte",
+  "noa::mr.mergeStatus.check.workspaces": "Espaces de travail",
+  "noa::mr.mergeStatus.check.snapshots": "Instantanés",
+  "noa::mr.mergeStatus.check.policy_readable": "Politique lisible",
+  "noa::mr.mergeStatus.check.verify_claim": "Attestation de vérification",
+  "noa::mr.mergeStatus.check.approvals": "Approbations",
+  "noa::mr.mergeStatus.check.conflicts": "Conflits de fusion",
+  "noa::mr.mergeStatus.check.policy_preserved": "Politique préservée",
+
   // ── labels (slice 4a) ──
   "noa::mr.labels.title": "Étiquettes",
   "noa::mr.labels.edit": "Modifier",

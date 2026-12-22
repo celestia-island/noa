@@ -220,6 +220,21 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "{count} موافقة تخص head أقدم",
   "noa::mr.review.overviewChip": "المراجعة: {approvals} من {required} موافقات",
 
+  // ── merge checks (slice 5b) ──
+  "noa::mr.mergeStatus.title": "فحوصات الدمج",
+  "noa::mr.mergeStatus.mergeable": "قابل للدمج",
+  "noa::mr.mergeStatus.blocked": "محظور",
+  "noa::mr.mergeStatus.conflicts": "الملفات المتعارضة",
+  "noa::mr.mergeStatus.conflictHint": "حل التعارضات في {files} قبل الدمج.",
+  "noa::mr.mergeStatus.check.state_open": "الطلب مفتوح",
+  "noa::mr.mergeStatus.check.workspaces": "مساحات العمل",
+  "noa::mr.mergeStatus.check.snapshots": "اللقطات",
+  "noa::mr.mergeStatus.check.policy_readable": "السياسة قابلة للقراءة",
+  "noa::mr.mergeStatus.check.verify_claim": "مطالبة التحقق",
+  "noa::mr.mergeStatus.check.approvals": "الموافقات",
+  "noa::mr.mergeStatus.check.conflicts": "تعارضات الدمج",
+  "noa::mr.mergeStatus.check.policy_preserved": "السياسة محفوظة",
+
   // ── labels (slice 4a) ──
   "noa::mr.labels.title": "التسميات",
   "noa::mr.labels.edit": "تعديل",

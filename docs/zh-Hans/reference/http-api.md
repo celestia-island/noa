@@ -143,6 +143,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `prs.reviews.list` | — | read |
 | `prs.review.submit` | — | write |
 | `prs.review.summary` | —（合并闸的只读投影） | read |
+| `prs.mergeStatus` | —（合并闸的只读预览） | read |
 | `labels.list` | — | read |
 | `labels.create` | — | write |
 | `labels.delete` | — | write |
@@ -170,7 +171,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `search.query` | — | read |
 
 参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那十六个方法的结果就是对应 REST 响应的 JSON 体
-（例如 `repos.list` 返回 `{"repos": [...]}`）；其余三十九个方法（仓库引用两个、浏览/比较七个、评审五个、标签六个、里程碑六个、人员四个、issue 八个、搜索一个）的形状见下。
+（例如 `repos.list` 返回 `{"repos": [...]}`）；其余四十个方法（仓库引用两个、浏览/比较七个、评审六个、标签六个、里程碑六个、人员四个、issue 八个、搜索一个）的形状见下。
 
 浏览/比较七个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`、`diff.file`
 在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
@@ -266,6 +267,18 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   "head has moved: N approval(s) are for an older head"，以及 base 策略读不出来时的 "base policy is unreadable: …"），
   空 = 该闸放行。**base 策略读不出来时 `required` 为 `null`、`can_merge` 为 `false`**（与合并的 422
   同源、fail closed）；base 或 head 工作区/快照缺失 → 404（summary 与 submit 都读当前 head）。
+- `prs.mergeStatus { number }`：**合并闸的只读预览**——与 `prs.merge` 执行**同一套判定**
+  （服务端共享同一个求值函数），但不创建合并快照、不推进工作区、不改 PR 记录。返回
+  `{ mergeable, checks, conflicts, blocking }`：`checks` 按求值顺序列出适用的检查，每项
+  `MergeCheck = { id, ok, detail }`，稳定 id 为 `state_open`、`workspaces`、`snapshots`、
+  `policy_readable`、`verify_claim`、`approvals`、`conflicts`、`policy_preserved`；`mergeable`
+  为所有检查均通过。**base 策略读不出来、合并冲突、工作区/快照缺失不是错误**，而是失败的检查项
+  （只有未知 PR → 404、意外的存储故障 → 内部错误）。base 策略没有 `[merge]` 表时 `verify_claim`
+  与 `approvals` 仍出现且 `ok: true`、`detail: "no gate"`，`policy_preserved` 仅在 base 策略声明了
+  `[merge]` 且合并无冲突时出现；策略不可读时止于 `policy_readable`（不列后续闸）。`conflicts`
+  是冲突路径列表（`conflicts` 检查的 `detail` 为 `merge conflict in PR #N`）；`blocking` 是合并
+  受阻的人类可读原因列表（审批闸失败时与 `prs.review.summary` 的 `blocking` 及 `prs.merge` 422
+  的 `blocking` 数组逐项一致，其余失败项各贡献自己的 `detail`）。
 标签六个同样只在 RPC 车道，直接读写标签存储（两张 redb 表：`labels` 目录，键为小写名称；
 `pr_labels` 归属，键 `(pr, name)`、值为空）。目录是全局的：`LabelRecord = { name, color, description? }`，
 名称先 trim 再转小写并校验 `^[a-z0-9][a-z0-9-]{0,31}$`（1–32 字符），所以唯一性**大小写不敏感**

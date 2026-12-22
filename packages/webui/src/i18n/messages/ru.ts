@@ -220,6 +220,21 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "{count} одобрение(я) относятся к старому head",
   "noa::mr.review.overviewChip": "Ревью: одобрений {approvals} из {required}",
 
+  // ── merge checks (slice 5b) ──
+  "noa::mr.mergeStatus.title": "Проверки слияния",
+  "noa::mr.mergeStatus.mergeable": "Можно слить",
+  "noa::mr.mergeStatus.blocked": "Заблокировано",
+  "noa::mr.mergeStatus.conflicts": "Конфликтующие файлы",
+  "noa::mr.mergeStatus.conflictHint": "Устраните конфликты в {files} перед слиянием.",
+  "noa::mr.mergeStatus.check.state_open": "Запрос открыт",
+  "noa::mr.mergeStatus.check.workspaces": "Рабочие пространства",
+  "noa::mr.mergeStatus.check.snapshots": "Снимки",
+  "noa::mr.mergeStatus.check.policy_readable": "Политика читаема",
+  "noa::mr.mergeStatus.check.verify_claim": "Отметка о проверке",
+  "noa::mr.mergeStatus.check.approvals": "Одобрения",
+  "noa::mr.mergeStatus.check.conflicts": "Конфликты слияния",
+  "noa::mr.mergeStatus.check.policy_preserved": "Политика сохранена",
+
   // ── labels (slice 4a) ──
   "noa::mr.labels.title": "Метки",
   "noa::mr.labels.edit": "Изменить",

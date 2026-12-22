@@ -47,6 +47,7 @@ import type {
   MilestoneDeleteParams,
   MeResult,
   MergePrParams,
+  MergeStatusResult,
   MilestoneDeleteResult,
   MilestoneRecord,
   MilestoneUpdateParams,
@@ -178,6 +179,9 @@ export interface NoaGateway {
   /** The review gate as the server states it (`prs.review.summary`): the
    *  counts, the policy's requirement and the reasons a merge is blocked. */
   reviewSummary(number: number): Promise<ReviewSummary>;
+  /** The merge gate previewed (`prs.mergeStatus`): the same checks
+   *  `prs.merge` enforces, reported without writing anything. */
+  getMergeStatus(number: number): Promise<MergeStatusResult>;
   /** The label catalog (`labels.list`), sorted by name. */
   listLabels(): Promise<LabelRecord[]>;
   /** Add one catalog label (`labels.create`); the name is canonicalised
@@ -659,6 +663,8 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
     submitReview: (number, verdict) =>
       invoke<PrReview>("prs.review.submit", { number, verdict } satisfies PrReviewSubmitParams),
     reviewSummary: (number) => invoke<ReviewSummary>("prs.review.summary", { number } satisfies PrNumberParams),
+    getMergeStatus: (number) =>
+      invoke<MergeStatusResult>("prs.mergeStatus", { number } satisfies PrNumberParams),
     listLabels: async () => {
       const result = await invoke<LabelsListResult>("labels.list", {});
       return result?.labels ?? [];

@@ -198,6 +198,8 @@ function discussionResponder(
         return { reviews };
       case "prs.review.summary":
         return summary;
+      case "prs.mergeStatus":
+        return READY_MERGE_STATUS;
       default:
         return [];
     }
@@ -206,6 +208,21 @@ function discussionResponder(
 
 const OPEN_GATE: ReviewSummary = { approvals: 1, changes_requested: 0, stale: 0, required: 1, can_merge: true, blocking: [] };
 
+const READY_MERGE_STATUS = {
+  mergeable: true,
+  checks: [
+    { id: "state_open", ok: true, detail: "open" },
+    { id: "workspaces", ok: true, detail: "base and head workspaces found" },
+    { id: "snapshots", ok: true, detail: "head, base and merge-base snapshots found" },
+    { id: "policy_readable", ok: true, detail: "policy readable" },
+    { id: "verify_claim", ok: true, detail: "no gate" },
+    { id: "approvals", ok: true, detail: "1 of 1 approvals, 0 change requests" },
+    { id: "conflicts", ok: true, detail: "no conflicts" },
+    { id: "policy_preserved", ok: true, detail: "no weakening" },
+  ],
+  conflicts: [],
+  blocking: [],
+};
 const mrResponder = (source = "head-tip"): Responder => (call) => {
   switch (call.method) {
     case "prs.get":

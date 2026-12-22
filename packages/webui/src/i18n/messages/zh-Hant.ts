@@ -220,6 +220,21 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "有 {count} 個批准針對較舊的 head",
   "noa::mr.review.overviewChip": "審批：{approvals} / {required} 個批准",
 
+  // ── merge checks (slice 5b) ──
+  "noa::mr.mergeStatus.title": "合併檢查",
+  "noa::mr.mergeStatus.mergeable": "可合併",
+  "noa::mr.mergeStatus.blocked": "被封鎖",
+  "noa::mr.mergeStatus.conflicts": "衝突檔案",
+  "noa::mr.mergeStatus.conflictHint": "合併前請先解決 {files} 中的衝突。",
+  "noa::mr.mergeStatus.check.state_open": "請求處於開啟狀態",
+  "noa::mr.mergeStatus.check.workspaces": "工作區",
+  "noa::mr.mergeStatus.check.snapshots": "快照",
+  "noa::mr.mergeStatus.check.policy_readable": "策略可讀",
+  "noa::mr.mergeStatus.check.verify_claim": "驗證宣告",
+  "noa::mr.mergeStatus.check.approvals": "核准數",
+  "noa::mr.mergeStatus.check.conflicts": "合併衝突",
+  "noa::mr.mergeStatus.check.policy_preserved": "策略維持不變",
+
   // ── labels (slice 4a) ──
   "noa::mr.labels.title": "標籤",
   "noa::mr.labels.edit": "編輯",
