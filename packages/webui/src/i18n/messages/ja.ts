@@ -218,6 +218,21 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "{count} 件の承認は古い head に対するものです",
   "noa::mr.review.overviewChip": "レビュー：承認 {approvals} / {required}",
 
+  // ── labels (slice 4a) ──
+  "noa::mr.labels.title": "ラベル",
+  "noa::mr.labels.edit": "編集",
+  "noa::mr.labels.editor.title": "ラベルを編集",
+  "noa::mr.labels.editor.empty": "ラベルはまだありません。下で作成してください。",
+  "noa::mr.labels.editor.save": "ラベルを保存",
+  "noa::mr.labels.editor.saving": "保存中…",
+  "noa::mr.labels.create.name": "名前",
+  "noa::mr.labels.create.namePlaceholder": "例: bug",
+  "noa::mr.labels.create.color": "色",
+  "noa::mr.labels.create.description": "説明（任意）",
+  "noa::mr.labels.create.submit": "ラベルを作成",
+  "noa::mr.labels.create.creating": "作成中…",
+  "noa::mr.labels.loadError": "ラベルを読み込めませんでした。",
+
   // ── change sets and the file viewer ──────────────────────────────
   "noa::mr.changes.summary": "変更ファイル {count} 件",
   "noa::mr.changes.source.headTip": "ブランチの先端とそのベースを比較しています",

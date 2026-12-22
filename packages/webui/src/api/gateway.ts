@@ -26,9 +26,16 @@ import type {
   DiffFileResult,
   DiffPrParams,
   DiffPrResult,
+  LabelCreateParams,
+  LabelDeleteParams,
+  LabelDeleteResult,
+  LabelRecord,
+  LabelsListResult,
   ListPrsParams,
   MeResult,
   MergePrParams,
+  PrLabelsSetParams,
+  PrLabelsSetResult,
   PrComment,
   PrCommentCreateParams,
   PrNumberParams,
@@ -120,6 +127,20 @@ export interface NoaGateway {
   /** The review gate as the server states it (`prs.review.summary`): the
    *  counts, the policy's requirement and the reasons a merge is blocked. */
   reviewSummary(number: number): Promise<ReviewSummary>;
+  /** The label catalog (`labels.list`), sorted by name. */
+  listLabels(): Promise<LabelRecord[]>;
+  /** Add one catalog label (`labels.create`); the name is canonicalised
+   *  (lowercased) and the server refuses a duplicate or bad name/colour as
+   *  INVALID_PARAMS carrying its own message. */
+  createLabel(input: { name: string; color: string; description?: string }): Promise<LabelRecord>;
+  /** Delete one catalog label (`labels.delete`); the server cascades every
+   *  attachment in the same transaction. `true` when a catalog row held it. */
+  deleteLabel(name: string): Promise<boolean>;
+  /** The labels attached to one request (`prs.labels.list`), sorted by name. */
+  listPrLabels(number: number): Promise<LabelRecord[]>;
+  /** Replace the request's whole label set (`prs.labels.set`); every name
+   *  must exist in the catalog. Resolves with the stored, sorted labels. */
+  setPrLabels(number: number, labels: string[]): Promise<LabelRecord[]>;
   /** One snapshot record by id (`snapshots.get`) -- the typed lookup the
    *  browse tree needs to resolve a snapshot's tree hash. */
   getSnapshot(params: SnapshotGetParams): Promise<SnapshotRecord>;
@@ -506,6 +527,35 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
     submitReview: (number, verdict) =>
       invoke<PrReview>("prs.review.submit", { number, verdict } satisfies PrReviewSubmitParams),
     reviewSummary: (number) => invoke<ReviewSummary>("prs.review.summary", { number } satisfies PrNumberParams),
+    listLabels: async () => {
+      const result = await invoke<LabelsListResult>("labels.list", {});
+      return result?.labels ?? [];
+    },
+    createLabel: (input) => {
+      const request: LabelCreateParams = { name: input.name, color: input.color };
+      if (input.description) request.description = input.description;
+      return invoke<LabelRecord>("labels.create", request);
+    },
+    deleteLabel: async (name) => {
+      const result = await invoke<LabelDeleteResult>(
+        "labels.delete",
+        { name } satisfies LabelDeleteParams,
+      );
+      return result?.deleted === true;
+    },
+    listPrLabels: async (number) => {
+      const result = await invoke<LabelsListResult>("prs.labels.list", {
+        number,
+      } satisfies PrNumberParams);
+      return result?.labels ?? [];
+    },
+    setPrLabels: async (number, labels) => {
+      const result = await invoke<PrLabelsSetResult>("prs.labels.set", {
+        number,
+        labels,
+      } satisfies PrLabelsSetParams);
+      return result?.labels ?? [];
+    },
     getSnapshot: (params) => invoke<SnapshotRecord>("snapshots.get", params satisfies SnapshotGetParams),
     // An absent or empty path lists the root: the server reads a missing
     // member as None, and prune keeps "" out of the request instead.

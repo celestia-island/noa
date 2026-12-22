@@ -81,6 +81,12 @@ describe("rpc gateway adapter", () => {
     await rpc.listRepoRefs({ repo: "demo" });
     await rpc.listRepoCommits({ repo: "demo" });
     await rpc.listRepoCommits({ repo: "demo", ref: "feature/x", limit: 5 });
+    await rpc.listLabels();
+    await rpc.createLabel({ name: "bug", color: "#dc2626", description: "Something broke" });
+    await rpc.createLabel({ name: "docs", color: "#059669" });
+    await rpc.deleteLabel("bug");
+    await rpc.listPrLabels(7);
+    await rpc.setPrLabels(7, ["bug", "docs"]);
     expect(hub.latest.calls).toEqual([
       { method: "system.health", params: {} },
       { method: "repos.list", params: {} },
@@ -119,6 +125,13 @@ describe("rpc gateway adapter", () => {
       // optional filter.
       { method: "repos.commits", params: { repo: "demo" } },
       { method: "repos.commits", params: { repo: "demo", ref: "feature/x", limit: 5 } },
+      { method: "labels.list", params: {} },
+      { method: "labels.create", params: { name: "bug", color: "#dc2626", description: "Something broke" } },
+      // No description means no member at all (the server reads absence as None).
+      { method: "labels.create", params: { name: "docs", color: "#059669" } },
+      { method: "labels.delete", params: { name: "bug" } },
+      { method: "prs.labels.list", params: { number: 7 } },
+      { method: "prs.labels.set", params: { number: 7, labels: ["bug", "docs"] } },
     ]);
     expect(hub.clients).toHaveLength(1);
   });
@@ -173,6 +186,24 @@ describe("rpc gateway adapter", () => {
     await expect(rpc.listMergeRequests()).resolves.toEqual([MR]);
     await expect(rpc.getGithubConfig()).resolves.toEqual({ configured: true });
     await expect(rpc.listGithubInstallations()).resolves.toEqual([{ id: 1 }]);
+  });
+
+  it("unwraps the label envelopes and returns the created label and delete flag verbatim", async () => {
+    const label = { name: "bug", color: "#dc2626", description: "Something broke" };
+    hub.respond = canned({
+      "labels.list": { labels: [label] },
+      "labels.create": label,
+      "labels.delete": { deleted: true },
+      "prs.labels.list": { labels: [label] },
+      "prs.labels.set": { labels: [label] },
+    });
+    const rpc = createRpcGateway("http://noa.test");
+    await expect(rpc.listLabels()).resolves.toEqual([label]);
+    await expect(rpc.createLabel({ name: "bug", color: "#dc2626", description: "Something broke" })).resolves.toEqual(label);
+    await expect(rpc.deleteLabel("bug")).resolves.toBe(true);
+    await expect(rpc.listPrLabels(7)).resolves.toEqual([label]);
+    await expect(rpc.setPrLabels(7, ["bug"])).resolves.toEqual([label]);
+    expect(hub.calls("labels.create")[0]?.params).toEqual({ name: "bug", color: "#dc2626", description: "Something broke" });
   });
 
   it("maps each refusal onto the console's error kind, keeping the status as evidence", async () => {

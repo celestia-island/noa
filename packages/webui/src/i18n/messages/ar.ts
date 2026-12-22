@@ -218,6 +218,21 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "{count} موافقة تخص head أقدم",
   "noa::mr.review.overviewChip": "المراجعة: {approvals} من {required} موافقات",
 
+  // ── labels (slice 4a) ──
+  "noa::mr.labels.title": "التسميات",
+  "noa::mr.labels.edit": "تعديل",
+  "noa::mr.labels.editor.title": "تعديل التسميات",
+  "noa::mr.labels.editor.empty": "لا توجد تسميات بعد. أنشئ واحدة أدناه.",
+  "noa::mr.labels.editor.save": "حفظ التسميات",
+  "noa::mr.labels.editor.saving": "جارٍ الحفظ…",
+  "noa::mr.labels.create.name": "الاسم",
+  "noa::mr.labels.create.namePlaceholder": "مثال: bug",
+  "noa::mr.labels.create.color": "اللون",
+  "noa::mr.labels.create.description": "الوصف (اختياري)",
+  "noa::mr.labels.create.submit": "إنشاء تسمية",
+  "noa::mr.labels.create.creating": "جارٍ الإنشاء…",
+  "noa::mr.labels.loadError": "تعذر تحميل التسميات.",
+
   // ── change sets and the file viewer ──────────────────────────────
   "noa::mr.changes.summary": "{count} من الملفات المتغيرة",
   "noa::mr.changes.source.headTip": "مقارنة طرف الفرع بأساسه",
