@@ -151,6 +151,10 @@ const messages: Record<string, string> = {
   "noa::project.code.commits": "コミット",
   "noa::project.code.commitsEmpty": "この ref にはまだコミットがありません。",
   "noa::project.code.truncated": "表示されているより多くのコミットがあります。",
+  "noa::project.code.browse": "ファイルを閲覧",
+  "noa::project.code.ref": "ブランチまたはタグ",
+  "noa::project.code.backToDefault": "デフォルトブランチを閲覧",
+  "noa::project.code.backToRoot": "リポジトリのルートに戻る",
 
   // ── merge requests ───────────────────────────────────────────────
   "noa::mr.title": "マージリクエスト",
@@ -273,6 +277,8 @@ const messages: Record<string, string> = {
   "noa::snapshots.browse.empty": "このディレクトリにはエントリがありません。",
   "noa::snapshots.kind.dir": "ディレクトリ",
   "noa::snapshots.kind.file": "ファイル",
+
+  "noa::snapshots.kind.gitlink": "サブモジュール",
 
   // ── users / access ───────────────────────────────────────────────
   "noa::users.title": "ユーザー",

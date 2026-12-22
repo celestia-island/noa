@@ -9,7 +9,7 @@
 // A listing the reader has already left (a deeper directory answering after
 // the root crumb) lands nowhere: `useAsyncData` keeps only the newest read.
 
-import { Fragment, computed, defineComponent, ref, watch } from "vue";
+import { computed, defineComponent, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 
 import { HkCard, HkPageHeader, HkTable, formatDateTime } from "@celestia-island/hikari";
@@ -17,11 +17,13 @@ import { HkCard, HkPageHeader, HkTable, formatDateTime } from "@celestia-island/
 import type { TreeListResult } from "@/bindings";
 import { gateway } from "@/api/gateway";
 import { PageState } from "@/components/PageState";
-import { toGatewayError, useAsyncData } from "@/composables/useAsyncData";
+import { useAsyncData } from "@/composables/useAsyncData";
 import { useT } from "@/i18n";
 
-import { FileViewerDialog, type FileViewerState } from "./FileViewerDialog";
-import { decodeBlobText } from "./blobText";
+import { FileViewerDialog } from "./FileViewerDialog";
+import { TreeCrumbs } from "./TreeCrumbs";
+import { treeCrumbs, treeRows, type TreeRow } from "./treeBrowser";
+import { useFileViewer } from "./useFileViewer";
 
 import "./browse.scss";
 
@@ -30,17 +32,6 @@ interface SnapshotFact {
   label: string;
   value: string;
   mono: boolean;
-}
-
-interface TreeRow {
-  name: string;
-  kind: string;
-  id: string;
-  path: string;
-  /** A directory: the row descends. */
-  dir: boolean;
-  /** A file-like entry: the row opens the viewer. */
-  file: boolean;
 }
 
 export default defineComponent({
@@ -80,68 +71,21 @@ export default defineComponent({
       snapshot.data.value = null;
       tree.data.value = null;
       path.value = "";
+      viewer.reset();
       void snapshot.reload();
     });
 
-    const rows = computed<TreeRow[]>(() =>
-      (tree.data.value?.entries ?? []).map((entry) => ({
-        name: entry.name,
-        kind: entry.kind,
-        id: entry.id,
-        path: entry.path,
-        dir: entry.kind === "tree",
-        file: entry.kind === "blob" || entry.kind === "executable",
-      })),
-    );
+    const rows = computed<TreeRow[]>(() => treeRows(tree.data.value?.entries ?? []));
 
     const columns = computed(() => [
       { key: "name", title: t("files.col.name") },
       { key: "kind", title: t("files.col.kind"), width: "9rem" },
     ]);
 
-    const crumbs = computed(() => {
-      const current = path.value;
-      const segments = current === "" ? [] : current.split("/");
-      const items = [
-        { label: t("snapshots.browse.root"), path: "", current: segments.length === 0 },
-      ];
-      segments.forEach((segment, index) => {
-        items.push({
-          label: segment,
-          path: segments.slice(0, index + 1).join("/"),
-          current: index === segments.length - 1,
-        });
-      });
-      return items;
-    });
+    const crumbs = computed(() => treeCrumbs(path.value, t("snapshots.browse.root")));
 
     // ── the file viewer (one per page; the row opens it) ──────────────
-    const viewerOpen = ref(false);
-    const viewerPath = ref("");
-    const viewerState = ref<FileViewerState>({ kind: "loading" });
-    const viewerEntry = ref<TreeRow | null>(null);
-    /** Bumped per open: a slow read must not overwrite a newer file's body. */
-    let viewerSeq = 0;
-
-    async function openEntry(entry: TreeRow): Promise<void> {
-      viewerEntry.value = entry;
-      viewerPath.value = entry.path;
-      viewerOpen.value = true;
-      const seq = ++viewerSeq;
-      viewerState.value = { kind: "loading" };
-      try {
-        const blob = await gateway.getBlob({ hash: entry.id });
-        if (seq !== viewerSeq) return;
-        const decoded = decodeBlobText(blob);
-        viewerState.value =
-          decoded.kind === "text"
-            ? { kind: "ready", text: decoded.text }
-            : { kind: "unavailable" };
-      } catch (error) {
-        if (seq !== viewerSeq) return;
-        viewerState.value = { kind: "error", error: toGatewayError(error) };
-      }
-    }
+    const viewer = useFileViewer();
 
     const facts = computed<SnapshotFact[]>(() => {
       const record = snapshot.data.value;
@@ -165,31 +109,6 @@ export default defineComponent({
         },
       ];
     });
-
-    function renderCrumbs() {
-      return (
-        <div class="noa-tree-crumbs">
-          {crumbs.value.map((crumb, index) => (
-            <Fragment key={crumb.path}>
-              {index > 0 ? <span class="noa-tree-crumb-sep">/</span> : null}
-              {crumb.current ? (
-                <span>{crumb.label}</span>
-              ) : (
-                <button
-                  type="button"
-                  class="noa-link noa-file-link"
-                  onClick={() => {
-                    path.value = crumb.path;
-                  }}
-                >
-                  {crumb.label}
-                </button>
-              )}
-            </Fragment>
-          ))}
-        </div>
-      );
-    }
 
     return () => {
       const record = snapshot.data.value;
@@ -219,7 +138,12 @@ export default defineComponent({
                     </HkCard>
                     <div class="noa-split">
                       <HkCard title={t("snapshots.browse.title")}>
-                        {renderCrumbs()}
+                        <TreeCrumbs
+                          crumbs={crumbs.value}
+                          onNavigate={(next) => {
+                            path.value = next;
+                          }}
+                        />
                         <PageState
                           loading={tree.loading.value && tree.data.value === null}
                           error={tree.error.value}
@@ -247,7 +171,7 @@ export default defineComponent({
                                               path.value = entry.path;
                                               return;
                                             }
-                                            void openEntry(entry);
+                                            void viewer.openBlob(entry);
                                           }}
                                         >
                                           {entry.name}
@@ -256,11 +180,7 @@ export default defineComponent({
                                     },
                                     "cell-kind": ({ row }: { row: Record<string, unknown> }) => {
                                       const entry = row as unknown as TreeRow;
-                                      const label = entry.dir
-                                        ? t("snapshots.kind.dir")
-                                        : entry.file
-                                          ? t("snapshots.kind.file")
-                                          : entry.kind;
+                                      const label = entry.kindKey ? t(entry.kindKey) : entry.kind;
                                       return <span class="noa-muted">{label}</span>;
                                     },
                                   }}
@@ -293,16 +213,13 @@ export default defineComponent({
           </PageState>
 
           <FileViewerDialog
-            modelValue={viewerOpen.value}
+            modelValue={viewer.open.value}
             onUpdate:modelValue={(open: boolean) => {
-              viewerOpen.value = open;
+              viewer.open.value = open;
             }}
-            path={viewerPath.value}
-            state={viewerState.value}
-            onRetry={() => {
-              const entry = viewerEntry.value;
-              if (entry) void openEntry(entry);
-            }}
+            path={viewer.path.value}
+            state={viewer.state.value}
+            onRetry={() => viewer.retry()}
           />
         </div>
       );

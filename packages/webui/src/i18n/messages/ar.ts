@@ -151,6 +151,10 @@ const messages: Record<string, string> = {
   "noa::project.code.commits": "الالتزامات",
   "noa::project.code.commitsEmpty": "لا توجد التزامات على هذا المرجع بعد.",
   "noa::project.code.truncated": "توجد التزامات أكثر مما هو معروض.",
+  "noa::project.code.browse": "تصفح الملفات",
+  "noa::project.code.ref": "فرع أو وسم",
+  "noa::project.code.backToDefault": "تصفح الفرع الافتراضي",
+  "noa::project.code.backToRoot": "العودة إلى جذر المستودع",
 
   // ── merge requests ───────────────────────────────────────────────
   "noa::mr.title": "طلبات الدمج",
@@ -273,6 +277,8 @@ const messages: Record<string, string> = {
   "noa::snapshots.browse.empty": "لا يحتوي هذا المجلد على أي عناصر.",
   "noa::snapshots.kind.dir": "مجلد",
   "noa::snapshots.kind.file": "ملف",
+
+  "noa::snapshots.kind.gitlink": "وحدة فرعية",
 
   // ── users / access ───────────────────────────────────────────────
   "noa::users.title": "المستخدمون",

@@ -13,6 +13,7 @@ const routes: RouteRecordRaw[] = [
 
   { path: "/projects", name: "projects", component: () => import("@/views/projects/ProjectsView") },
   { path: "/projects/:project", name: "project", component: () => import("@/views/projects/ProjectOverviewView") },
+  { path: "/projects/:project/code", name: "projectCode", component: () => import("@/views/projects/RepoCodeView") },
   { path: "/projects/:project/merge-requests", name: "projectMergeRequests", component: () => import("@/views/merge/MergeRequestsView") },
   { path: "/projects/:project/merge-requests/:number", name: "projectMergeRequest", component: () => import("@/views/merge/MergeRequestDetailView") },
   { path: "/projects/:project/runs", name: "projectRuns", component: () => import("@/views/runs/RunsView") },
