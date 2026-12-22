@@ -81,6 +81,8 @@ import type {
   ReviewSummary,
   ReviewVerdict,
   RunsListParams,
+  SearchQueryParams,
+  SearchResult,
   SnapshotGetParams,
   TreeListParams,
   TreeListResult,
@@ -255,6 +257,12 @@ export interface NoaGateway {
   /** Replace the issue's whole label set (`issues.labels.set`); every name
    *  must exist in the catalog. Resolves with the stored, sorted labels. */
   setIssueLabels(number: number, labels: string[]): Promise<LabelRecord[]>;
+  /** Server-wide search (`search.query`): every readable corpus matching
+   *  the query, each capped at 50 by the server, in ONE call -- projects,
+   *  merge requests, issues, labels, milestones, runs and (for an admin)
+   *  users. `kinds` narrows the corpora; absent = all. A non-admin gets an
+   *  empty `users` array with `users_searchable: false`, never a refusal. */
+  search(query: string, kinds?: string[]): Promise<SearchResult>;
   /** One snapshot record by id (`snapshots.get`) -- the typed lookup the
    *  browse tree needs to resolve a snapshot's tree hash. */
   getSnapshot(params: SnapshotGetParams): Promise<SnapshotRecord>;
@@ -774,6 +782,13 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
         labels,
       } satisfies IssueLabelsSetParams);
       return result?.labels ?? [];
+    },
+    search: (query, kinds) => {
+      const request: SearchQueryParams = { q: query };
+      // Only a real selection rides the request: absent and empty both mean
+      // "every corpus" on the server, so the page never sends an empty list.
+      if (kinds && kinds.length > 0) request.kinds = kinds;
+      return invoke<SearchResult>("search.query", request);
     },
     getSnapshot: (params) => invoke<SnapshotRecord>("snapshots.get", params satisfies SnapshotGetParams),
     // An absent or empty path lists the root: the server reads a missing

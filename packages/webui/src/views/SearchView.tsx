@@ -8,32 +8,23 @@ import {
   HkIconButton,
   HkInput,
   HkPageHeader,
+  HkStatusPill,
   HkTable,
   PageActionSlot,
   useActionBar,
   useChromeActionSize,
+  type PillState,
 } from "@celestia-island/hikari";
 
 import { gateway } from "@/api/gateway";
-import { GatewayError, type MergeRequestRecord, type ProjectRecord, type RunRecord, type UserRecord } from "@/api/types";
+import type { SearchResult } from "@/bindings";
+import { LabelBadge } from "@/components/LabelBadge";
 import { PageState } from "@/components/PageState";
+import { dueLabel } from "@/components/milestones";
 import { useAsyncData } from "@/composables/useAsyncData";
 import { useT } from "@/i18n";
 
 import "./search.scss";
-
-/** Runs have no server-wide list endpoint, so the search fans out over the
- *  first twenty projects exactly like the pipelines page does. */
-const AGGREGATE_PROJECT_LIMIT = 20;
-
-interface SearchDataset {
-  projects: ProjectRecord[];
-  mergeRequests: MergeRequestRecord[];
-  runs: RunRecord[];
-  /** Empty unless this role may read the account list (the endpoint is
-   *  administrator-only). */
-  users: UserRecord[];
-}
 
 const USER_ROLE_KEYS: Record<string, string> = {
   admin: "users.role.admin",
@@ -41,10 +32,31 @@ const USER_ROLE_KEYS: Record<string, string> = {
   reader: "users.role.reader",
 };
 
+/** One answer as the lane stores it: the server's result bound to the query
+ *  it was asked for, so a new query never shows the previous answer under it
+ *  (see `current` below). */
+interface Answer {
+  query: string;
+  result: SearchResult;
+}
+
+/** The three states a merge request wears; the pill reads the wire spelling. */
+function mergeRequestPill(state: string): PillState {
+  if (state === "merged") return "ok";
+  if (state === "open") return "warn";
+  return "unknown";
+}
+
+function issuePill(state: string): PillState {
+  return state === "open" ? "warn" : "unknown";
+}
+
+function milestonePill(state: string): PillState {
+  return state === "open" ? "ok" : "unknown";
+}
+
 /**
- * Server-wide search over the data this console can actually read: projects,
- * merge requests, pipeline runs, and the account list when the signed-in role
- * may read it.
+ * Server-wide search over everything this console can read, in ONE call.
  *
  * The query is the page's state and it lives in the URL (`?q=`), so a result
  * page is linkable and the browser's back button walks previous searches. The
@@ -52,9 +64,12 @@ const USER_ROLE_KEYS: Record<string, string> = {
  * the header's search icon button (a custom action slot), which opens the
  * page's own dialog — submit writes `?q=` and closes.
  *
- * Results are grouped by kind (`search.group.*`), each group a small table.
- * Matching is a case-insensitive substring test over the fields a human would
- * type.
+ * The dataset is exactly one `search.query` per query: the SERVER matches
+ * over every corpus (projects, merge requests, issues, labels, milestones,
+ * runs, and the account list for an admin) and caps each at fifty; this page
+ * fans out over nothing and filters nothing. The groups render straight from
+ * the answer, each a small table, and the Users group is absent for a role
+ * the server reports as unable to search accounts (`users_searchable`).
  */
 export default defineComponent({
   name: "SearchView",
@@ -70,96 +85,86 @@ export default defineComponent({
       return typeof value === "string" ? value.trim() : "";
     });
 
-    // ── dataset ──────────────────────────────────────────────────────
-    // Read once per query (not polled): a search should answer the question
-    // that was asked, and re-asking reloads. Nothing is fetched until a
-    // query exists, so opening `/search` stays cheap.
-    const dataset = useAsyncData<SearchDataset>(async () => {
-      const projects = await gateway.listProjects();
-      const names = projects
-        .slice(0, AGGREGATE_PROJECT_LIMIT)
-        .map((project) => project.name);
-      const [mergeRequests, runs, users] = await Promise.all([
-        gateway.listMergeRequests(),
-        Promise.allSettled(names.map((name) => gateway.listRuns(name))).then(
-          (results) =>
-            results.flatMap((result) =>
-              result.status === "fulfilled" ? result.value : [],
-            ),
-        ),
-        gateway.listUsers().catch((caught: unknown) => {
-          // `/api/v1/users` answers 403 to every non-administrator role: the
-          // Users group is simply absent for those roles, and their search
-          // still works over everything else.
-          if (caught instanceof GatewayError && caught.kind === "forbidden") {
-            return [] as UserRecord[];
-          }
-          throw caught;
-        }),
-      ]);
-      return { projects, mergeRequests, runs, users };
-    }, {
-      immediate: false,
-      poll: false,
-      label: () => t("search.title"),
-    });
+    // ── the answer ───────────────────────────────────────────────────
+    // Read once per query (not polled): a search answers the question that
+    // was asked, and re-asking reloads. Nothing is fetched until a query
+    // exists, so opening `/search` stays cheap.
+    const answer = useAsyncData<Answer>(
+      async () => ({ query: query.value, result: await gateway.search(query.value) }),
+      {
+        immediate: false,
+        poll: false,
+        label: () => t("search.title"),
+      },
+    );
 
     watch(
       query,
       (value) => {
-        if (value) void dataset.reload();
+        if (value) void answer.reload();
       },
       { immediate: true },
     );
 
-    // ── matching ─────────────────────────────────────────────────────
-    const needle = computed(() => query.value.toLowerCase());
+    // The answer on screen belongs to the query it was asked for: while a
+    // NEW query is in flight the previous one is not rendered under it (that
+    // would read as "B matched A's rows"), so the page shows loading instead.
+    const result = computed<SearchResult | null>(() =>
+      answer.data.value?.query === query.value ? answer.data.value.result : null,
+    );
+    const loading = computed(() => answer.loading.value && result.value === null);
 
-    function matches(...values: Array<string | number | null | undefined>): boolean {
-      const target = needle.value;
-      if (!target) return false;
-      return values.some((value) =>
-        String(value ?? "").toLowerCase().includes(target),
-      );
+    function stateLabel(state: string): string {
+      switch (state) {
+        case "open":
+          return t("state.open");
+        case "merged":
+          return t("state.merged");
+        case "closed":
+          return t("state.closed");
+        default:
+          return state;
+      }
     }
 
-    const projectMatches = computed(() =>
-      (dataset.data.value?.projects ?? []).filter((project) =>
-        matches(project.name, project.description ?? ""),
-      ),
-    );
+    function roleLabel(role: string): string {
+      const key = USER_ROLE_KEYS[role];
+      return key ? t(key) : role;
+    }
 
-    const mergeRequestMatches = computed(() =>
-      (dataset.data.value?.mergeRequests ?? []).filter((record) =>
-        matches(record.title, record.repo, record.author, `#${record.number}`),
-      ),
-    );
-
-    const runMatches = computed(() =>
-      (dataset.data.value?.runs ?? []).filter((run) =>
-        matches(run.repo, run.kind, run.actor, `#${run.number}`, run.head_sha.slice(0, 10)),
-      ),
-    );
-
-    const userMatches = computed(() =>
-      (dataset.data.value?.users ?? []).filter((user) =>
-        matches(user.name, user.role),
-      ),
-    );
-
-    // Table rows carry their own composite key: a merge request is unique per
-    // (repo, number) on this server, and so is a run — neither field alone is.
+    // A merge request is unique per (repo, number) on this server, and so is
+    // a run: neither field alone is a row key.
     const mergeRequestRows = computed(() =>
-      mergeRequestMatches.value.map((record) => ({
+      (result.value?.merge_requests ?? []).map((record) => ({
         key: `${record.repo}:${record.number}`,
         number: record.number,
         title: record.title,
         repo: record.repo,
+        state: record.state,
+      })),
+    );
+
+    const issueRows = computed(() =>
+      (result.value?.issues ?? []).map((issue) => ({
+        key: issue.number,
+        number: issue.number,
+        title: issue.title,
+        project: issue.project,
+        state: issue.state,
+      })),
+    );
+
+    const milestoneRows = computed(() =>
+      (result.value?.milestones ?? []).map((milestone) => ({
+        key: milestone.name,
+        title: milestone.title,
+        state: milestone.state,
+        due: dueLabel(milestone.due_us),
       })),
     );
 
     const runRows = computed(() =>
-      runMatches.value.map((run) => ({
+      (result.value?.runs ?? []).map((run) => ({
         key: `${run.repo}:${run.number}`,
         number: run.number,
         repo: run.repo,
@@ -168,19 +173,27 @@ export default defineComponent({
       })),
     );
 
-    const hasResults = computed(
-      () =>
-        projectMatches.value.length +
-          mergeRequestMatches.value.length +
-          runMatches.value.length +
-          userMatches.value.length >
-        0,
+    // The account group renders only when the server searched accounts for
+    // this role: an empty array under `users_searchable: false` means "not
+    // permitted", not "nothing matched", and must not read as the latter.
+    const users = computed(() =>
+      result.value?.users_searchable ? result.value.users : [],
     );
 
-    function roleLabel(role: string): string {
-      const key = USER_ROLE_KEYS[role];
-      return key ? t(key) : role;
-    }
+    const hasResults = computed(() => {
+      const data = result.value;
+      if (!data) return false;
+      return (
+        data.projects.length +
+          mergeRequestRows.value.length +
+          issueRows.value.length +
+          data.labels.length +
+          milestoneRows.value.length +
+          runRows.value.length +
+          users.value.length >
+        0
+      );
+    });
 
     // ── header search affordance ─────────────────────────────────────
     // The ONE search affordance is the header icon button (the page body
@@ -202,7 +215,7 @@ export default defineComponent({
       void router.replace({ query: next });
       // Re-submitting the same term is a no-op navigation: reload explicitly
       // so a search never feels stale.
-      if (value && value === query.value) void dataset.reload();
+      if (value && value === query.value) void answer.reload();
     }
 
     // The canonical Search slot (SLOT_RANK seats it after the filter, before
@@ -223,17 +236,27 @@ export default defineComponent({
       PageActionSlot.Search,
     );
 
+    function mergeRequestLink(row: Record<string, unknown>): string {
+      const repo = String(row["repo"] ?? "");
+      const number = String(row["number"]);
+      return repo
+        ? `/projects/${encodeURIComponent(repo)}/merge-requests/${number}`
+        : `/merge-requests/${number}`;
+    }
+
     function renderGroups() {
+      const data = result.value;
+      if (!data) return null;
       return (
         <div class="noa-search-groups">
-          {projectMatches.value.length > 0 ? (
+          {data.projects.length > 0 ? (
             <HkCard title={t("search.group.projects")}>
               <HkTable
                 columns={[
                   { key: "name", title: t("projects.col.name"), singleLine: true },
                   { key: "description", title: t("projects.col.description"), singleLine: true },
                 ]}
-                rows={projectMatches.value}
+                rows={data.projects}
                 rowKey="name"
                 hover
                 v-slots={{
@@ -250,49 +273,32 @@ export default defineComponent({
             </HkCard>
           ) : null}
 
-          {mergeRequestMatches.value.length > 0 ? (
+          {mergeRequestRows.value.length > 0 ? (
             <HkCard title={t("search.group.mergeRequests")}>
               <HkTable
                 columns={[
                   { key: "number", title: t("mr.col.number"), width: "5.5rem" },
                   { key: "title", title: t("mr.col.title"), singleLine: true },
+                  { key: "state", title: t("mr.col.state"), width: "8rem" },
                   { key: "repo", title: t("common.repository"), width: "12rem" },
                 ]}
                 rows={mergeRequestRows.value}
                 rowKey="key"
                 hover
                 v-slots={{
-                  "cell-number": ({ row }: { row: Record<string, unknown> }) => {
-                    const repo = String(row["repo"] ?? "");
-                    const number = String(row["number"]);
-                    return (
-                      <RouterLink
-                        class="noa-link"
-                        to={
-                          repo
-                            ? `/projects/${encodeURIComponent(repo)}/merge-requests/${number}`
-                            : `/merge-requests/${number}`
-                        }
-                      >
-                        {`#${number}`}
-                      </RouterLink>
-                    );
-                  },
-                  "cell-title": ({ row }: { row: Record<string, unknown> }) => {
-                    const repo = String(row["repo"] ?? "");
-                    const number = String(row["number"]);
-                    return (
-                      <RouterLink
-                        class="noa-link"
-                        to={
-                          repo
-                            ? `/projects/${encodeURIComponent(repo)}/merge-requests/${number}`
-                            : `/merge-requests/${number}`
-                        }
-                      >
-                        {String(row["title"])}
-                      </RouterLink>
-                    );
+                  "cell-number": ({ row }: { row: Record<string, unknown> }) => (
+                    <RouterLink class="noa-link" to={mergeRequestLink(row)}>
+                      {`#${String(row["number"])}`}
+                    </RouterLink>
+                  ),
+                  "cell-title": ({ row }: { row: Record<string, unknown> }) => (
+                    <RouterLink class="noa-link" to={mergeRequestLink(row)}>
+                      {String(row["title"])}
+                    </RouterLink>
+                  ),
+                  "cell-state": ({ row }: { row: Record<string, unknown> }) => {
+                    const state = String(row["state"] ?? "");
+                    return <HkStatusPill state={mergeRequestPill(state)} label={stateLabel(state)} />;
                   },
                   "cell-repo": ({ row }: { row: Record<string, unknown> }) => {
                     const repo = String(row["repo"] ?? "");
@@ -312,7 +318,98 @@ export default defineComponent({
             </HkCard>
           ) : null}
 
-          {runMatches.value.length > 0 ? (
+          {issueRows.value.length > 0 ? (
+            <HkCard title={t("search.group.issues")}>
+              <HkTable
+                columns={[
+                  { key: "number", title: t("issues.col.number"), width: "5.5rem" },
+                  { key: "title", title: t("issues.col.title"), singleLine: true },
+                  { key: "state", title: t("issues.col.state"), width: "8rem" },
+                  { key: "project", title: t("issues.col.project"), width: "12rem", singleLine: true },
+                ]}
+                rows={issueRows.value}
+                rowKey="key"
+                hover
+                v-slots={{
+                  "cell-number": ({ row }: { row: Record<string, unknown> }) => (
+                    <RouterLink
+                      class="noa-link noa-mono"
+                      to={`/issues/${String(row["number"])}`}
+                    >
+                      {`#${String(row["number"])}`}
+                    </RouterLink>
+                  ),
+                  "cell-title": ({ row }: { row: Record<string, unknown> }) => (
+                    <RouterLink class="noa-link" to={`/issues/${String(row["number"])}`}>
+                      {String(row["title"])}
+                    </RouterLink>
+                  ),
+                  "cell-state": ({ row }: { row: Record<string, unknown> }) => {
+                    const state = String(row["state"] ?? "");
+                    return <HkStatusPill state={issuePill(state)} label={stateLabel(state)} />;
+                  },
+                  "cell-project": ({ row }: { row: Record<string, unknown> }) => (
+                    <span class="noa-truncate" title={String(row["project"] ?? "")}>
+                      {String(row["project"] ?? "")}
+                    </span>
+                  ),
+                }}
+              />
+            </HkCard>
+          ) : null}
+
+          {data.labels.length > 0 ? (
+            <HkCard title={t("search.group.labels")}>
+              <HkTable
+                columns={[
+                  { key: "name", title: t("labels.col.name"), width: "12rem" },
+                  { key: "description", title: t("labels.col.description"), singleLine: true },
+                ]}
+                rows={data.labels}
+                rowKey="name"
+                hover
+                v-slots={{
+                  "cell-name": ({ row }: { row: Record<string, unknown> }) => (
+                    <LabelBadge
+                      size="sm"
+                      label={{
+                        name: String(row["name"]),
+                        color: String(row["color"] ?? ""),
+                        description: typeof row["description"] === "string" ? row["description"] : undefined,
+                      }}
+                    />
+                  ),
+                }}
+              />
+            </HkCard>
+          ) : null}
+
+          {milestoneRows.value.length > 0 ? (
+            <HkCard title={t("search.group.milestones")}>
+              <HkTable
+                columns={[
+                  { key: "title", title: t("milestones.col.title"), singleLine: true },
+                  { key: "state", title: t("milestones.col.state"), width: "8rem" },
+                  { key: "due", title: t("milestones.col.due"), width: "12rem" },
+                ]}
+                rows={milestoneRows.value}
+                rowKey="key"
+                hover
+                v-slots={{
+                  "cell-state": ({ row }: { row: Record<string, unknown> }) => {
+                    const state = String(row["state"] ?? "");
+                    return <HkStatusPill state={milestonePill(state)} label={stateLabel(state)} />;
+                  },
+                  "cell-due": ({ row }: { row: Record<string, unknown> }) => {
+                    const due = String(row["due"] ?? "");
+                    return due ? <span>{due}</span> : <span class="noa-muted">{t("common.none")}</span>;
+                  },
+                }}
+              />
+            </HkCard>
+          ) : null}
+
+          {runRows.value.length > 0 ? (
             <HkCard title={t("search.group.runs")}>
               <HkTable
                 columns={[
@@ -341,14 +438,14 @@ export default defineComponent({
             </HkCard>
           ) : null}
 
-          {userMatches.value.length > 0 ? (
+          {users.value.length > 0 ? (
             <HkCard title={t("search.group.users")}>
               <HkTable
                 columns={[
                   { key: "name", title: t("users.col.name"), width: "16rem" },
                   { key: "role", title: t("users.col.role"), width: "12rem" },
                 ]}
-                rows={userMatches.value}
+                rows={users.value}
                 rowKey="name"
                 hover
                 v-slots={{
@@ -420,9 +517,9 @@ export default defineComponent({
           />
         ) : (
           <PageState
-            loading={dataset.loading.value && !dataset.data.value}
-            error={dataset.error.value}
-            onRetry={() => void dataset.reload()}
+            loading={loading.value}
+            error={result.value === null ? answer.error.value : null}
+            onRetry={() => void answer.reload()}
           >
             {{
               default: () =>

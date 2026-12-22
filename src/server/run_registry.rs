@@ -7,12 +7,13 @@
 //! dispatch pipeline; the record carries a `log_ref` pointer for
 //! consumers).
 
+use serde::{Deserialize, Serialize};
+
 use axum::{
     extract::{Path, Query, State},
     Json,
 };
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
-use serde::{Deserialize, Serialize};
 
 use super::handlers::AppState;
 use crate::error::Result;
@@ -201,6 +202,45 @@ impl RunRegistry {
         })
         .await
         .map_err(|e| anyhow::anyhow!("runs list join: {e}"))?
+    }
+
+    /// Every run matching `predicate`, scanning the WHOLE `runs` table in
+    /// reverse key order (the highest number first within each repo) and
+    /// stopping once `limit` hits are collected. The cap bounds the
+    /// MATCHES, not the scan: an older run is still found when the newest
+    /// rows do not match -- which is what the server-wide search behind
+    /// `search.query` needs and the per-repo `list` page cannot give (its
+    /// limit/offset act on all runs, before any filter). A missing table is
+    /// an empty answer, not an error; a row that no longer decodes is
+    /// skipped, exactly like `list`.
+    pub async fn filter<F>(&self, limit: usize, predicate: F) -> Result<Vec<RunRecord>>
+    where
+        F: Fn(&RunRecord) -> bool + Send + 'static,
+    {
+        let db = std::sync::Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || -> Result<Vec<RunRecord>> {
+            let txn = db.begin_read()?;
+            let table = match txn.open_table(RUNS_TABLE) {
+                Ok(t) => t,
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+                Err(e) => return Err(e.into()),
+            };
+            let mut out = Vec::new();
+            for row in table.range::<&str>(..)?.rev() {
+                let Ok(run) = serde_json::from_str::<RunRecord>(row?.1.value()) else {
+                    continue;
+                };
+                if predicate(&run) {
+                    out.push(run);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("runs filter join: {e}"))?
     }
 }
 
