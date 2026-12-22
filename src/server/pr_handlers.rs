@@ -12,7 +12,7 @@ use crate::{
     merge::{extract_conflicts, merge_trees_recursive, ConflictResolution},
     object::{ObjectStore, TreeId},
     server::{
-        policy::{unreadable_reason, PolicyRead, POLICY_PATH},
+        policy::{merged_unreadable_reason, unreadable_reason, PolicyRead, POLICY_PATH},
         pr_store::{PrRecord, PrStore},
         review_store::ReviewGate,
         user_registry::Identity,
@@ -541,11 +541,11 @@ pub async fn merge_pr(
 
     // A merge must not LAND a weaker policy than the base it replaces. The
     // merged tree becomes the trust root every later merge reads, so an
-    // approved PR that deletes or lowers `.noa/policy.toml` would switch the
-    // gate off for good. Re-read the policy from the tree actually about to
-    // be pinned: a missing policy, an unreadable one, or a lower
-    // requirement than the base's is 422. A base with no requirement (0 or
-    // absent) grants nothing to weaken, so any merged policy is acceptable.
+    // approved PR that lowers `.noa/policy.toml` would switch the gate off
+    // for good. Re-read the policy from the tree actually about to be pinned
+    // and compare every guard: an unreadable merged policy, or any guard
+    // going on -> off, is 422. A base with no `[merge]` table grants nothing
+    // to weaken, so a PR may add one freely.
     if let Some(base_rules) = policy.merge.as_ref() {
         let merged_policy =
             crate::server::policy::load_policy_from_noa_tree(&object_store, &merged_tree_id.0)
@@ -557,10 +557,7 @@ pub async fn merge_pr(
         // the same gate state, so deleting a vacuous section is not a
         // weakening — only a guard going on -> off is.
         let weakened_reason = match merged_policy {
-            PolicyRead::Malformed(reason) => Some(format!(
-                "the merged policy is unreadable ({})",
-                crate::server::policy::unreadable_reason(&reason)
-            )),
+            PolicyRead::Malformed(reason) => Some(merged_unreadable_reason(&reason)),
             PolicyRead::Parsed(merged) => {
                 let landed = merged.merge.clone().unwrap_or_default();
                 let reasons = base_rules.weakening_of(&landed);
@@ -1729,7 +1726,7 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(
             body["error"],
-            "merge blocked: this merge would weaken .noa/policy.toml (the merged policy is unreadable (base policy is unreadable: TOML parse error at line 1, column 7: unclosed table, expected `]` (.noa/policy.toml)))"
+            "merge blocked: this merge would weaken .noa/policy.toml (the merged policy is unreadable: TOML parse error at line 1, column 7: unclosed table, expected `]` (.noa/policy.toml on the merged tree))"
         );
 
         // Raising the requirement is not weakening.

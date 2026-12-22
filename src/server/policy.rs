@@ -267,16 +267,32 @@ pub const POLICY_PATH: &str = ".noa/policy.toml";
 /// on one line (its first line is the location, its last the finding; the
 /// source snippet in between is dropped), naming the file to fix.
 pub fn unreadable_reason(message: &str) -> String {
+    format!(
+        "base policy is unreadable: {} ({POLICY_PATH})",
+        toml_diagnostic(message)
+    )
+}
+
+/// The parser's where-and-what on one line for a policy the MERGE would
+/// land: the base is readable here, the merged tree is what is broken, and a
+/// message that says "base" sends the author to fix the wrong tree.
+pub fn merged_unreadable_reason(message: &str) -> String {
+    format!(
+        "the merged policy is unreadable: {} ({POLICY_PATH} on the merged tree)",
+        toml_diagnostic(message)
+    )
+}
+
+fn toml_diagnostic(message: &str) -> String {
     let lines = message
         .lines()
         .filter(|line| !line.trim().is_empty())
         .collect::<Vec<_>>();
-    let summary = match (lines.first(), lines.last()) {
+    match (lines.first(), lines.last()) {
         (Some(first), Some(last)) if first != last => format!("{first}: {last}"),
         (Some(only), _) => only.to_string(),
         (None, _) => "unreadable".to_string(),
-    };
-    format!("base policy is unreadable: {summary} ({POLICY_PATH})")
+    }
 }
 
 /// Reads the policy from a NOA snapshot tree -- the merge-time source (the
