@@ -218,6 +218,21 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "{count} approbation(s) portent sur un head plus ancien",
   "noa::mr.review.overviewChip": "Revue : {approvals} approbations sur {required}",
 
+  // ── labels (slice 4a) ──
+  "noa::mr.labels.title": "Étiquettes",
+  "noa::mr.labels.edit": "Modifier",
+  "noa::mr.labels.editor.title": "Modifier les étiquettes",
+  "noa::mr.labels.editor.empty": "Aucune étiquette n'existe encore. Créez-en une ci-dessous.",
+  "noa::mr.labels.editor.save": "Enregistrer les étiquettes",
+  "noa::mr.labels.editor.saving": "Enregistrement…",
+  "noa::mr.labels.create.name": "Nom",
+  "noa::mr.labels.create.namePlaceholder": "p. ex. bug",
+  "noa::mr.labels.create.color": "Couleur",
+  "noa::mr.labels.create.description": "Description (facultative)",
+  "noa::mr.labels.create.submit": "Créer l'étiquette",
+  "noa::mr.labels.create.creating": "Création…",
+  "noa::mr.labels.loadError": "Les étiquettes n'ont pas pu être chargées.",
+
   // ── change sets and the file viewer ──────────────────────────────
   "noa::mr.changes.summary": "Fichiers modifiés : {count}",
   "noa::mr.changes.source.headTip": "Comparaison de l'extrémité de la branche avec sa base",

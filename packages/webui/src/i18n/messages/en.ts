@@ -220,6 +220,21 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "{count} approval(s) are for an older head",
   "noa::mr.review.overviewChip": "Review: {approvals} of {required} approvals",
 
+  // ── labels (slice 4a) ──
+  "noa::mr.labels.title": "Labels",
+  "noa::mr.labels.edit": "Edit",
+  "noa::mr.labels.editor.title": "Edit labels",
+  "noa::mr.labels.editor.empty": "No labels exist yet. Create one below.",
+  "noa::mr.labels.editor.save": "Save labels",
+  "noa::mr.labels.editor.saving": "Saving…",
+  "noa::mr.labels.create.name": "Name",
+  "noa::mr.labels.create.namePlaceholder": "e.g. bug",
+  "noa::mr.labels.create.color": "Color",
+  "noa::mr.labels.create.description": "Description (optional)",
+  "noa::mr.labels.create.submit": "Create label",
+  "noa::mr.labels.create.creating": "Creating…",
+  "noa::mr.labels.loadError": "The labels could not be loaded.",
+
   // ── change sets and the file viewer ──────────────────────────────
   "noa::mr.changes.summary": "{count} changed files",
   "noa::mr.changes.source.headTip": "Comparing the branch tip against its base",

@@ -218,6 +218,21 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "{count}개의 승인이 이전 head에 대한 것입니다",
   "noa::mr.review.overviewChip": "리뷰: 승인 {approvals} / {required}",
 
+  // ── labels (slice 4a) ──
+  "noa::mr.labels.title": "라벨",
+  "noa::mr.labels.edit": "편집",
+  "noa::mr.labels.editor.title": "라벨 편집",
+  "noa::mr.labels.editor.empty": "아직 라벨이 없습니다. 아래에서 새로 만드세요.",
+  "noa::mr.labels.editor.save": "라벨 저장",
+  "noa::mr.labels.editor.saving": "저장 중…",
+  "noa::mr.labels.create.name": "이름",
+  "noa::mr.labels.create.namePlaceholder": "예: bug",
+  "noa::mr.labels.create.color": "색상",
+  "noa::mr.labels.create.description": "설명(선택)",
+  "noa::mr.labels.create.submit": "라벨 만들기",
+  "noa::mr.labels.create.creating": "만드는 중…",
+  "noa::mr.labels.loadError": "라벨을 불러오지 못했습니다.",
+
   // ── change sets and the file viewer ──────────────────────────────
   "noa::mr.changes.summary": "변경된 파일 {count}개",
   "noa::mr.changes.source.headTip": "브랜치 끝과 기준을 비교하는 중",

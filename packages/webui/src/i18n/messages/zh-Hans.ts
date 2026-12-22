@@ -218,6 +218,21 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "有 {count} 条批准针对较旧的 head",
   "noa::mr.review.overviewChip": "审批：{approvals} / {required} 个批准",
 
+  // ── labels (slice 4a) ──
+  "noa::mr.labels.title": "标签",
+  "noa::mr.labels.edit": "编辑",
+  "noa::mr.labels.editor.title": "编辑标签",
+  "noa::mr.labels.editor.empty": "还没有任何标签，请在下方新建。",
+  "noa::mr.labels.editor.save": "保存标签",
+  "noa::mr.labels.editor.saving": "保存中…",
+  "noa::mr.labels.create.name": "名称",
+  "noa::mr.labels.create.namePlaceholder": "例如 bug",
+  "noa::mr.labels.create.color": "颜色",
+  "noa::mr.labels.create.description": "描述（可选）",
+  "noa::mr.labels.create.submit": "新建标签",
+  "noa::mr.labels.create.creating": "创建中…",
+  "noa::mr.labels.loadError": "无法加载标签。",
+
   // ── change sets and the file viewer ──────────────────────────────
   "noa::mr.changes.summary": "{count} 个文件有变更",
   "noa::mr.changes.source.headTip": "将分支末端与其基准进行对比",

@@ -218,6 +218,21 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "有 {count} 個批准針對較舊的 head",
   "noa::mr.review.overviewChip": "審批：{approvals} / {required} 個批准",
 
+  // ── labels (slice 4a) ──
+  "noa::mr.labels.title": "標籤",
+  "noa::mr.labels.edit": "編輯",
+  "noa::mr.labels.editor.title": "編輯標籤",
+  "noa::mr.labels.editor.empty": "還沒有任何標籤，請在下方新增。",
+  "noa::mr.labels.editor.save": "儲存標籤",
+  "noa::mr.labels.editor.saving": "儲存中…",
+  "noa::mr.labels.create.name": "名稱",
+  "noa::mr.labels.create.namePlaceholder": "例如 bug",
+  "noa::mr.labels.create.color": "顏色",
+  "noa::mr.labels.create.description": "描述（選填）",
+  "noa::mr.labels.create.submit": "新增標籤",
+  "noa::mr.labels.create.creating": "建立中…",
+  "noa::mr.labels.loadError": "無法載入標籤。",
+
   // ── change sets and the file viewer ──────────────────────────────
   "noa::mr.changes.summary": "{count} 個檔案有變更",
   "noa::mr.changes.source.headTip": "將分支末端與其基準進行比較",
