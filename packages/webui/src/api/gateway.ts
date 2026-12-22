@@ -27,9 +27,15 @@ import type {
   ListPrsParams,
   MeResult,
   MergePrParams,
+  PrComment,
+  PrCommentCreateParams,
   PrNumberParams,
+  PrReview,
+  PrReviewSubmitParams,
   RegisterRepoBody,
   RepoNameParams,
+  ReviewSummary,
+  ReviewVerdict,
   RunsListParams,
   SnapshotGetParams,
   TreeListParams,
@@ -95,6 +101,19 @@ export interface NoaGateway {
   createMergeRequest(input: CreateMergeRequestInput): Promise<MergeRequestRecord>;
   mergeMergeRequest(number: number, squash: boolean): Promise<MergeRequestRecord>;
   closeMergeRequest(number: number): Promise<MergeRequestRecord>;
+  /** The request's comments, oldest first (`prs.comments.list`). */
+  listComments(number: number): Promise<PrComment[]>;
+  /** Post a comment as the signed-in identity (`prs.comments.create`); the
+   *  server trims the body and refuses an empty or oversize one. */
+  createComment(number: number, body: string): Promise<PrComment>;
+  /** Every reviewer's latest verdict (`prs.reviews.list`). */
+  listReviews(number: number): Promise<PrReview[]>;
+  /** Submit the signed-in identity's verdict, replacing their previous
+   *  one (`prs.review.submit`). */
+  submitReview(number: number, verdict: ReviewVerdict): Promise<PrReview>;
+  /** The review gate as the server states it (`prs.review.summary`): the
+   *  counts, the policy's requirement and the reasons a merge is blocked. */
+  reviewSummary(number: number): Promise<ReviewSummary>;
   /** One snapshot record by id (`snapshots.get`) -- the typed lookup the
    *  browse tree needs to resolve a snapshot's tree hash. */
   getSnapshot(params: SnapshotGetParams): Promise<SnapshotRecord>;
@@ -451,6 +470,21 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
     mergeMergeRequest: (number, squash) =>
       invoke<MergeRequestRecord>("prs.merge", { number, squash } satisfies MergePrParams),
     closeMergeRequest: (number) => invoke<MergeRequestRecord>("prs.close", { number } satisfies PrNumberParams),
+    listComments: async (number) =>
+      envelope<PrComment>(
+        await invoke<unknown>("prs.comments.list", { number } satisfies PrNumberParams),
+        "comments",
+      ),
+    createComment: (number, body) =>
+      invoke<PrComment>("prs.comments.create", { number, body } satisfies PrCommentCreateParams),
+    listReviews: async (number) =>
+      envelope<PrReview>(
+        await invoke<unknown>("prs.reviews.list", { number } satisfies PrNumberParams),
+        "reviews",
+      ),
+    submitReview: (number, verdict) =>
+      invoke<PrReview>("prs.review.submit", { number, verdict } satisfies PrReviewSubmitParams),
+    reviewSummary: (number) => invoke<ReviewSummary>("prs.review.summary", { number } satisfies PrNumberParams),
     getSnapshot: (params) => invoke<SnapshotRecord>("snapshots.get", params satisfies SnapshotGetParams),
     // An absent or empty path lists the root: the server reads a missing
     // member as None, and prune keeps "" out of the request instead.

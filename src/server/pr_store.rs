@@ -28,7 +28,17 @@ pub struct PrRecord {
     pub head: String,
     /// Snapshot id of the base head at creation time (three-way merge base).
     pub base_snapshot: String,
+    /// The author name the CLIENT sent at creation: free text, shown as the
+    /// request's author and nothing more. It is NOT an identity.
     pub author: String,
+    /// The identity NAME that created the record (the connection on either
+    /// lane), stamped by the server over whatever the body carried. The review
+    /// gate excludes this name's own verdicts, so a self-approval cannot
+    /// count whatever `author` says. `None` only on records written before the
+    /// field existed, which fall back to `author`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub created_by: Option<String>,
     /// Unix seconds.
     #[ts(type = "number")]
     pub created_at: i64,
@@ -37,6 +47,17 @@ pub struct PrRecord {
     pub merge_snapshot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<PrMetadata>,
+}
+
+impl PrRecord {
+    /// The identity whose own verdicts never count toward the review gate:
+    /// the connection that CREATED the record when it is known (every record
+    /// written since `created_by` landed), else the client-sent `author`.
+    /// Both the merge gate and the console's summary exclude this one name,
+    /// so the count the console explains is the count the gate enforces.
+    pub fn gate_author(&self) -> &str {
+        self.created_by.as_deref().unwrap_or(self.author.as_str())
+    }
 }
 
 #[derive(Clone)]
@@ -168,6 +189,7 @@ mod tests {
             head: "feat/x".to_string(),
             base_snapshot: "noa_base".to_string(),
             author: "lab".to_string(),
+            created_by: Some("lab".to_string()),
             created_at: 100,
             merge_snapshot: None,
             metadata: None,
@@ -234,6 +256,29 @@ mod tests {
             store.list(Some("other"), None, None).await.unwrap().len(),
             0
         );
+    }
+
+    /// `created_by` is the gate's author exclusion, so it survives the store
+    /// round-trip; a record written before the field existed (no key in the
+    /// bytes) decodes with `None`, which the gate reads as `author`.
+    #[tokio::test]
+    async fn test_created_by_roundtrips_and_absent_means_none() {
+        let (_tmp, store) = store().await;
+        let created = store.create(record(0)).await.unwrap();
+        assert_eq!(created.created_by.as_deref(), Some("lab"));
+        assert_eq!(
+            store.get(created.number).await.unwrap().unwrap().created_by,
+            Some("lab".to_string())
+        );
+
+        // The pre-field shape: the key is absent, exactly as an older record
+        // was written.
+        let mut old = record(0);
+        old.created_by = None;
+        let bytes = rmp_serde::to_vec_named(&old).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("created_by"));
+        let loaded: PrRecord = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(loaded.created_by, None);
     }
 
     #[tokio::test]

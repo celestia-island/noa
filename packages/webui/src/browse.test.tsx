@@ -15,6 +15,7 @@ import SnapshotDetailView from "./views/browse/SnapshotDetailView";
 import SnapshotsView from "./views/browse/SnapshotsView";
 import MergeRequestDetailView from "./views/merge/MergeRequestDetailView";
 import { MAX_TEXT_BYTES, decodeBlobText } from "./views/browse/blobText";
+import type { PrComment, PrReview, ReviewSummary } from "./bindings";
 import {
   FakeRpcHub,
   canned,
@@ -102,6 +103,30 @@ function treeFor(call: RecordedCall) {
   };
 }
 
+/** The discussion panel's reads: the comments, the verdicts and the gate
+ *  as the server states it. Hoisted so the section-strip test can render a
+ *  real panel (an answered summary), not a default the gate would trip on. */
+function discussionResponder(
+  comments: PrComment[],
+  reviews: PrReview[],
+  summary: ReviewSummary,
+): Responder {
+  return (call) => {
+    switch (call.method) {
+      case "prs.comments.list":
+        return { comments };
+      case "prs.reviews.list":
+        return { reviews };
+      case "prs.review.summary":
+        return summary;
+      default:
+        return [];
+    }
+  };
+}
+
+const OPEN_GATE: ReviewSummary = { approvals: 1, changes_requested: 0, stale: 0, required: 1, can_merge: true, blocking: [] };
+
 const mrResponder = (source = "head-tip"): Responder => (call) => {
   switch (call.method) {
     case "prs.get":
@@ -117,7 +142,7 @@ const mrResponder = (source = "head-tip"): Responder => (call) => {
     case "blob.get":
       return BLOB;
     default:
-      return [];
+      return discussionResponder([], [], OPEN_GATE)(call);
   }
 };
 
@@ -139,9 +164,15 @@ async function settle(times = 2): Promise<void> {
   }
 }
 
-/** Mount a page in the shell's action-bar contract and render the footer
- *  centre band it registers -- that band is where the section strip lives. */
-async function mountPage(page: ReturnType<typeof defineComponent>, path: string) {
+/** Mount a page in the shell's action-bar contract and render the bands it
+ *  registers -- the footer centre (the section strip) and the header action
+ *  cluster (the merge / close buttons). A pinia passed in carries a session
+ *  identity the page should see; otherwise a fresh one is installed. */
+async function mountPage(
+  page: ReturnType<typeof defineComponent>,
+  path: string,
+  pinia = createPinia(),
+) {
   const pageRouter = makeRouter();
   await pageRouter.push(path);
   await pageRouter.isReady();
@@ -150,6 +181,9 @@ async function mountPage(page: ReturnType<typeof defineComponent>, path: string)
       const bar = provideActionBar();
       return () => (
         <div>
+          <div class="test-actions">
+            {bar.actions.value.flatMap((render) => render())}
+          </div>
           <div class="test-footer">
             {bar.footerCenter.value ? bar.footerCenter.value() : null}
           </div>
@@ -158,7 +192,7 @@ async function mountPage(page: ReturnType<typeof defineComponent>, path: string)
       );
     },
   });
-  const wrapper = mount(Host, { global: { plugins: [createPinia(), pageRouter] } });
+  const wrapper = mount(Host, { global: { plugins: [pinia, pageRouter] } });
   await settle();
   return { wrapper, pageRouter };
 }
@@ -196,6 +230,10 @@ describe("merge request sections", () => {
       expect(footer).toContain("Overview");
       expect(footer).toContain("Commits");
       expect(footer).toContain("Changes");
+      // The discussion is a section of the strip like the others: listed,
+      // and clicking it renders the PANEL (the gate and the composer), not
+      // merely the URL.
+      expect(footer).toContain("Discussion");
       // The default section is the overview: the request's own body.
       expect(wrapper.text()).toContain("Ship the feature behind a flag");
       const commitsTab = footerTab(wrapper, "Commits");
@@ -205,6 +243,14 @@ describe("merge request sections", () => {
       expect(pageRouter.currentRoute.value.query["tab"]).toBe("commits");
       expect(wrapper.text()).toContain("second commit");
       expect(wrapper.text()).not.toContain("Ship the feature behind a flag");
+      const discussionTab = footerTab(wrapper, "Discussion");
+      expect(discussionTab).toBeTruthy();
+      await discussionTab!.trigger("click");
+      await settle();
+      expect(pageRouter.currentRoute.value.query["tab"]).toBe("discussion");
+      expect(wrapper.find(".noa-review-gate").exists()).toBe(true);
+      expect(wrapper.find(".noa-comment-composer textarea").exists()).toBe(true);
+      expect(wrapper.text()).toContain("Review gate passed");
     } finally {
       wrapper.unmount();
     }
@@ -334,6 +380,400 @@ describe("merge request sections", () => {
     const { wrapper } = await mountPage(MergeRequestDetailView, "/merge-requests/7?tab=changes");
     try {
       expect(wrapper.text()).toContain("Comparing the merge snapshot against its first parent");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+});
+
+// Slice 3c's discussion tab on the real page: the composer posts through
+// `prs.comments.create` and the list grows newest-last; a verdict submits
+// through `prs.review.submit`, flips the reviewer pill and re-reads the
+// summary; the summary's blocking reasons render, the Overview chip links
+// into the tab and the header merge button wears the first reason while
+// staying enabled; a reader sees everything and writes nothing.
+
+describe("merge request discussion", () => {
+  let hub: FakeRpcHub;
+
+  const COMMENT: PrComment = { seq: 1, author: "bob", body: "first!", created_us: 1_700_000_000_000_000 };
+  const CHANGE_REQUEST: PrReview = { author: "bob", verdict: "changes_requested", head: "tree-a", created_us: 1 };
+  const BLOCKED: ReviewSummary = {
+    approvals: 0,
+    changes_requested: 1,
+    stale: 0,
+    required: 1,
+    can_merge: false,
+    blocking: ["needs 1 more approval", "bob requested changes"],
+  };
+  const OPEN: ReviewSummary = { approvals: 1, changes_requested: 0, stale: 0, required: 1, can_merge: true, blocking: [] };
+
+  beforeEach(() => {
+    installNoaI18n();
+    hub = new FakeRpcHub();
+    setRpcClientFactory(hub.factory);
+    window.localStorage.setItem("noa.server_base_url", "http://noa.test");
+    window.localStorage.setItem("noa.server_token", "test-token");
+  });
+
+  /** The record plus the discussion reads: the page's whole surface. */
+  function responder(comments: PrComment[], reviews: PrReview[], summary: ReviewSummary): Responder {
+    return (call) => (call.method === "prs.get" ? MR : discussionResponder(comments, reviews, summary)(call));
+  }
+
+  /** Mount the page as a given identity (the role the server granted). */
+  async function mountAs(identity: { name: string; role: "admin" | "operator" | "reader" }, path: string) {
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    useSessionStore().identity = identity;
+    return mountPage(MergeRequestDetailView, path, pinia);
+  }
+
+  const button = (wrapper: ReturnType<typeof mount>, label: string) =>
+    wrapper.findAll("button").find((candidate) => candidate.text() === label);
+
+  it("posts a comment on Enter and the list grows newest-last", async () => {
+    let comments: PrComment[] = [COMMENT];
+    hub.respond = (call) => {
+      if (call.method === "prs.comments.create") {
+        const posted = call.params as { body: string };
+        comments = [...comments, { seq: 2, author: "ada", body: posted.body, created_us: 2 }];
+        return comments[1];
+      }
+      return responder(comments, [], OPEN)(call);
+    };
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      expect(wrapper.text()).toContain("first!");
+      // An empty draft keeps the submit disabled.
+      expect(button(wrapper, "Comment")!.attributes("disabled")).toBeDefined();
+      const textarea = wrapper.find("textarea");
+      await textarea.setValue("  second  ");
+      await textarea.trigger("keydown", { key: "Enter" });
+      await settle();
+      // The draft is trimmed before it leaves; the server would refuse an
+      // empty one and trims anyway.
+      expect(hub.calls("prs.comments.create").map((call) => call.params)).toEqual([{ number: 7, body: "second" }]);
+      const bodies = wrapper.findAll(".noa-comment .noa-prose").map((node) => node.text());
+      expect(bodies).toEqual(["first!", "second"])
+      expect(wrapper.findAll(".noa-comment-author").map((node) => node.text())).toEqual(["bob", "ada"]);
+      expect((wrapper.find("textarea").element as HTMLTextAreaElement).value).toBe("");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("submits a verdict: the reviewer pill flips and the summary follows", async () => {
+    let reviews: PrReview[] = [CHANGE_REQUEST];
+    let summary = BLOCKED;
+    hub.respond = (call) => {
+      if (call.method === "prs.review.submit") {
+        reviews = [{ author: "ada", verdict: (call.params as { verdict: PrReview["verdict"] }).verdict, head: "tree-b", created_us: 2 }];
+        summary = OPEN;
+        return reviews[0];
+      }
+      return responder([], reviews, summary)(call);
+    };
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      // Blocked: the amber light, the count line, the server's reasons.
+      expect(wrapper.find(".noa-review-gate .hk-status-pill-warn").exists()).toBe(true);
+      expect(wrapper.text()).toContain("Merge blocked by review");
+      // The count nouns are inflected by their number: one change request.
+      expect(wrapper.text()).toContain("0 of 1 approvals · 1 change request");
+      expect(wrapper.findAll(".noa-review-reasons li").map((li) => li.text())).toEqual([
+        "needs 1 more approval",
+        "bob requested changes",
+      ]);
+
+      await button(wrapper, "Approve")!.trigger("click");
+      await settle();
+      expect(hub.calls("prs.review.submit").map((call) => call.params)).toEqual([{ number: 7, verdict: "approved" }]);
+      // The verdict landed: the page re-read the summary, the gate is open.
+      expect(hub.count("prs.review.summary")).toBe(2);
+      expect(wrapper.find(".noa-review-gate .hk-status-pill-ok").exists()).toBe(true);
+      expect(wrapper.text()).toContain("Review gate passed");
+      expect(wrapper.text()).toContain("1 of 1 approvals · 0 change requests");
+      expect(wrapper.find(".noa-review-reasons").exists()).toBe(false);
+      // The reviewer list carries the latest verdict with its pill; the
+      // chosen verdict is the primary button.
+      const mine = wrapper.findAll(".noa-reviewer").find((row) => row.text().includes("ada"));
+      expect(mine!.find(".hk-status-pill-ok").exists()).toBe(true);
+      expect(mine!.text()).toContain("Approved");
+      expect(button(wrapper, "Approve")!.classes("hk-btn-primary")).toBe(true);
+      expect(button(wrapper, "Request changes")!.classes("hk-btn-outline")).toBe(true);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("says how many approvals are for an older head when the head moved", async () => {
+    const STALE: ReviewSummary = {
+      approvals: 0,
+      changes_requested: 0,
+      stale: 1,
+      required: 1,
+      can_merge: false,
+      blocking: ["needs 1 more approval", "head has moved: 1 approval is for an older head"],
+    };
+    hub.respond = responder([], [], STALE);
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      expect(wrapper.find(".noa-review-gate .hk-status-pill-warn").exists()).toBe(true);
+      expect(wrapper.text()).toContain("1 approval(s) are for an older head");
+      // The reasons are still listed: the stale line explains the count, it
+      // does not replace the server's blocking reasons.
+      expect(wrapper.findAll(".noa-review-reasons li").map((li) => li.text())).toEqual([
+        "needs 1 more approval",
+        "head has moved: 1 approval is for an older head",
+      ]);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("the Overview chip links into the discussion and the header merge button wears the first reason", async () => {
+    hub.respond = responder([], [CHANGE_REQUEST], BLOCKED);
+    const { wrapper, pageRouter } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7");
+    try {
+      const chip = wrapper.find(".noa-review-chip");
+      expect(chip.exists()).toBe(true);
+      expect(chip.text()).toContain("Review: 0 of 1 approvals");
+      expect(chip.find(".hk-status-pill-warn").exists()).toBe(true);
+      await chip.trigger("click");
+      await settle();
+      expect(pageRouter.currentRoute.value.query["tab"]).toBe("discussion");
+
+      // The server is the gate: the button stays enabled, titled with the
+      // first blocking reason, and still fires the merge.
+      const merge = button(wrapper, "Merge (squash)")!;
+      expect(merge.attributes("disabled")).toBeUndefined();
+      expect(merge.attributes("title")).toBe("needs 1 more approval");
+      hub.respond = (call) => {
+        if (call.method === "prs.merge") throw statusRefusal(422, "merge blocked: 0 of 1 approvals (1 change request)")("prs.merge");
+        return responder([], [CHANGE_REQUEST], BLOCKED)(call);
+      };
+      await merge.trigger("click");
+      await settle();
+      expect(hub.calls("prs.merge")).toHaveLength(1);
+      expect(wrapper.text()).toContain("merge blocked: 0 of 1 approvals (1 change request)");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("a reader sees the discussion and writes nothing", async () => {
+    hub.respond = responder([COMMENT], [CHANGE_REQUEST], BLOCKED);
+    const { wrapper } = await mountAs({ name: "robin", role: "reader" }, "/merge-requests/7?tab=discussion");
+    try {
+      expect(wrapper.text()).toContain("Discussion is read-only for your role.");
+      expect(wrapper.find("textarea").exists()).toBe(false);
+      expect(button(wrapper, "Comment")).toBeUndefined();
+      expect(button(wrapper, "Approve")).toBeUndefined();
+      expect(button(wrapper, "Request changes")).toBeUndefined();
+      // Everything readable is still there.
+      expect(wrapper.text()).toContain("first!");
+      expect(wrapper.text()).toContain("Changes requested");
+      expect(wrapper.text()).toContain("Why the merge is blocked:");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("a summary that cannot load leaves the page standing and explains itself", async () => {
+    hub.respond = (call) => {
+      if (call.method === "prs.review.summary") throw statusRefusal(404, "head workspace 'work' of pull request #7 not found")("prs.review.summary");
+      return responder([COMMENT], [], OPEN)(call);
+    };
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      // The record (its header), the comments and the merge button all stand.
+      expect(wrapper.text()).toContain("#7 Add feature");
+      expect(wrapper.text()).toContain("first!");
+      const merge = button(wrapper, "Merge (squash)")!;
+      expect(merge.attributes("title")).toBeUndefined();
+      expect(wrapper.find(".noa-review-chip").exists()).toBe(false);
+      // The panel names the failure (the console's error copy) and offers
+      // the retry.
+      expect(wrapper.text()).toContain("Not found — The resource you asked for does not exist on this server.");
+      hub.respond = responder([COMMENT], [], OPEN);
+      await button(wrapper, "Retry")!.trigger("click");
+      await settle();
+      expect(wrapper.text()).toContain("Review gate passed");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("posts exactly once while a comment is in flight: Enter, click and Enter again", async () => {
+    // Hold the write: nothing the user does while it is in flight may
+    // produce a second `prs.comments.create` -- the `posting` guard is the
+    // defence, the disabled controls are its face.
+    let comments: PrComment[] = [COMMENT];
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    hub.respond = async (call) => {
+      if (call.method === "prs.comments.create") {
+        await held;
+        const posted = call.params as { body: string };
+        comments = [...comments, { seq: 2, author: "ada", body: posted.body, created_us: 2 }];
+        return comments[1];
+      }
+      return responder(comments, [], OPEN)(call);
+    };
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      const textarea = wrapper.find("textarea");
+      await textarea.setValue("once");
+      await textarea.trigger("keydown", { key: "Enter" });
+      await settle();
+      expect(hub.calls("prs.comments.create")).toHaveLength(1);
+      // In flight: the composer and the submit are disabled, and the button
+      // says so.
+      expect(wrapper.find("textarea").attributes("disabled")).toBeDefined();
+      const posting = button(wrapper, "Posting…")!;
+      expect(posting).toBeTruthy();
+      expect(posting.attributes("disabled")).toBeDefined();
+      // Enter again and click the submit: still the one call.
+      await wrapper.find("textarea").trigger("keydown", { key: "Enter" });
+      await posting.trigger("click");
+      await settle();
+      expect(hub.calls("prs.comments.create")).toHaveLength(1);
+      release();
+      await settle();
+      expect(hub.calls("prs.comments.create")).toHaveLength(1);
+      expect(wrapper.findAll(".noa-comment .noa-prose").map((node) => node.text())).toEqual(["first!", "once"]);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("absorbs two Enter presses dispatched in the same tick", async () => {
+    // The disabled control cannot be clicked twice (Vue Test Utils skips a
+    // disabled element), so the guard itself must be pinned: two keydowns
+    // dispatched synchronously on the textarea, before any re-render.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let created = 0;
+    hub.respond = async (call) => {
+      if (call.method === "prs.comments.create") {
+        created += 1;
+        await held;
+        return { seq: 2, author: "ada", body: "twice?", created_us: 2 };
+      }
+      return responder([COMMENT], [], OPEN)(call);
+    };
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      const textarea = wrapper.find("textarea");
+      await textarea.setValue("twice?");
+      const element = textarea.element as HTMLTextAreaElement;
+      element.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      element.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await settle();
+      expect(created).toBe(1);
+      expect(hub.calls("prs.comments.create")).toHaveLength(1);
+      release();
+      await settle();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("labels the verdict button as submitting while its verdict is in flight", async () => {
+    let reviews: PrReview[] = [];
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    hub.respond = async (call) => {
+      if (call.method === "prs.review.submit") {
+        await held;
+        reviews = [{ author: "ada", verdict: "approved", head: "tree-b", created_us: 2 }];
+        return reviews[0];
+      }
+      return responder([], reviews, OPEN)(call);
+    };
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      await button(wrapper, "Approve")!.trigger("click");
+      await settle();
+      // The active verdict wears the submitting label; both verdicts are
+      // disabled while one is in flight.
+      const submitting = button(wrapper, "Submitting…")!;
+      expect(submitting).toBeTruthy();
+      expect(submitting.attributes("disabled")).toBeDefined();
+      expect(button(wrapper, "Approve")).toBeUndefined();
+      expect(button(wrapper, "Request changes")!.attributes("disabled")).toBeDefined();
+      expect(hub.calls("prs.review.submit")).toHaveLength(1);
+      release();
+      await settle();
+      expect(button(wrapper, "Approve")).toBeTruthy();
+      expect(button(wrapper, "Submitting…")).toBeUndefined();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("a request that is no longer open shows its discussion and writes nothing", async () => {
+    for (const state of ["merged", "closed"]) {
+      hub.respond = (call) =>
+        call.method === "prs.get" ? { ...MR, state } : responder([COMMENT], [CHANGE_REQUEST], BLOCKED)(call);
+      const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+      try {
+        // Not the role note: the state is why.
+        expect(wrapper.text()).toContain("The request is no longer open, so the discussion is read-only.");
+        expect(wrapper.text()).not.toContain("for your role");
+        expect(wrapper.find("textarea").exists()).toBe(false);
+        expect(button(wrapper, "Comment")).toBeUndefined();
+        expect(button(wrapper, "Approve")).toBeUndefined();
+        expect(button(wrapper, "Request changes")).toBeUndefined();
+        // Everything readable is still there.
+        expect(wrapper.text()).toContain("first!");
+        expect(wrapper.text()).toContain("Changes requested");
+        expect(wrapper.text()).toContain("Why the merge is blocked:");
+      } finally {
+        wrapper.unmount();
+      }
+    }
+  });
+
+  it("an unreadable base policy is a closed gate: a red light and the server's reason", async () => {
+    const reason =
+      "base policy is unreadable: TOML parse error at line 2, column 24: invalid type: string \"one\", expected u32 (.noa/policy.toml), fix it on the base branch";
+    hub.respond = responder([], [], { approvals: 0, changes_requested: 0, stale: 0, required: null, can_merge: false, blocking: [reason] });
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7");
+    try {
+      // The chip carries the red light without a number; the header button
+      // wears the reason.
+      const chip = wrapper.find(".noa-review-chip");
+      expect(chip.exists()).toBe(true);
+      expect(chip.text()).toContain("Review");
+      expect(chip.find(".hk-status-pill-error").exists()).toBe(true);
+      expect(button(wrapper, "Merge (squash)")!.attributes("title")).toBe(reason);
+      await chip.trigger("click");
+      await settle();
+      expect(wrapper.find(".noa-review-gate .hk-status-pill-error").exists()).toBe(true);
+      expect(wrapper.text()).toContain("Merge blocked by review");
+      expect(wrapper.text()).toContain("Merge policy unreadable · 0 approvals · 0 change requests");
+      expect(wrapper.findAll(".noa-review-reasons li").map((li) => li.text())).toEqual([reason]);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("an ungated policy shows the ungated line and a neutral light", async () => {
+    hub.respond = responder([], [CHANGE_REQUEST], { approvals: 0, changes_requested: 1, stale: 0, required: 0, can_merge: true, blocking: [] });
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      expect(wrapper.text()).toContain("No approval gate · 0 approvals · 1 change request");
+      expect(wrapper.find(".noa-review-gate .hk-status-pill-unknown").exists()).toBe(true);
+      expect(wrapper.find(".noa-review-reasons").exists()).toBe(false);
+      expect(button(wrapper, "Merge (squash)")!.attributes("title")).toBeUndefined();
     } finally {
       wrapper.unmount();
     }

@@ -21,7 +21,20 @@ head: string,
 /**
  * Snapshot id of the base head at creation time (three-way merge base).
  */
-base_snapshot: string, author: string, 
+base_snapshot: string, 
+/**
+ * The author name the CLIENT sent at creation: free text, shown as the
+ * request's author and nothing more. It is NOT an identity.
+ */
+author: string, 
+/**
+ * The identity NAME that created the record (the connection on either
+ * lane), stamped by the server over whatever the body carried. The review
+ * gate excludes this name's own verdicts, so a self-approval cannot
+ * count whatever `author` says. `None` only on records written before the
+ * field existed, which fall back to `author`.
+ */
+created_by?: string | null, 
 /**
  * Unix seconds.
  */
