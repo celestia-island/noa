@@ -202,7 +202,7 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.canMerge": "合併閘已通過",
   "noa::mr.review.summary.blocked": "合併被審批阻止",
   "noa::mr.review.summary.blocking": "合併被阻止的原因：",
-  "noa::mr.review.summary.stale": "有 {count} 個裁決針對較舊的 head",
+  "noa::mr.review.summary.stale": "有 {count} 個批准針對較舊的 head",
   "noa::mr.review.overviewChip": "審批：{approvals} / {required} 個批准",
 
   // ── change sets and the file viewer ──────────────────────────────

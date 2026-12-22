@@ -45,11 +45,12 @@ RPC 由 `ctx.auth` 取）盖上的名字，**永远覆盖**客户端在 body 里
 → 422 `merge blocked: base policy is unreadable: …`（fail closed，绝不当成无闸）**；
 head / base 工作区或快照缺失 → 404。策略只认 `.noa/policy.toml` 这一个确切路径，别处的
 `policy.toml` 不会顶替它。
-**落地策略不得变弱**：合并树算好、快照写入之前，服务端会从**合并后的树**再读一遍策略；若 base 侧
-`required_approvals = N > 0`，而合并结果缺失策略、读不出来、或要求 `M < N`，则 422
-`merge blocked: this merge would weaken .noa/policy.toml (required_approvals N -> M)`
-（缺失/读不出来时 M 写作 `missing` / `unreadable`）。base 本身没有要求（0 或缺省）时不存在“变弱”，
-PR 新增一条策略可以照常落地。
+**落地策略不得变弱**：合并树算好、快照写入之前，服务端会从**合并后的树**再读一遍策略，
+对 `[merge]` 里**每一条闸**逐项比较（`MergeRules::weakening_of`，穷举解构——以后新增闸漏比即编译失败）：
+`required_approvals` 变小、或 `require_verify_claim` 由 true 变 false，都算变弱，422
+`merge blocked: this merge would weaken .noa/policy.toml (required_approvals 1 -> 0)` / `(require_verify_claim true -> false)`；
+合并结果读不出来同样 422。缺 `[merge]` 表与全默认表是**同一种闸状态**，删掉一段空表不算变弱。
+base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可以照常落地。
 **策略形状只认一个**：两种存储形状（根条目 `root .noa/policy.toml` 与 `.noa` 树里的
 `nested .noa/policy.toml`）**同时存在即拒绝**（即使内容相同）——否则下一次只改其中一种形状，就会让
 之后每次合并都 422 且原因很难看出来。`.noa` 存在但不是树（符号链接、gitlink、普通 blob）同样拒绝，

@@ -204,7 +204,7 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.canMerge": "Review gate passed",
   "noa::mr.review.summary.blocked": "Merge blocked by review",
   "noa::mr.review.summary.blocking": "Why the merge is blocked:",
-  "noa::mr.review.summary.stale": "{count} verdict(s) are for an older head",
+  "noa::mr.review.summary.stale": "{count} approval(s) are for an older head",
   "noa::mr.review.overviewChip": "Review: {approvals} of {required} approvals",
 
   // ── change sets and the file viewer ──────────────────────────────

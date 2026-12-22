@@ -507,7 +507,7 @@ describe("merge request discussion", () => {
     }
   });
 
-  it("says how many verdicts are for an older head when the head moved", async () => {
+  it("says how many approvals are for an older head when the head moved", async () => {
     const STALE: ReviewSummary = {
       approvals: 0,
       changes_requested: 0,
@@ -520,7 +520,7 @@ describe("merge request discussion", () => {
     const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
     try {
       expect(wrapper.find(".noa-review-gate .hk-status-pill-warn").exists()).toBe(true);
-      expect(wrapper.text()).toContain("1 verdict(s) are for an older head");
+      expect(wrapper.text()).toContain("1 approval(s) are for an older head");
       // The reasons are still listed: the stale line explains the count, it
       // does not replace the server's blocking reasons.
       expect(wrapper.findAll(".noa-review-reasons li").map((li) => li.text())).toEqual([

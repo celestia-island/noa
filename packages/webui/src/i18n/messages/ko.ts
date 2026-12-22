@@ -202,7 +202,7 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.canMerge": "리뷰 게이트 통과",
   "noa::mr.review.summary.blocked": "리뷰로 인해 병합 차단됨",
   "noa::mr.review.summary.blocking": "병합이 차단된 이유:",
-  "noa::mr.review.summary.stale": "{count}개의 판정이 이전 head에 대한 것입니다",
+  "noa::mr.review.summary.stale": "{count}개의 승인이 이전 head에 대한 것입니다",
   "noa::mr.review.overviewChip": "리뷰: 승인 {approvals} / {required}",
 
   // ── change sets and the file viewer ──────────────────────────────

@@ -551,35 +551,25 @@ pub async fn merge_pr(
             crate::server::policy::load_policy_from_noa_tree(&object_store, &merged_tree_id.0)
                 .await
                 .map_err(err_json)?;
-        // EVERY guard in `[merge]` is compared, not just the approval count:
-        // a merge that keeps `required_approvals` but drops
-        // `require_verify_claim` weakens the trust root exactly as much. The
-        // predicate is written as "nothing may go from on to off" so a guard
-        // added later is covered the day it lands.
+        // EVERY guard in `[merge]` is compared (`MergeRules::weakening_of`
+        // destructures the struct exhaustively, so a guard added later cannot
+        // be forgotten). A missing `[merge]` table and an all-default one are
+        // the same gate state, so deleting a vacuous section is not a
+        // weakening — only a guard going on -> off is.
         let weakened_reason = match merged_policy {
-            PolicyRead::Malformed(reason) => {
-                Some(format!("the merged policy is unreadable ({reason})"))
-            }
-            PolicyRead::Parsed(merged) => match merged.merge.as_ref() {
-                None => Some("the merged tree has no [merge] policy".to_string()),
-                Some(landed) => {
-                    let mut reasons = Vec::new();
-                    if landed.required_approvals < base_rules.required_approvals {
-                        reasons.push(format!(
-                            "required_approvals {} -> {}",
-                            base_rules.required_approvals, landed.required_approvals
-                        ));
-                    }
-                    if base_rules.require_verify_claim && !landed.require_verify_claim {
-                        reasons.push("require_verify_claim true -> false".to_string());
-                    }
-                    if reasons.is_empty() {
-                        None
-                    } else {
-                        Some(reasons.join("; "))
-                    }
+            PolicyRead::Malformed(reason) => Some(format!(
+                "the merged policy is unreadable ({})",
+                crate::server::policy::unreadable_reason(&reason)
+            )),
+            PolicyRead::Parsed(merged) => {
+                let landed = merged.merge.clone().unwrap_or_default();
+                let reasons = base_rules.weakening_of(&landed);
+                if reasons.is_empty() {
+                    None
+                } else {
+                    Some(reasons.join("; "))
                 }
-            },
+            }
         };
         if let Some(reason) = weakened_reason {
             return Err((
@@ -1703,7 +1693,7 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(
             body["error"],
-            "merge blocked: this merge would weaken .noa/policy.toml (the merged tree has no [merge] policy)"
+            "merge blocked: this merge would weaken .noa/policy.toml (required_approvals 1 -> 0)"
         );
         assert_pr_open(&app).await;
 
@@ -1739,7 +1729,7 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(
             body["error"],
-            "merge blocked: this merge would weaken .noa/policy.toml (the merged policy is unreadable (TOML parse error at line 1, column 7\n  |\n1 | [merge\n  |       ^\nunclosed table, expected `]`\n))"
+            "merge blocked: this merge would weaken .noa/policy.toml (the merged policy is unreadable (base policy is unreadable: TOML parse error at line 1, column 7: unclosed table, expected `]` (.noa/policy.toml)))"
         );
 
         // Raising the requirement is not weakening.
@@ -1756,6 +1746,43 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["state"], "merged");
 
+        /// Record a `kind = "verify"` run for a tree hash straight in the
+        /// registry: the claim the verify gate looks for. Which route records
+        /// it is not what these tests test.
+        /// The tree hash the head workspace currently points at.
+        async fn workspaces_head_tree(app: &Router, db: &Arc<redb::Database>) -> String {
+            let _ = app;
+            let state = AppState::new(Arc::clone(db));
+            let ws = state
+                .workspace_manager()
+                .unwrap()
+                .get("feat-x")
+                .await
+                .unwrap()
+                .unwrap();
+            let snap = state.snapshot_store().unwrap().get(&ws.head).await.unwrap();
+            snap.tree_hash
+        }
+        async fn claim_verify(db: &Arc<redb::Database>, pr: u64, head: &str) {
+            let state = AppState::new(Arc::clone(db));
+            let repo = state.pr_store.get(pr).await.unwrap().unwrap().repo;
+            state
+                .run_registry
+                .record(crate::server::run_registry::RunRecord {
+                    repo: repo.to_string(),
+                    number: 0,
+                    head_sha: head.to_string(),
+                    kind: "verify".to_string(),
+                    status: "success".to_string(),
+                    actor: "verify-bot".to_string(),
+                    started_us: 1,
+                    finished_us: Some(2),
+                    log_ref: None,
+                    summary: None,
+                })
+                .await
+                .unwrap();
+        }
         // A base with no requirement grants nothing to weaken: a PR that
         // ADDS one merges (and the new one governs the next merge).
         let (_tmp, db, app) = make_app().await;
@@ -1769,5 +1796,42 @@ mod tests {
         let (status, body) = merge(&app).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["state"], "merged");
+
+        // Deleting an ALL-DEFAULT [merge] section is not a weakening: a
+        // missing table and a vacuous one leave the same guards off, so the
+        // merge proceeds.
+        let (_tmp, db, app) = make_app().await;
+        seed_open_pr_with_base_policy(
+            &app,
+            &db,
+            "[merge]\nrequired_approvals = 0\nrequire_verify_claim = false\n",
+            Some(""),
+        )
+        .await;
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["state"], "merged");
+
+        // Dropping the verify-claim guard while the approval count stands is a
+        // weakening all the same, and the reason names that field.
+        let (_tmp, db, app) = make_app().await;
+        let number = seed_open_pr_with_base_policy(
+            &app,
+            &db,
+            "[merge]\nrequired_approvals = 1\nrequire_verify_claim = true\n",
+            Some("[merge]\nrequired_approvals = 1\nrequire_verify_claim = false\n"),
+        )
+        .await;
+        review(&db, number, "bob", ReviewVerdict::Approved).await;
+        // The verify guard is ON in the base, so the claim must exist or the
+        // merge stops on THAT gate before the policy comparison is reached.
+        let head_tree = workspaces_head_tree(&app, &db).await;
+        claim_verify(&db, number, &head_tree).await;
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            "merge blocked: this merge would weaken .noa/policy.toml (require_verify_claim true -> false)"
+        );
     }
 }

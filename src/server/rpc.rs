@@ -3747,6 +3747,16 @@ mod tests {
         assert_eq!(body["error"]["data"]["http_status"], 422, "{body}");
         let message = body["error"]["message"].as_str().unwrap();
         assert!(message.contains("head has moved"), "{message}");
+        // The reasons ride the RPC lane too (not REST only): the console
+        // explains a blocked merge from this list.
+        assert_eq!(
+            body["error"]["data"]["blocking"],
+            json!([
+                "head has moved: 1 approval is for an older head",
+                "needs 1 more approval"
+            ]),
+            "{body}"
+        );
 
         // Re-reviewing the CURRENT head counts again.
         submit(&bob, "approved").await;

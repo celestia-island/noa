@@ -48,6 +48,26 @@ pub struct MergeRules {
     pub required_approvals: u32,
 }
 
+impl MergeRules {
+    pub fn weakening_of(&self, landed: &MergeRules) -> Vec<String> {
+        let MergeRules {
+            require_verify_claim,
+            required_approvals,
+        } = *self;
+        let mut reasons = Vec::new();
+        if landed.required_approvals < required_approvals {
+            reasons.push(format!(
+                "required_approvals {} -> {}",
+                required_approvals, landed.required_approvals
+            ));
+        }
+        if require_verify_claim && !landed.require_verify_claim {
+            reasons.push("require_verify_claim true -> false".to_string());
+        }
+        reasons
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PushRules {
     /// Scan added/changed blob contents for credential shapes (PEM
