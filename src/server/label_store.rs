@@ -30,7 +30,9 @@ use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
 use crate::error::Result;
 
-const LABELS: TableDefinition<&str, &[u8]> = TableDefinition::new("labels");
+/// The catalog table. `pub(crate)` so `IssueStore::labels_of` /
+/// `IssueStore::set_labels` validate and resolve against the SAME catalog.
+pub(crate) const LABELS: TableDefinition<&str, &[u8]> = TableDefinition::new("labels");
 const PR_LABELS: TableDefinition<(u64, &str), &[u8]> = TableDefinition::new("pr_labels");
 
 /// Longest label name accepted, in characters (the alphabet is ASCII).
@@ -234,6 +236,26 @@ impl LabelStore {
                     .collect();
                 for (pr, label) in &doomed {
                     rows.remove((*pr, label.as_str()))?;
+                }
+            }
+            {
+                // The issue side of the cascade: every `issue_labels` row
+                // naming the deleted label goes in the SAME write transaction.
+                let mut rows = txn.open_table(crate::server::issue_store::ISSUE_LABELS)?;
+                let doomed: Vec<(u64, String)> = rows
+                    .iter()?
+                    .map(|entry| {
+                        entry.map(|(key, _)| {
+                            let (issue, label) = key.value();
+                            (issue, label.to_string())
+                        })
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .filter(|(_, label)| *label == name)
+                    .collect();
+                for (issue, label) in &doomed {
+                    rows.remove((*issue, label.as_str()))?;
                 }
             }
             txn.commit()?;

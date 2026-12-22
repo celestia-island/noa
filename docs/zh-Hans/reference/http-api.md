@@ -98,7 +98,8 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 （其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余五个没有）直接读存储，见下文解析规则；
 随后五个是 PR 评审模型（评论、审批与合并闸摘要），同样没有 REST 对等端点，其写方法以**连接身份**为作者；
 再后面六个是标签（目录、PR 归属与列表批量读），同样只在 RPC 车道；
-最后六个是里程碑（目录、PR 的唯一里程碑与列表批量读），也只在 RPC 车道。
+接着六个是里程碑（目录、PR 的唯一里程碑与列表批量读）与四个人员方法（经办人与评审者），也只在 RPC 车道；
+最后八个是 issue 追踪（issue 列表/详情、创建/更新、关闭/重开、评论与标签），同样只在 RPC 车道。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
 （浏览器 WebSocket 唯一可用的承载）。bootstrap token 与用户 token 走同一条判定（常量时间），
@@ -157,9 +158,17 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `prs.reviewers.set` | — | write |
 | `prs.assignee.bulk` | — | read |
 | `prs.reviewers.bulk` | — | read |
+| `issues.list` | — | read |
+| `issues.get` | — | read |
+| `issues.create` | — | write |
+| `issues.update` | — | write |
+| `issues.close` | — | write |
+| `issues.reopen` | — | write |
+| `issues.comments.create` | — | write |
+| `issues.labels.set` | — | write |
 
 参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那十六个方法的结果就是对应 REST 响应的 JSON 体
-（例如 `repos.list` 返回 `{"repos": [...]}`）；其余三十个方法（仓库引用两个、浏览/比较七个、评审五个、标签六个、里程碑六个、人员四个）的形状见下。
+（例如 `repos.list` 返回 `{"repos": [...]}`）；其余三十八个方法（仓库引用两个、浏览/比较七个、评审五个、标签六个、里程碑六个、人员四个、issue 八个）的形状见下。
 
 浏览/比较七个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`、`diff.file`
 在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
@@ -264,8 +273,8 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
 - `labels.list {}`：返回 `{ labels: LabelRecord[] }`，按名称升序（read）。
 - `labels.create { name, color, description? }`（write）：新建目录标签并返回 `LabelRecord`；名称/颜色/描述不合法
   或重名（大小写不敏感）→ `-32602`，消息给出原因，不写入任何东西。
-- `labels.delete { name }`（write）：删除目录行并**级联**删除每条引用它的 `pr_labels` 行——与目录删除在
-  **同一个写事务**里，所以不会留下穿着目录已不认识的标签的 PR；返回 `{ deleted: bool }`
+- `labels.delete { name }`（write）：删除目录行并**级联**删除每条引用它的 `pr_labels` 与 `issue_labels` 行——与目录删除在
+  **同一个写事务**里，所以不会留下穿着目录已不认识的标签的 PR 或 issue；返回 `{ deleted: bool }`
   （目录里没有该名称 → 404；名称按大小写不敏感匹配）。
 - `prs.labels.list { number }`：返回 `{ labels: LabelRecord[] }`，按名称升序；目录行已不在的归属行被
   **跳过**，不凭空造记录。
@@ -326,6 +335,29 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   每一份 `reviewers` 名单去掉 TA，并且**删掉 TA 投下的全部评审裁决与评论**（`pr_reviews` / `pr_comments` 行）——全部与注册表删除在**同一个写事务**里提交（要么都成要么都不成），
   所以已删除评审者的批准不再计数、请求修改不再否决，RPC 这边也不再读到悬空的名字；清掉的是字段本身而不是隐藏——同名用户重建后，任何 PR 都不会重新指回 TA。
   四个计数（作为经办人 / 作为评审者清掉多少条、删掉多少条裁决与评论）是注册表这次删除的返回值；REST 仍是裸 204（204 不带响应体）。
+issue 八个同样只在 RPC 车道，直接读写 issue 存储（三张 redb 表：`issues` 以自增的 `number` 为键；
+`issue_comments` 键 `(issue, seq)`；`issue_labels` 键 `(issue, name)`、值为空）。`IssueRecord = { number, project, title, body, author, state, created_us, updated_us }`，
+`state` ∈ `open|closed`；`author` 恒为**连接身份**的名字（`me` 的来源），从不是 token。
+`IssueComment = { seq, author, body, created_us }`，`seq` 是**每 issue 独立**的自增序号（从 1 起）。
+未知 issue 一律 404（`-32602` 带 `data.http_status = 404`；存在性先于字段校验：号码不存在时，即使字段也不合法，答案仍是 404；JSON 类型/结构错误在进处理器前就已被拒）：
+
+- `issues.list { project?, state? }`（read）：返回 `{ issues: IssueRecord[], truncated: bool }`，按 `number` 升序；
+  `project` 按存储值**精确匹配**、缺省或空串 = 不过滤；`state` ∈ `open|closed`（去空白、**大小写不敏感**）、缺省或空串 = 全部，其他拼写 → `-32602`。
+  没有分页：最多返回 500 条，更多匹配时 `truncated: true`。
+- `issues.get { number }`（read）：返回 `{ issue: IssueRecord, labels: LabelRecord[], comments: IssueComment[] }`——
+  label 按名称升序（目录行已不在的归属行被跳过），comment 按 `seq` 升序（最早在前）。
+- `issues.create { project, title, body }`（write）：新建 issue 并返回 `IssueRecord`；`author` 恒为连接身份（params 里带的 `author` 一律忽略）；
+  `project` 去首尾空白后 1–64 字符，`title` 去首尾空白后 1–200 字符，`body` 去首尾空白后最多 64 KiB——不合法 → `-32602` 消息给出原因，什么都不写。
+  新 issue 的 `state = open`，`created_us = updated_us` 为服务端当前微秒。
+- `issues.update { number, title?, body? }`（write）：**只改给出的字段**（缺省或 `null` = 保持原值）；给出的字段先全部校验（标题 1–200 字符、正文 ≤ 64 KiB），
+  不合法 → `-32602` 且一个字段都不改；真正改写时 `updated_us` 置为当前微秒；两个字段都缺省、或给出的值都与存储值相同，则原样返回记录且不动 `updated_us`。返回存储后的 `IssueRecord`。
+- `issues.close { number }` / `issues.reopen { number }`（write）：把状态改为 `closed` / `open`；**幂等**——对已经处于目标状态的 issue
+  原样返回同一记录且不动 `updated_us`，真正的状态转换才更新 `updated_us`；返回存储后的 `IssueRecord`。
+- `issues.comments.create { number, body }`（write）：以连接身份追加评论（params 里的 `author` 忽略）；`body` 去首尾空白后非空且 ≤ 16 KiB，
+  否则 `-32602`（消息给出上限）；`seq` 由存储按每 issue 自增分配；返回新存的 `IssueComment`。评论不受 issue 状态限制（关闭后仍可评论）。
+- `issues.labels.set { number, labels: string[] }`（write）：**整体替换**该 issue 的标签集合（一个写事务内先删旧行再插新行，规则与 `prs.labels.set` 相同：
+  输入去重、转小写并按名称排序；每个名称都必须存在于标签目录，否则 `-32602` 点名未知名称且一个都不写，原集合保持不动）；
+  返回 `{ labels: LabelRecord[] }`（存储后的集合，按名称排序）。
 `#[derive(TS)]` 在 `cargo test` 时导出到 `packages/webui/src/bindings/`（每类型一个文件），
 测试还会核对 bindings 目录里的文件与 `#[ts(export_to)]` 声明**完全一致**（无缺、无孤儿）。
 改了 Rust 结构而不提交生成的 TS，CI 会红。

@@ -65,6 +65,9 @@ pub struct AppState {
     /// `pr_store`: construction takes the writer lock once at startup
     /// instead of per request.
     pub milestone_store: crate::server::milestone_store::MilestoneStore,
+    /// Issue tracker (slice 4e): issues, their comments and label
+    /// attachments — cached for the same reason as `pr_store`.
+    pub issue_store: crate::server::issue_store::IssueStore,
     /// `diff.file`'s line-diff lane: the permit pool that bounds how many
     /// line diffs run at once (see `rpc::DIFF_FILE_SLOTS`). The server
     /// binary owns ONE `AppState`, so one pool per process; tests get one
@@ -90,6 +93,8 @@ impl AppState {
                 .expect("label store init is startup-critical"),
             milestone_store: crate::server::milestone_store::MilestoneStore::new(Arc::clone(&db))
                 .expect("milestone store init is startup-critical"),
+            issue_store: crate::server::issue_store::IssueStore::new(Arc::clone(&db))
+                .expect("issue store init is startup-critical"),
             diff_file_slots: Arc::new(tokio::sync::Semaphore::new(
                 crate::server::rpc::DIFF_FILE_SLOTS,
             )),
