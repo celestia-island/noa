@@ -130,7 +130,8 @@ export interface NoaGateway {
   diffPr(params: DiffPrParams): Promise<DiffPrResult>;
   /** The line hunks of ONE file between two snapshots (`diff.file`): the
    *  pair `diffPr` named plus the path. `binary` and `truncated` each
-   *  preclude hunks -- the server never diffs partial content. */
+   *  preclude hunks -- a cap is a verdict, never partial content -- and a
+   *  gitlink on either side answers `binary`. */
   diffFile(params: DiffFileParams): Promise<DiffFileResult>;
   listSnapshots(): Promise<SnapshotRecord[]>;
   listWorkspaces(): Promise<WorkspaceRecord[]>;

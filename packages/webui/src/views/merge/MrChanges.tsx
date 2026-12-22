@@ -13,12 +13,17 @@
 // gutters, the addition/deletion tints and the syntax highlighting are the
 // family's surface, not this panel's. One file is open at a time and the
 // open one is `?file=`, so a link lands on the change it names. A deleted
-// path has no head content by definition: its panel says so and reads
-// nothing. An ADDED file expands the same way (its whole body reads as
-// additions) AND keeps the viewer affordance, since the head file whole is
-// what a reader of a new file wants. The diff's `source` is shown beside the
-// file count: a merged request compares its merge snapshot against its first
-// parent, and a view that hid that would be claiming a pair it did not use.
+// path expands into the server's deletion hunks (all deletions, because the
+// head has no such file) -- what was removed, inline, not a verdict about
+// it. An ADDED file expands the same way (its whole body reads as additions)
+// AND keeps the viewer affordance, since the head file whole is what a
+// reader of a new file wants; a BINARY file keeps it too, because the
+// panel's copy points at the HEAD snapshot. The diff's `source` is shown
+// beside the file count: a merged request compares its merge snapshot
+// against its first parent, and a view that hid that would be claiming a
+// pair it did not use. When the compared pair itself changes under an open
+// panel (a merge, a re-read), the panel re-reads its hunks: a panel showing
+// the old pair under a summary naming the new one is a lie.
 
 import { computed, defineComponent, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
@@ -152,21 +157,22 @@ export const MrChanges = defineComponent({
     const openPath = ref<string | null>(null);
     const panel = ref<PanelState>({ kind: "loading" });
     /** Bumped per open, BEFORE anything is written: a slow read must not
-     *  overwrite a newer file's panel -- and a deleted path, which reads
-     *  nothing, must still bump it, so an earlier read in flight is already
-     *  stale when it lands. */
+     *  overwrite a newer file's panel -- and an open that reads nothing must
+     *  still bump it, so an earlier read in flight is already stale when it
+     *  lands. */
     let panelSeq = 0;
 
-    /** Open (or close) the panel for a path the list names. A deleted path
-     *  reads nothing; anything else loads its hunks for the pair `diff.pr`
-     *  named. */
+    /** Open (or close) the panel for a path the list names: load its hunks
+     *  for the pair `diff.pr` named -- a deleted path included, whose answer
+     *  is all deletions. A path this list does not name has no diff, and a
+     *  path the list DROPS closes the panel (see the watch below). */
     async function loadPanel(path: string | null): Promise<void> {
       const seq = ++panelSeq;
       openPath.value = path;
       if (path === null) return;
       const file = files.value.find((candidate) => candidate.path === path);
-      if (!file || file.kind === "deleted") {
-        // The head tree no longer has this path: there is nothing to read.
+      if (!file) {
+        // A path the list does not name has nothing to read.
         panel.value = { kind: "deleted" };
         return;
       }
@@ -206,20 +212,33 @@ export const MrChanges = defineComponent({
       return typeof raw === "string" && raw !== "" ? raw : null;
     });
 
+    /** The compared pair `diff.pr` named. It moves under a mounted panel --
+     *  a merged request compares its snapshot against its first parent -- so
+     *  the panel's hunks must be re-read with it. */
+    const comparedPair = () => [diff.data.value?.base ?? null, diff.data.value?.head ?? null];
+
     // `?file=` opens that file once the list names it (a link into the
     // Changes tab, or back / forward); a path this request does not change
     // opens nothing. The route drives the panel here, so no query is written
-    // back. A re-read that no longer lists the open file closes it, URL too.
+    // back. Two re-reads also drive it: a list that no longer names the open
+    // file closes the panel (URL too), and a pair that moved re-reads it --
+    // hunks fetched for one pair must never stand under a summary naming
+    // another.
     watch(
-      [requestedFile, files],
-      ([wanted, list]) => {
+      [requestedFile, files, comparedPair],
+      ([wanted, list, pair], previous) => {
         const open = openPath.value;
         if (open !== null && !list.some((file) => file.path === open)) {
           void loadPanel(null);
           if (wanted === open) syncFileQuery(null);
           return;
         }
-       if (wanted === open) return;
+        const was = previous?.[2] as [string | null, string | null] | undefined;
+        if (open !== null && was && (pair[0] !== was[0] || pair[1] !== was[1])) {
+          void loadPanel(open);
+          return;
+        }
+        if (wanted === open) return;
         // A `?file=` the list does not name (not yet, or never) shows
         // nothing: the panel never claims a file the URL did not ask for.
         if (wanted === null || !list.some((file) => file.path === wanted)) {
@@ -227,9 +246,9 @@ export const MrChanges = defineComponent({
           return;
         }
         void loadPanel(wanted);
-     },
-     { immediate: true },
-   );
+      },
+      { immediate: true },
+    );
 
     // One section per kind, with the count in its band; an empty kind keeps
     // no band at all (a "Deleted (0)" heading is noise, not information).
@@ -280,7 +299,20 @@ export const MrChanges = defineComponent({
       }
     }
 
-    // ── the file viewer (an ADDED row keeps it: the head file whole) ───
+    /** Whether a row offers the HEAD-file viewer. An ADDED file's whole body
+     *  is new, and a BINARY file's panel copy points at the HEAD snapshot --
+     *  the two cases where the head file whole is what the reader wants. */
+    function offersHeadFile(file: ChangesRow): boolean {
+      if (file.kind === "added") return true;
+      const state = panel.value;
+      return (
+        openPath.value === file.path &&
+        state.kind === "ready" &&
+        state.result.binary
+      );
+    }
+
+    // ── the file viewer (an ADDED row keeps it, and a BINARY one) ──────
     const viewerOpen = ref(false);
     const viewerPath = ref("");
     const viewerState = ref<FileViewerState>({ kind: "loading" });
@@ -371,7 +403,7 @@ export const MrChanges = defineComponent({
                           >
                             {file.path}
                           </button>
-                          {file.kind === "added" ? (
+                          {offersHeadFile(file) ? (
                             <HkButton variant="ghost" size="xs" onClick={() => void openFile(file)}>
                               {t("mr.changes.openHeadFile")}
                             </HkButton>

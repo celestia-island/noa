@@ -6,11 +6,12 @@ import type { DiffHunk } from "./diff_hunk";
  * reason there are none.
  *
  * `binary` and `truncated` each preclude hunks: a file that is not text
- * answers `binary: true` and no hunks; a file past [MAX_RPC_BLOB_BYTES] on
- * either side, or a diff past [MAX_DIFF_FILE_HUNKS] / [MAX_DIFF_FILE_LINES],
- * answers `truncated: true` and no hunks -- partial content is never
- * diffed. A file whose two sides are equal answers `hunks: []` with both
- * flags false.
+ * (or a gitlink on either side) answers `binary: true` and no hunks; a
+ * file past [MAX_RPC_BLOB_BYTES] on either side, a side past
+ * [MAX_DIFF_FILE_INPUT_LINES], or a diff past [MAX_DIFF_FILE_HUNKS] /
+ * [MAX_DIFF_FILE_LINES], answers `truncated: true` and no hunks -- a cap
+ * is a verdict, never partial content. A file whose two sides are equal
+ * answers `hunks: []` with both flags false.
  */
 export type DiffFileResult = { 
 /**
@@ -18,11 +19,13 @@ export type DiffFileResult = {
  */
 path: string, 
 /**
- * The file is not text (invalid UTF-8 or a NUL byte).
+ * The file is not text (invalid UTF-8 or a NUL byte on either side), or
+ * a gitlink on either side.
  */
 binary: boolean, 
 /**
- * The diff was refused as too large (see the type docs).
+ * The diff was refused as too large (see the type docs); no hunks come
+ * with it.
  */
 truncated: boolean, 
 /**

@@ -170,16 +170,19 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   `tree_hash`，再 `tree.list { hash: tree_hash }`，其中 `entries[].id` 才是 `blob.get`
   要的 hash（快照 id 不是 tree / blob hash）。
 - `diff.snapshots { base, head }`：同样的 `files[]`，没有 PR 包装（供分支 / 提交对比）。
-- `diff.file { base, head, path }`：**一个文件的逐行 hunk**，供控制台在 Changes 页内联展开。两侧各自把自己的树按 `path`
-  逐段走到文件所在目录再取 blob（与 `tree.list` 共用同一个 walker）；某一侧没有这个文件 = 该侧空文本——新增文件全是
-  `addition`（`old_start` 为 0），删除文件全是 `deletion`；两侧都没有（含路径在两侧都是目录）→ 404。hunk 由
-  `similar::TextDiff::from_lines` 按 3 行上下文分组而来，编号同 unified diff 的 `@@` 头（1 起；空区间取前一行，
-  即 git 的 `@@ -0,0 +1,N @@` 规则），`text` 不含换行符。返回
+- `diff.file { base, head, path }`：**一个文件的逐行 hunk**，供控制台在 Changes 页内联展开。`path` 是**从树根起的完整路径**：
+  以 `/` 起头或含空段（`//`）的写法不是树路径 → 404（绝不回退成根下同名文件）；404 消息里回显的路径最多 256 个字符。
+  两侧各自把自己的树按 `path` 逐段走到文件所在目录再取 blob（与 `tree.list` 共用同一个 walker）；某一侧没有这个文件 =
+  该侧空文本——新增文件全是 `addition`（`old_start` 为 0），删除文件全是 `deletion`（所以删除的文件也能在页内展开看到
+  删掉了什么）；两侧都没有（含路径在两侧都是目录）→ 404。hunk 按 3 行上下文分组，编号同 unified diff 的 `@@` 头（1 起；
+  空区间取前一行，即 git 的 `@@ -0,0 +1,N @@` 规则），`text` 不含换行符。返回
   `{ path, binary, truncated, hunks: [{ old_start, old_lines, new_start, new_lines, lines: [{ kind, text }] }] }`，
-  `kind` ∈ `context|addition|deletion`。**二进制**：任一侧不是合法 UTF-8 或含 NUL → `binary: true`、`hunks: []`。
-  **上限（绝不 diff 半截内容）**：任一侧 blob 超过 `MAX_RPC_BLOB_BYTES`（1 MiB，按存储长度在读取前判定、不读），
-  或 hunk 数超过 400、或全部 hunk 行数合计超过 20 000 → `truncated: true`，`hunks` 只保留装得下的**完整** hunk
-  （超限的那一块整块丢弃）。两侧内容相同 → `hunks: []` 且两个标志皆为 false。
+  `kind` ∈ `context|addition|deletion`。**二进制**：任一侧不是合法 UTF-8 或含 NUL，**或任一侧是 gitlink**（子模块条目的 id
+  是提交而不是 blob，没有文本可比）→ `binary: true`、`hunks: []`。**上限是判决，不是半截内容**：任一侧 blob 超过
+  `MAX_RPC_BLOB_BYTES`（1 MiB，按存储长度在读取前判定、不读）、任一侧超过 50 000 行（`MAX_DIFF_FILE_INPUT_LINES`，
+  diff 之前就判定）、hunk 数超过 400、或全部 hunk 行数合计超过 20 000 → `truncated: true` 且 `hunks: []`（不返回装得下的那部分）。
+  行 diff 本身有 500 ms 期限（`similar` 的 deadline 机制，跑在线程池里）：到期后退化成一次整块替换——装不进上面任何
+  上限就整块判成 `truncated`，装得下就是一份更粗但完整的 diff。两侧内容相同 → `hunks: []` 且两个标志皆为 false。
 
 评审五个直接读写评审存储（两张 redb 表：`pr_comments` 键 `(pr, seq)`、`pr_reviews` 键 `(pr, author)`），
 未知 PR 一律 404（`-32602` 带 `data.http_status = 404`）：
