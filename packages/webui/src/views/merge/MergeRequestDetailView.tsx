@@ -57,7 +57,7 @@ import {
 
 import { gateway } from "@/api/gateway";
 import { GatewayError, type MergeRequestRecord } from "@/api/types";
-import type { ReviewSummary } from "@/bindings";
+import type { MergeStatusResult, ReviewSummary } from "@/bindings";
 import { PageState } from "@/components/PageState";
 import { toGatewayError, useAsyncData, useErrorCopy } from "@/composables/useAsyncData";
 import { useT } from "@/i18n";
@@ -65,6 +65,7 @@ import { useT } from "@/i18n";
 import { MrChanges } from "./MrChanges";
 import { MrDiscussion, firstBlockingReason, gatePill } from "./MrDiscussion";
 import { MrLabels } from "./MrLabels";
+import { MrMergeStatus, mergeConflictPaths } from "./MrMergeStatus";
 import { MrMilestone } from "./MrMilestone";
 import { MrPeople } from "./MrPeople";
 import "./merge.scss";
@@ -142,6 +143,30 @@ export default defineComponent({
     }, { poll: false, immediate: false });
     const blockingTitle = computed(() => firstBlockingReason(reviewSummary.data.value));
 
+    // ── the merge gate preview (slice 5b) ────────────────────────────
+    // `prs.mergeStatus` runs the SAME gate `prs.merge` enforces and reports
+    // it check by check without writing. Loaded with the summary: one read
+    // per Overview load, re-read after a merge/close or a verdict. A failed
+    // read is an inline error in the Overview card, never a page error.
+    const mergeStatus = useAsyncData<MergeStatusResult>(async () => {
+      const value = number.value;
+      if (!Number.isFinite(value) || value <= 0) {
+        throw new GatewayError(
+          "not a merge request number: " + String(route.params["number"]),
+          "notFound",
+          404,
+        );
+      }
+      return gateway.getMergeStatus(value);
+    }, { poll: false, immediate: false });
+    const mergeConflicts = computed(() => mergeConflictPaths(mergeStatus.data.value));
+    const conflictTitle = computed(() =>
+      mergeConflicts.value.length > 0
+        ? t("mr.mergeStatus.conflictHint", { files: mergeConflicts.value.join(", ") })
+        : undefined,
+    );
+    const mergeTitle = computed(() => conflictTitle.value ?? blockingTitle.value);
+
     // ── the section strip (footer-centre subject switcher, ?tab=) ──────
     const activeTab = computed<MrTab>(() => normalizeTab(route.query["tab"]));
 
@@ -164,6 +189,7 @@ export default defineComponent({
     watch(mergeRequest, (record, before) => {
       if (record && !before) {
         void reviewSummary.reload();
+        void mergeStatus.reload();
         bar.setFooterCenter(() => [
           <HkAdaptiveTabs
             key="mr-tabs"
@@ -241,8 +267,16 @@ export default defineComponent({
         // actually performed).
         lane.data.value = await gateway.mergeMergeRequest(number.value, true);
         changesToken.value += 1;
+        void mergeStatus.reload();
       } catch (error) {
         actionError.value = toGatewayError(error);
+        // A refused merge (a conflict the snapshot did not see, a gate that
+        // closed since the preview) or a failed one is exactly when the
+        // preview is stale: re-read both the gate summary and the checks so
+        // the card and the disabled state agree with what the server just
+        // answered.
+        void reviewSummary.reload();
+        void mergeStatus.reload();
       } finally {
         busy.value = null;
       }
@@ -255,8 +289,12 @@ export default defineComponent({
       try {
         lane.data.value = await gateway.closeMergeRequest(number.value);
         changesToken.value += 1;
+        void mergeStatus.reload();
       } catch (error) {
         actionError.value = toGatewayError(error);
+        // The close may have been refused because the request moved on:
+        // refresh the checks so the card stops telling the old story.
+        void mergeStatus.reload();
       } finally {
         busy.value = null;
       }
@@ -275,12 +313,14 @@ export default defineComponent({
           variant="primary"
           size="sm"
           loading={busy.value === "merge"}
-          disabled={working}
-          // The server is the gate; the button explains it and stays enabled.
-          // `title` is not one of HkButton's declared props: it rides the
-          // fall-through attrs (the component spreads them onto its button),
-          // so it is passed as a spread rather than a declared attribute.
-          {...({ title: blockingTitle.value } as Record<string, string | undefined>)}
+          disabled={working || mergeConflicts.value.length > 0}
+          // The server is the gate and the review gate stays explained by the
+          // summary; a previewed merge conflict is the one extra case that
+          // disables the action before the server's 409. `title` is not one
+          // of HkButton's declared props: it rides the fall-through attrs (the
+          // component spreads them onto its button), so it is passed as a
+          // spread rather than a declared attribute.
+          {...({ title: mergeTitle.value } as Record<string, string | undefined>)}
           onClick={() => {
             void mergeSquash();
           }}
@@ -309,8 +349,11 @@ export default defineComponent({
         actionError.value = null;
         reviewSummary.data.value = null;
         reviewSummary.error.value = null;
+        mergeStatus.data.value = null;
+        mergeStatus.error.value = null;
         void lane.reload();
         void reviewSummary.reload();
+        void mergeStatus.reload();
       },
     );
 
@@ -403,21 +446,37 @@ export default defineComponent({
             />
             <div class="noa-review-actions">{renderReviewChip()}</div>
           </HkCard>
-          <HkCard>
-            <div class="noa-facts">
-              {facts.value.map((fact) => (
-                <div class="noa-fact" key={fact.key}>
-                  <span class="noa-fact-label">{fact.label}</span>
-                  <span
-                    class={fact.mono ? "noa-mono noa-truncate" : "noa-truncate"}
-                    title={fact.value}
-                  >
-                    {fact.value}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </HkCard>
+          <div class="noa-stack">
+            {/* The merge gate previewed beside the record it would merge:
+                the same checks the merge enforces, rendered before the click.
+                Only an OPEN request has checks to show -- after a merge or a
+                close the request is immutable history and a "Blocked / not
+                open" card would read as a warning about a finished job. */}
+            {record.state === "open" ? (
+              <MrMergeStatus
+                status={mergeStatus.data.value}
+                error={mergeStatus.error.value}
+                onRetry={() => {
+                  void mergeStatus.reload();
+                }}
+              />
+            ) : null}
+            <HkCard>
+              <div class="noa-facts">
+                {facts.value.map((fact) => (
+                  <div class="noa-fact" key={fact.key}>
+                    <span class="noa-fact-label">{fact.label}</span>
+                    <span
+                      class={fact.mono ? "noa-mono noa-truncate" : "noa-truncate"}
+                      title={fact.value}
+                    >
+                      {fact.value}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </HkCard>
+          </div>
         </div>
       );
     }
@@ -485,6 +544,7 @@ export default defineComponent({
                         summaryError={reviewSummary.error.value}
                         onReviewed={() => {
                           void reviewSummary.reload();
+                          void mergeStatus.reload();
                         }}
                         onRetrySummary={() => {
                           void reviewSummary.reload();

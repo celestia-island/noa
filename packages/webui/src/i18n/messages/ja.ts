@@ -220,6 +220,21 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "{count} 件の承認は古い head に対するものです",
   "noa::mr.review.overviewChip": "レビュー：承認 {approvals} / {required}",
 
+  // ── merge checks (slice 5b) ──
+  "noa::mr.mergeStatus.title": "マージチェック",
+  "noa::mr.mergeStatus.mergeable": "マージ可能",
+  "noa::mr.mergeStatus.blocked": "ブロック中",
+  "noa::mr.mergeStatus.conflicts": "競合ファイル",
+  "noa::mr.mergeStatus.conflictHint": "マージする前に {files} の競合を解消してください。",
+  "noa::mr.mergeStatus.check.state_open": "リクエストはオープン",
+  "noa::mr.mergeStatus.check.workspaces": "ワークスペース",
+  "noa::mr.mergeStatus.check.snapshots": "スナップショット",
+  "noa::mr.mergeStatus.check.policy_readable": "ポリシーが読み取り可能",
+  "noa::mr.mergeStatus.check.verify_claim": "検証クレーム",
+  "noa::mr.mergeStatus.check.approvals": "承認数",
+  "noa::mr.mergeStatus.check.conflicts": "マージ競合",
+  "noa::mr.mergeStatus.check.policy_preserved": "ポリシーが維持されている",
+
   // ── labels (slice 4a) ──
   "noa::mr.labels.title": "ラベル",
   "noa::mr.labels.edit": "編集",

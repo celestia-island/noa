@@ -377,3 +377,72 @@
   gap: var(--space-4, 0.25rem);
   flex-wrap: wrap;
 }
+
+// ── merge status preview (slice 5b) ─────────────────────────────────
+// The Overview's merge-checks card: the overall chip over the check lines
+// (glyph, localized label, the server's detail) and the conflicted paths.
+// Tokens only, as above.
+
+.noa-merge-status {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 0.5rem);
+}
+
+.noa-merge-status-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+}
+
+.noa-merge-status-checks,
+.noa-merge-status-conflict-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4, 0.25rem);
+}
+
+.noa-merge-status-check {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-8, 0.5rem);
+  font-size: var(--text-sm, 0.875rem);
+}
+
+.noa-merge-status-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.noa-merge-status-ok {
+  color: rgb(var(--color-success));
+  font-weight: 600;
+}
+
+.noa-merge-status-fail {
+  color: rgb(var(--color-error));
+  font-weight: 600;
+}
+
+.noa-merge-status-detail {
+  word-break: break-word;
+}
+
+.noa-merge-status-conflicts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4, 0.25rem);
+  padding-top: var(--space-8, 0.5rem);
+  border-top: 1px solid var(--border-input);
+}
+
+.noa-merge-status-error {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+  flex-wrap: wrap;
+}
