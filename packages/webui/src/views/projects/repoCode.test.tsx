@@ -311,14 +311,14 @@ describe("project code block", () => {
   });
 
   it("drops a commit read that lands after the project switched", async () => {
-    // Project A's FIRST commits read is held in flight; the route switches to
-    // project B, whose refs land first. A's rows must never show under B --
-    // only the lane's own sequence (its reload bumps it) can mark A's read
-    // stale, since B's watch fires a read that supersedes it.
-    let release!: () => void;
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    // Project A's FIRST commits read is held in flight. The route switches to
+    // project B, whose refs read is ALSO held. A's read lands in that window: on
+    // a page that does not re-sequence its commits lane it would write A's rows
+    // under B. Then B's refs land and B's own read is requested.
+    let releaseA!: () => void;
+    const heldA = new Promise<void>((resolve) => { releaseA = resolve; });
+    let releaseRefsB!: () => void;
+    const heldRefsB = new Promise<void>((resolve) => { releaseRefsB = resolve; });
     let demoReads = 0;
     const refsB: RepoRefsResult = {
       repo: "other",
@@ -330,12 +330,14 @@ describe("project code block", () => {
     };
     hub.respond = async (call: RecordedCall) => {
       if (call.method === "repos.refs.list") {
-        return (call.params as { repo: string }).repo === "other" ? refsB : refsFixture();
+        if ((call.params as { repo: string }).repo !== "other") return refsFixture();
+        await heldRefsB;
+        return refsB;
       }
       if (call.method === "repos.commits") {
         const { repo, ref } = call.params as { repo: string; ref: string };
         if (repo === "demo") {
-          if (demoReads++ === 0) await held;
+          if (demoReads++ === 0) await heldA;
           return commitsByRef()[ref] ?? { repo, ref, truncated: false, commits: [] };
         }
         return { repo: "other", ref, truncated: false, commits: [commit("noa_b", "B work", 1)] };
@@ -351,10 +353,13 @@ describe("project code block", () => {
     try {
       await router.push("/projects/other");
       await settle();
-      release();
+      // B's refs are still in flight; A's read lands NOW.
+      releaseA();
       await settle(3);
-      // B's read happened and A's held read landed afterwards: the page shows
-      // B's rows and never A's.
+      expect(wrapper.text()).not.toContain("main work");
+      // B's refs land, B's commits are read, and only B's rows remain.
+      releaseRefsB();
+      await settle(3);
       const reads = hub.calls("repos.commits").map((call) => call.params as { repo: string });
       expect(reads.map((read) => read.repo)).toEqual(["demo", "other"]);
       const text = wrapper.text();

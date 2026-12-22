@@ -80,6 +80,17 @@ function refsResultOf(data: RepoRefsResult | null): RepoRefsResult | null {
  * project read never leaves the page anonymous; a read that answers 404
  * paints the honest not-found state through `PageState`.
  */
+/** The branch a repo opens on when its registered default is not among its
+ *  branches (a mirror job auto-registers as "master" while tracking "main"):
+ *  the alphabetically first branch that has a head commit, so a dangling-only
+ *  repo still opens on its one branch and nothing opens on a ref that is not
+ *  there. */
+function fallbackBranch(data: RepoRefsResult | null | undefined): string {
+  const byName = [...(data?.branches ?? [])].sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+  );
+  return (byName.find((branch) => branch.head_commit) ?? byName[0])?.name ?? "";
+}
 export default defineComponent({
   name: "ProjectOverviewView",
   setup() {
@@ -145,10 +156,7 @@ export default defineComponent({
         // repo whose registered default is NOT a branch has no "first" row
         // that means anything: pick the alphabetically first branch so the
         // fallback is deterministic whatever order the answer arrived in.
-        const byName = [...(matching?.branches ?? [])].sort((a, b) =>
-          a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
-        );
-        const fallback = (byName.find((branch) => branch.head_commit) ?? byName[0])?.name;
+        const fallback = fallbackBranch(matching);
         const refName =
           explicit ||
           (listed ? (matching?.default_branch ?? "") : "") ||
@@ -170,7 +178,7 @@ export default defineComponent({
       // The commits lane reloads THROUGH its own sequence: a read still in
       // flight for the previous project must land as stale, never as this
       // project's rows.
-      
+      void commits.reload();
     });
 
     // The selected ref rides the route query (`?ref=`): a deep link selects
@@ -196,21 +204,25 @@ export default defineComponent({
 
     // ── Code block derived rows ──────────────────────────────────────
     const selectedRef = computed(() => {
-      const data = refsResultOf(refs.data.value);
+      const data = projectRefs.value;
       if (routeRef.value) return routeRef.value;
       const listed = data?.branches.some((branch) => branch.name === data?.default_branch);
       if (listed) return data?.default_branch ?? "";
-      const byName = [...(data?.branches ?? [])].sort((a, b) =>
-        a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
-      );
-      return (byName.find((branch) => branch.head_commit) ?? byName[0])?.name ?? "";
+      return fallbackBranch(data);
     });
-    const hasCodeRefs = computed(() => {
+    // Only the refs answer for THE project on screen feeds the code block: after
+    // a project switch the previous repo's answer is still in the lane until
+    // its reload lands, and its branches must not render under the new name.
+    const projectRefs = computed(() => {
       const data = refsResultOf(refs.data.value);
-      return !!data && (data.branches.length > 0 || data.tags.length > 0);
+      return data?.repo === projectName.value ? data : null;
     });
+    const hasCodeRefs = computed(() =>
+      !!projectRefs.value &&
+      (projectRefs.value.branches.length > 0 || projectRefs.value.tags.length > 0),
+    );
     const branchRows = computed(() => {
-      const data = refsResultOf(refs.data.value);
+      const data = projectRefs.value;
       if (!data) return [];
       return [...data.branches]
         .sort((a, b) => {
@@ -233,12 +245,17 @@ export default defineComponent({
         });
     });
     const tagRows = computed(() =>
-      [...(refsResultOf(refs.data.value)?.tags ?? [])].sort((a, b) =>
+      [...(projectRefs.value?.tags ?? [])].sort((a, b) =>
         a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
       ),
     );
+    const commitsMatchSelection = computed(
+      () =>
+        commits.data.value?.repo === projectName.value &&
+        commits.data.value?.ref === selectedRef.value,
+    );
     const commitRows = computed(() =>
-      (commits.data.value?.commits ?? []
+      (commitsMatchSelection.value ? commits.data.value?.commits ?? [] : []
       ).map((commit) => ({
         snapshot: commit.snapshot,
         short: shortSnapshot(commit.snapshot),
@@ -368,7 +385,12 @@ export default defineComponent({
               if (refs.loading.value && !refs.data.value) {
                 return <HkSpinner center />;
               }
-              if (!refsResultOf(refs.data.value) || !hasCodeRefs.value) {
+              if (!projectRefs.value && refs.loading.value) {
+                // A project switch left the previous repo's answer in the lane;
+                // its reload is in flight. Say so instead of showing its rows.
+                return <p class="noa-muted">{t("common.loading")}</p>;
+              }
+              if (!projectRefs.value || !hasCodeRefs.value) {
                 return <p class="noa-muted">{t("project.code.empty")}</p>;
               }
               return (
@@ -462,7 +484,11 @@ export default defineComponent({
                         title={commitsError.value.title}
                         message={commitsError.value.description}
                       />
-                    ) : commits.loading.value && !commits.data.value ? (
+                    ) : commits.loading.value || !commitsMatchSelection.value ? (
+                      // Loading, or holding an answer for ANOTHER repo/ref:
+                      // the one on screen is not on the table yet, so say so
+                      // rather than showing a previous selection's rows or
+                      // an empty verdict.
                       <p class="noa-muted">{t("common.loading")}</p>
                     ) : commitRows.value.length === 0 ? (
                       <p class="noa-muted">{t("project.code.commitsEmpty")}</p>
