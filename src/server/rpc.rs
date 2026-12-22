@@ -2177,37 +2177,35 @@ async fn diff_file(state: &AppState, params: DiffFileParams) -> Result<Value, Js
     wire_result(&result, "diff.file")
 }
 
-/// Take one line-diff slot within `wait`; `None` means the lane stayed full
-/// for the whole wait. An `acquire` error means the semaphore was CLOSED --
-/// this process never closes it, so treat it as a full lane rather than
-/// inventing a new failure for a call that can answer its verdict.
-async fn diff_lane_slot(
-    slots: &tokio::sync::Semaphore,
-    wait: Duration,
-) -> Option<tokio::sync::SemaphorePermit<'_>> {
-    match tokio::time::timeout(wait, slots.acquire()).await {
-        Ok(Ok(permit)) => Some(permit),
-        Ok(Err(_)) | Err(_) => None,
-    }
-}
-
 /// Run one line diff on the blocking pool, holding a lane permit for the
 /// whole CPU burst. A call that cannot take a slot within `wait` answers
 /// the `truncated` verdict (no hunks) -- the same verdict as an oversize
 /// diff, so the console degrades quietly (see [DIFF_FILE_SLOT_WAIT]).
 async fn line_diff(
-    slots: &tokio::sync::Semaphore,
+    slots: &std::sync::Arc<tokio::sync::Semaphore>,
     wait: Duration,
     path: String,
     old: Vec<u8>,
     new: Vec<u8>,
 ) -> Result<DiffFileResult, JsonRpcError> {
-    let Some(_slot) = diff_lane_slot(slots, wait).await else {
+    // Equal bytes need no diff at all: answer at once, without a slot and
+    // without touching the clock, so "two equal sides are never truncated"
+    // is true under load too.
+    if old == new {
+        return Ok(diff_file_result(&path, &old, &new));
+    }
+    // The OWNED permit travels into the blocking closure: dropping this
+    // future (an abandoned request) must not free the slot while the CPU
+    // work is still running.
+    let Ok(Ok(permit)) = tokio::time::timeout(wait, slots.clone().acquire_owned()).await else {
         return Ok(truncated_diff(&path));
     };
-    tokio::task::spawn_blocking(move || diff_file_result(&path, &old, &new))
-        .await
-        .map_err(|error| internal_error("diff.file line diff", error))
+    tokio::task::spawn_blocking(move || {
+        let _slot = permit;
+        diff_file_result(&path, &old, &new)
+    })
+    .await
+    .map_err(|error| internal_error("diff.file line diff", error))
 }
 
 // --- review: comments and verdicts -----------------------------------------
@@ -4120,7 +4118,7 @@ mod tests {
     /// console degrades quietly.
     #[tokio::test]
     async fn line_diff_answers_the_verdict_when_the_lane_stays_full() {
-        let slots = tokio::sync::Semaphore::new(0);
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
         let started = Instant::now();
         let result = line_diff(
             &slots,
@@ -4139,6 +4137,31 @@ mod tests {
             "the wait is bounded by the given timeout, took {:?}",
             started.elapsed()
         );
+    }
+
+    /// Equal bytes never touch the lane and never reach the deadline: the
+    /// answer is `hunks: []` with both flags false even when every slot is
+    /// busy -- which is what makes the equal-sides claim true under load.
+    #[tokio::test]
+    async fn equal_byte_sides_answer_before_the_lane_and_the_deadline() {
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let same = b"same line
+"
+        .to_vec();
+        let started = Instant::now();
+        let result = line_diff(
+            &slots,
+            Duration::from_secs(30),
+            "src/a.txt".to_owned(),
+            same.clone(),
+            same,
+        )
+        .await
+        .expect("equal sides are not an error");
+        assert!(!result.truncated);
+        assert!(!result.binary);
+        assert!(result.hunks.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     /// A 404 echoes at most [MAX_ECHOED_PATH_CHARS] characters of a path,

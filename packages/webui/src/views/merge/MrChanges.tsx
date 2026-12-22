@@ -341,7 +341,17 @@ export const MrChanges = defineComponent({
       if (file.kind === "deleted") return false;
       const open = openPath.value === file.path;
       const state = panel.value;
-      if (open && state.kind === "ready" && state.result.binary) return false;
+      // A known HEAD entry kind is decisive: a gitlink has no blob to open,
+      // and a regular file opens even when the PANEL was binary because the
+      // BASE side was (the pair-level `binary` flag does not say which side).
+      if (open && state.kind === "ready") {
+        // A gitlink HEAD entry is a commit id -- the viewer could only 404.
+        if (state.headKind === "gitlink") return false;
+        // A binary or truncated panel cannot vouch for a HEAD blob the
+        // viewer could fetch: an oversize blob answers `truncated` too, and
+        // `blob.get` would 404 on it.
+        if (state.result.binary || state.result.truncated) return false;
+      }
       if (file.kind === "added") return true;
       return open && state.kind === "ready";
     }

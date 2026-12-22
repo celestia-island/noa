@@ -493,9 +493,10 @@ describe("merge request sections", () => {
       await settle(3);
       expect(panel().text()).toContain("This diff is too large to show inline.");
       expect(wrapper.find(".hk-diff-viewer").exists()).toBe(false);
-      // A truncated answer is not a binary one: the modified row's head side
-      // is a regular file and only its diff was refused, so the door appears.
-      expect(headFileButtons()).toHaveLength(2);
+      // A truncated answer cannot vouch for the HEAD blob (an oversize blob
+      // is truncated too, and blob.get would 404 on it), so the modified
+      // row offers no door -- the snapshot browser still reaches the file.
+      expect(headFileButtons()).toHaveLength(1);
 
       await row(wrapper, "src/a.ts").trigger("click");
       await settle();
