@@ -92,8 +92,8 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 服务面（`plana` 的 JSON-RPC 2.0 方言；本车道跑 **dual** 线模式：老形状与 `kind` 帧都收，
 对声明了 `kind` 的对端才发 `kind` 帧；`PLANA_RPC_WIRE_MODE` 可改为 `legacy`/`strict`，但配错的
 值会让服务**拒绝启动**而不是回落默认）。`op` 延迟通道与事件总线**尚未**挂载——方法表里
-没有会延迟的调用）。方法表里的前十六方法回放 REST 的业务实现——两辆车，一套逻辑；接着六个是
-只读的浏览/比较端点（其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余四个没有），直接读存储，见下文解析规则；
+没有会延迟的调用）。方法表里的前十六方法回放 REST 的业务实现——两辆车，一套逻辑；接着七个是
+只读的浏览/比较端点（其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余五个没有），直接读存储，见下文解析规则；
 最后五个是 PR 评审模型（评论、审批与合并闸摘要），同样没有 REST 对等端点，其写方法以**连接身份**为作者。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
@@ -129,6 +129,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `blob.get` | `GET /api/v1/blob/{hash}`（形状不同） | read |
 | `diff.pr` | — | read |
 | `diff.snapshots` | — | read |
+| `diff.file` | — | read |
 | `prs.comments.list` | — | read |
 | `prs.comments.create` | — | write |
 | `prs.reviews.list` | — | read |
@@ -136,19 +137,20 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `prs.review.summary` | —（合并闸的只读投影） | read |
 
 参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；前十六个方法的结果就是对应 REST 响应的 JSON 体
-（例如 `repos.list` 返回 `{"repos": [...]}`），后六个与评审五个的形状见下。
+（例如 `repos.list` 返回 `{"repos": [...]}`），后七个与评审五个的形状见下。
 
-浏览/比较六个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`
+浏览/比较七个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`、`diff.file`
 在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
 `GET /api/v1/tree/{hash}`），但**形状不同**——REST 的树条目用大写 `kind` 且不带 `path`，
-RPC 侧两者都多带字段。六个端点都直接读对象 / 快照 / 工作区 / PR 存储，解析规则就是契约：
+RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作区 / PR 存储，解析规则就是契约：
 
 - `me`：返回**连接身份**，且恰好是 `{ name, role }` 两个字段（bootstrap 或用户 token 解析出
   的身份）；不含 token、token 的哈希或任何其他字段——形状本身就是这条承诺的保证。
 - `snapshots.get { id }`：返回快照记录（形状同 `snapshots.list` 的元素）；未知 id
   （含 `noa_empty` 哨兵）→ 带 `data.http_status = 404` 的 `-32602`。
 - `tree.list { hash, path? }`：`hash` 是**树**哈希；`path` 逐段下钻，每段必须解析到
-  `Tree` 条目（缺失、或路径中段是文件 → 404）。返回一层 `{ path, entries }`，
+  `Tree` 条目（缺失、或路径中段是文件 → 404）；空的段被跳过，`/src`、`src//` 与 `src` 同等
+  （walker 的长期宽松读法，`diff.file` 对这类写法的 404 是那条车道自己的前置规则，见下）。返回一层 `{ path, entries }`，
   `entries[]` 为 `{ name, kind, id, path }`；`path` 是自根的完整路径，按 name 排序；
   `kind` ∈ `blob|tree|executable|symlink|gitlink`。
 - `blob.get { hash }`：返回 `{ hash, encoding: "base64", content, size }`；原始字节超过
@@ -169,6 +171,26 @@ RPC 侧两者都多带字段。六个端点都直接读对象 / 快照 / 工作�
   `tree_hash`，再 `tree.list { hash: tree_hash }`，其中 `entries[].id` 才是 `blob.get`
   要的 hash（快照 id 不是 tree / blob hash）。
 - `diff.snapshots { base, head }`：同样的 `files[]`，没有 PR 包装（供分支 / 提交对比）。
+- `diff.file { base, head, path }`：**一个文件的逐行 hunk**，供控制台在 Changes 页内联展开。`path` 是**从树根起的完整路径**：
+  以 `/` 起头或含空段（`//`）的写法不是树路径 → 404（绝不回退成根下同名文件；这条前置规则只属于这条车道，
+  `tree.list` 仍按 walker 的宽松读法处理，见上）；404 消息里回显的路径最多 256 个字符，更长时截断并加一个省略号
+  `…`（共 257 个字符）。
+  两侧各自把自己的树按 `path` 逐段走到文件所在目录再取 blob（与 `tree.list` 共用同一个 walker）；某一侧没有这个文件 =
+  该侧空文本——新增文件全是 `addition`（`old_start` 为 0），删除文件全是 `deletion`（所以删除的文件也能在页内展开看到
+  删掉了什么）；两侧都没有（含路径在两侧都是目录）→ 404。hunk 按 3 行上下文分组，编号同 unified diff 的 `@@` 头（1 起；
+  空区间取前一行，即 git 的 `@@ -0,0 +1,N @@` 规则），`text` 不含换行符。返回
+  `{ path, binary, truncated, hunks: [{ old_start, old_lines, new_start, new_lines, lines: [{ kind, text }] }] }`，
+  `kind` ∈ `context|addition|deletion`。**二进制**：任一侧不是合法 UTF-8 或含 NUL，**或任一侧是 gitlink**（子模块条目的 id
+  是提交而不是 blob，没有文本可比）→ `binary: true`、`hunks: []`；判定次序是"blob 超限 → gitlink → 文本"，所以
+  子模块 + 超限答 `truncated` 而不是 `binary`。**上限是判决，不是半截内容**：任一侧 blob 超过 `MAX_RPC_BLOB_BYTES`
+  （1 MiB，按存储长度在读取前判定、不读）、hunk 数超过 400、或全部 hunk 行数合计超过 20 000 → `truncated: true` 且
+  `hunks: []`（不返回装得下的那部分）。**没有行数预检**：行数本身不是上限——60 000 行、120 KB、只改一行的文件照常给出
+  那一条 hunk；行数只通过 hunk / 行上限起作用。行 diff 本身有 500 ms 期限（`similar` 的 deadline 机制，跑在线程池里）：
+  **到期即判 `truncated: true` 且 `hunks: []`**——不服务 `similar` 到期后退化的那份整块替换（那不是完成的行 diff，
+  也会让同一对文件在负载不同时给出不同结果）；期限之内完成的行 diff 才套 hunk / 行上限。**车道**：同一进程内最多同时跑
+  4 个 `diff.file` 行 diff（`tokio::sync::Semaphore`）；一个调用等空闲名额超过 2 秒 → 同样 `truncated: true` 且
+  `hunks: []`（复用"差异过大"的灰字降级，不新增错误类、不触发重试风暴）。两侧内容相同（都在 blob 上限内）→
+  `hunks: []` 且两个标志皆为 false：相等的一对在拿车位之前就直接作答，既不等名额也不看期限，只做二进制判定。
 
 评审五个直接读写评审存储（两张 redb 表：`pr_comments` 键 `(pr, seq)`、`pr_reviews` 键 `(pr, author)`），
 未知 PR 一律 404（`-32602` 带 `data.http_status = 404`）：

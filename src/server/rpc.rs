@@ -37,6 +37,7 @@
 //! | blob.get | -- | read |
 //! | diff.pr | -- | read |
 //! | diff.snapshots | -- | read |
+//! | diff.file | -- | read |
 //! | prs.comments.list | -- | read |
 //! | prs.comments.create | -- | write |
 //! | prs.reviews.list | -- | read |
@@ -48,17 +49,20 @@
 //! (its deferred-op UX is undecided, and the profile forbids pretending a
 //! minutes-long copy fits a dispatch window).
 //!
-//! Four of the browse/diff rows have NO REST twin (`me`, `snapshots.get`,
-//! `diff.pr`, `diff.snapshots`); `blob.get` and `tree.list` do have REST
-//! twins (GET /api/v1/blob|tree/{hash}), just with different result shapes.
-//! All six read the object / snapshot / workspace stores directly. Their
-//! resolvers ARE the contract: tree.list walks the tree named by `hash` one
-//! segment at a time (a missing or non-tree segment is a typed 404); diff.pr
-//! answers a merged PR's landed result (`merge_snapshot` against its first
-//! parent) or an open PR's pinned base against the head WORKSPACE's current
-//! tip, labelling which pair it used; blob.get refuses more than
+//! Five of the browse/diff rows have NO REST twin (`me`, `snapshots.get`,
+//! `diff.pr`, `diff.snapshots`, `diff.file`); `blob.get` and `tree.list` do
+//! have REST twins (GET /api/v1/blob|tree/{hash}), just with different result
+//! shapes. All seven read the object / snapshot / workspace stores directly.
+//! Their resolvers ARE the contract: tree.list walks the tree named by `hash`
+//! one segment at a time (a missing or non-tree segment is a typed 404);
+//! diff.pr answers a merged PR's landed result (`merge_snapshot` against its
+//! first parent) or an open PR's pinned base against the head WORKSPACE's
+//! current tip, labelling which pair it used; blob.get refuses more than
 //! [MAX_RPC_BLOB_BYTES] BEFORE it loads the bytes, so a control-plane blob
-//! stays small.
+//! stays small; diff.file walks BOTH snapshots' trees to one path and answers
+//! the line hunks between the two blobs (never a diff of partial content --
+//! [diff_file] names the caps), so the console reads a change where the
+//! file list already names it.
 //!
 //! The five review rows have NO REST twin either (the REST lane gates the
 //! merge through the shared `merge_pr` handler; the review records are
@@ -98,6 +102,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::{
     body::Body,
@@ -188,7 +193,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 27] = [
+pub const METHOD_TABLE: [(&str, Capability); 28] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -214,6 +219,7 @@ pub const METHOD_TABLE: [(&str, Capability); 27] = [
     ("blob.get", Capability::Read),
     ("diff.pr", Capability::Read),
     ("diff.snapshots", Capability::Read),
+    ("diff.file", Capability::Read),
     // The review group (slice 3c): the PR's comments and verdicts. Reading
     // them is part of the read surface; posting a comment or a verdict is
     // a write, attributed to the connection identity.
@@ -594,6 +600,16 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                 }
             }
         })
+        .method_ctx("diff.file", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: DiffFileParams = parse_params(ctx.params)?;
+                    diff_file(&state, params).await
+                }
+            }
+        })
         // --- review: comments and verdicts, the author from the connection ---
         .method_ctx("prs.comments.list", {
             let state = state.clone();
@@ -911,6 +927,21 @@ pub struct DiffSnapshotsParams {
     pub head: String,
 }
 
+/// diff.file params: the two snapshots and the one path to diff line by line.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/diff_file_params.ts"
+)]
+pub struct DiffFileParams {
+    /// Old side (a snapshot id, the pair `diff.pr` / `diff.snapshots` named).
+    pub base: String,
+    /// New side (a snapshot id).
+    pub head: String,
+    /// Full path of the file from the tree root.
+    pub path: String,
+}
+
 /// prs.comments.create params: the ticket plus the comment body.
 #[derive(Debug, Deserialize, ts_rs::TS)]
 #[ts(
@@ -1123,6 +1154,86 @@ pub struct DiffSnapshotsResult {
     pub files: Vec<FileDiffWire>,
 }
 
+/// Wire spelling of a hunk line's kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(rename_all = "lowercase")]
+#[ts(export, export_to = "../packages/webui/src/bindings/diff_line_kind.ts")]
+pub enum DiffLineKind {
+    /// A line both sides share.
+    Context,
+    /// A line only the head has.
+    Addition,
+    /// A line only the base had.
+    Deletion,
+}
+
+/// One line of a hunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/diff_line.ts")]
+pub struct DiffLine {
+    /// `context` | `addition` | `deletion`.
+    pub kind: DiffLineKind,
+    /// The line without its terminator.
+    pub text: String,
+}
+
+/// One hunk: a run of changes with [DIFF_FILE_CONTEXT_LINES] lines of
+/// context on each side, numbered like a unified diff's `@@` header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/diff_hunk.ts")]
+pub struct DiffHunk {
+    /// 1-based line the hunk starts at in the base file; 0 for a hunk that
+    /// adds lines where the base has none (git's `@@ -0,0 +1,N @@` rule).
+    #[ts(type = "number")]
+    pub old_start: usize,
+    /// Lines of base text the hunk spans (context plus deletions).
+    #[ts(type = "number")]
+    pub old_lines: usize,
+    /// 1-based line the hunk starts at in the head file; 0 for a pure
+    /// deletion.
+    #[ts(type = "number")]
+    pub new_start: usize,
+    /// Lines of head text the hunk spans (context plus additions).
+    #[ts(type = "number")]
+    pub new_lines: usize,
+    /// The hunk's lines in file order.
+    pub lines: Vec<DiffLine>,
+}
+
+/// `diff.file` result: the line hunks between one path's two blobs, or the
+/// reason there are none.
+///
+/// `binary` and `truncated` each preclude hunks: a file that is not text
+/// (or a gitlink on either side) answers `binary: true` and no hunks; a
+/// file past [MAX_RPC_BLOB_BYTES] on either side, a line diff that does not
+/// finish within [DIFF_FILE_DEADLINE] (or that cannot take one of the
+/// process's [DIFF_FILE_SLOTS] lane permits within [DIFF_FILE_SLOT_WAIT]),
+/// or a diff past [MAX_DIFF_FILE_HUNKS] / [MAX_DIFF_FILE_LINES], answers
+/// `truncated: true` and no hunks -- a bound is a verdict, never partial
+/// content. There is no line-count bound: two equal sides (within the blob
+/// bound) answer `hunks: []` with both flags false however long they are,
+/// and a long file with one changed line is one small hunk.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/diff_file_result.ts"
+)]
+pub struct DiffFileResult {
+    /// The requested path.
+    pub path: String,
+    /// The file is not text (invalid UTF-8 or a NUL byte on either side), or
+    /// a gitlink on either side. Checked after the blob bound (a gitlink
+    /// past it is `truncated`) and before any text comparison.
+    pub binary: bool,
+    /// The diff was refused -- the blob bound, a line diff that missed the
+    /// deadline or the lane, or an answer past the hunk / line caps (see the
+    /// type docs) -- never partially served; no hunks come with it.
+    pub truncated: bool,
+    /// The hunks, in file order.
+    pub hunks: Vec<DiffHunk>,
+}
+
 /// The token query parameter, when present and non-empty.
 fn query_token(uri: &Uri) -> Option<String> {
     uri.query()?.split('&').find_map(|pair| {
@@ -1310,8 +1421,27 @@ fn join_path(prefix: &str, name: &str) -> String {
     }
 }
 
-/// The entries one snapshot's tree holds. The empty-snapshot sentinel means
-/// the empty tree by definition, so it resolves without a store read.
+/// The tree hash a snapshot's root names; `None` for the empty-snapshot
+/// sentinel, which means the empty tree by definition and so resolves
+/// without a store read.
+async fn snapshot_tree_hash<S: SnapshotStore>(
+    snapshot_store: &S,
+    id: &SnapshotId,
+    label: &str,
+) -> Result<Option<String>, JsonRpcError> {
+    if id.is_empty() {
+        return Ok(None);
+    }
+    match snapshot_store.get(id).await {
+        Ok(snapshot) => Ok(Some(snapshot.tree_hash)),
+        Err(error) if is_snapshot_not_found(&error) => {
+            Err(not_found_error(format!("{label} not found: {id}")))
+        }
+        Err(error) => Err(internal_error(&format!("{label} read"), error)),
+    }
+}
+
+/// The entries one snapshot's tree holds (none for the empty sentinel).
 async fn snapshot_tree_entries<S, O>(
     snapshot_store: &S,
     object_store: &O,
@@ -1322,17 +1452,9 @@ where
     S: SnapshotStore,
     O: ObjectStore,
 {
-    if id.is_empty() {
+    let Some(tree_hash) = snapshot_tree_hash(snapshot_store, id, label).await? else {
         return Ok(Vec::new());
-    }
-    let snapshot = match snapshot_store.get(id).await {
-        Ok(snapshot) => snapshot,
-        Err(error) if is_snapshot_not_found(&error) => {
-            return Err(not_found_error(format!("{label} not found: {id}")));
-        }
-        Err(error) => return Err(internal_error(&format!("{label} read"), error)),
     };
-    let tree_hash = snapshot.tree_hash;
     match object_store.get_tree(&TreeId(tree_hash.clone())).await {
         Ok(entries) => Ok(entries.0),
         Err(error) if is_object_not_found(&error) => Err(not_found_error(format!(
@@ -1387,55 +1509,23 @@ async fn snapshot_get(state: &AppState, params: SnapshotGetParams) -> Result<Val
 /// `tree.list`: one level of the tree named by `hash`, optionally after
 /// walking `path` segment by segment. Every segment must resolve to a
 /// `Tree` entry; a missing segment (or a file-like entry where the path
-/// expects a directory) is a typed 404, never a partial listing.
+/// expects a directory) is a typed 404, never a partial listing. Empty
+/// segments are skipped (`/src` and `src` name the same directory), the
+/// walker's long-standing leniency; the `diff.file`-only refusal of such a
+/// path is that method's own precondition, not this one's.
 async fn tree_list(state: &AppState, params: TreeListParams) -> Result<Value, JsonRpcError> {
     let store = state
         .object_store()
         .map_err(|error| internal_error("tree.list object store", error))?;
-    let mut entries = match store.get_tree(&TreeId(params.hash.clone())).await {
-        Ok(tree) => tree,
-        Err(error) if is_object_not_found(&error) => {
-            return Err(not_found_error(format!("tree '{}' not found", params.hash)));
-        }
-        Err(error) => return Err(internal_error("tree.list root tree", error)),
-    };
-    let mut prefix = String::new();
-    for segment in params
-        .path
-        .as_deref()
-        .unwrap_or_default()
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-    {
-        let (tree_id, path) = {
-            let Some(entry) = entries.0.iter().find(|entry| entry.name == segment) else {
-                return Err(not_found_error(format!(
-                    "tree '{}' has no entry '{segment}' under '{}'",
-                    params.hash, prefix
-                )));
-            };
-            if entry.kind != EntryKind::Tree {
-                return Err(not_found_error(format!(
-                    "'{}' is a {} entry, not a directory",
-                    join_path(&prefix, segment),
-                    kind_wire(entry.kind)
-                )));
-            }
-            (entry.id.clone(), join_path(&prefix, segment))
-        };
-        prefix = path;
-        entries = match store.get_tree(&TreeId(tree_id.clone())).await {
-            Ok(tree) => tree,
-            Err(error) if is_object_not_found(&error) => {
-                return Err(not_found_error(format!(
-                    "tree '{tree_id}' referenced by path '{prefix}' not found"
-                )));
-            }
-            Err(error) => return Err(internal_error("tree.list nested tree", error)),
-        };
-    }
+    let (entries, prefix) = directory_entries(
+        &store,
+        &params.hash,
+        params.path.as_deref().unwrap_or_default(),
+        "tree.list",
+    )
+    .await?
+    .found()?;
     let mut wires: Vec<TreeEntryWire> = entries
-        .0
         .iter()
         .map(|entry| TreeEntryWire {
             name: entry.name.clone(),
@@ -1452,6 +1542,128 @@ async fn tree_list(state: &AppState, params: TreeListParams) -> Result<Value, Js
         },
         "tree.list",
     )
+}
+
+/// Where a directory walk through a tree ended.
+enum DirectoryWalk {
+    /// The entries of the directory the path names, and the path itself
+    /// (`""` at the root).
+    Found(Vec<TreeEntry>, String),
+    /// A segment names no entry of the directory reached, or names a
+    /// file-like entry where the path expects a directory: the path
+    /// describes nothing that exists. The string is the reason.
+    NoEntry(String),
+    /// The root tree, or a tree an entry referenced, is not in the store.
+    /// The string is the reason.
+    Dangling(String),
+}
+
+impl DirectoryWalk {
+    /// The entries, or the typed 404 a browse read answers when the walk
+    /// did not reach a directory (either kind of miss reads the same to
+    /// a caller that asked for a listing).
+    fn found(self) -> Result<(Vec<TreeEntry>, String), JsonRpcError> {
+        match self {
+            DirectoryWalk::Found(entries, prefix) => Ok((entries, prefix)),
+            DirectoryWalk::NoEntry(reason) | DirectoryWalk::Dangling(reason) => {
+                Err(not_found_error(reason))
+            }
+        }
+    }
+}
+
+/// Walk the directory `path` names under the tree `root`, segment by
+/// segment: the ONE walker behind `tree.list` (which lists what it finds)
+/// and `diff.file` (which looks a file's last segment up in it). Segments
+/// are read leniently -- an empty segment is skipped, so `/x` resolves
+/// like `x` (the pre-delta `tree.list` contract, kept) -- and `diff.file`
+/// refuses such a path itself before walking it. Every non-empty segment
+/// must resolve to a `Tree` entry; a missing segment, or a file-like entry
+/// where the path expects a directory, ends the walk as
+/// [DirectoryWalk::NoEntry] and a dangling tree as
+/// [DirectoryWalk::Dangling] -- never a partial walk. `context` names the
+/// method in the log line an internal failure writes.
+async fn directory_entries<O: ObjectStore>(
+    store: &O,
+    root: &str,
+    path: &str,
+    context: &str,
+) -> Result<DirectoryWalk, JsonRpcError> {
+    let mut entries = match store.get_tree(&TreeId(root.to_owned())).await {
+        Ok(tree) => tree.0,
+        Err(error) if is_object_not_found(&error) => {
+            return Ok(DirectoryWalk::Dangling(format!(
+                "tree '{}' not found",
+                echo_path(root)
+            )));
+        }
+        Err(error) => return Err(internal_error(&format!("{context} root tree"), error)),
+    };
+    let mut prefix = String::new();
+    for segment in path.split('/').filter(|segment| !segment.is_empty()) {
+        let (tree_id, next) = {
+            let Some(entry) = entries.iter().find(|entry| entry.name == segment) else {
+                return Ok(DirectoryWalk::NoEntry(format!(
+                    "tree '{}' has no entry '{}' under '{}'",
+                    echo_path(root),
+                    echo_path(segment),
+                    echo_path(&prefix)
+                )));
+            };
+            if entry.kind != EntryKind::Tree {
+                return Ok(DirectoryWalk::NoEntry(format!(
+                    "'{}' is a {} entry, not a directory",
+                    echo_path(&join_path(&prefix, segment)),
+                    kind_wire(entry.kind)
+                )));
+            }
+            (entry.id.clone(), join_path(&prefix, segment))
+        };
+        prefix = next;
+        entries = match store.get_tree(&TreeId(tree_id.clone())).await {
+            Ok(tree) => tree.0,
+            Err(error) if is_object_not_found(&error) => {
+                return Ok(DirectoryWalk::Dangling(format!(
+                    "tree '{}' referenced by path '{}' not found",
+                    echo_path(&tree_id),
+                    echo_path(&prefix)
+                )));
+            }
+            Err(error) => return Err(internal_error(&format!("{context} nested tree"), error)),
+        };
+    }
+    Ok(DirectoryWalk::Found(entries, prefix))
+}
+
+/// The most characters of a caller-supplied path a 404 message echoes.
+const MAX_ECHOED_PATH_CHARS: usize = 256;
+
+/// A path as a 404 message names it: at most [MAX_ECHOED_PATH_CHARS]
+/// characters plus an ellipsis when it was cut, so an oversized request
+/// never echoes its megabyte back.
+fn echo_path(path: &str) -> String {
+    let mut chars = path.chars();
+    let head: String = chars.by_ref().take(MAX_ECHOED_PATH_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// The `diff.file` precondition: why a path is not a tree path -- it starts
+/// with `/` or holds an empty segment (`//`). The shared walker reads such
+/// a path leniently (an empty segment is skipped, so `/mod.txt` resolves
+/// to the root's `mod.txt`), which is `tree.list`'s kept contract; a diff
+/// names ONE file, and there the answer is the typed 404, never a root
+/// fallback.
+fn malformed_path(path: &str) -> Option<String> {
+    (path.starts_with('/') || path.contains("//")).then(|| {
+        format!(
+            "path '{}' is not a tree path: a path from the root has no leading or empty segment",
+            echo_path(path)
+        )
+    })
 }
 
 /// `blob.get`: one blob's raw bytes, base64 encoded, plus its true size.
@@ -1485,36 +1697,60 @@ fn oversize_blob_error(hash: &str, len: usize) -> JsonRpcError {
     ))
 }
 
+/// What [load_blob_capped] made of one blob.
+enum CappedBlob {
+    /// The whole blob, within [MAX_RPC_BLOB_BYTES].
+    Loaded(Vec<u8>),
+    /// The blob is over [MAX_RPC_BLOB_BYTES] and was NOT read: the length
+    /// is the store's record (or the read size, for a store with no probe).
+    Oversize(usize),
+}
+
 /// Load one blob while enforcing [MAX_RPC_BLOB_BYTES] BEFORE its bytes are
 /// materialised: the store's recorded length is checked first, and only a
 /// blob that passes is read. A backend that cannot report a length without
 /// reading (the [ObjectStore::blob_len] default is `None`) still gets the
 /// post-read check as a second line, but the common store refuses an oversize
-/// blob without ever allocating it.
-async fn read_blob_capped<O: ObjectStore>(store: &O, hash: &str) -> Result<Vec<u8>, JsonRpcError> {
+/// blob without ever allocating it. An oversize blob answers
+/// [CappedBlob::Oversize] so a caller that treats size as a verdict
+/// (`diff.file`) can say so without parsing a refusal; a missing blob is
+/// the typed 404 either way. `context` names the method in the log line
+/// an internal failure writes.
+async fn load_blob_capped<O: ObjectStore>(
+    store: &O,
+    hash: &str,
+    context: &str,
+) -> Result<CappedBlob, JsonRpcError> {
     let id = BlobId(hash.to_string());
     match store.blob_len(&id).await {
-        Ok(Some(len)) if len > MAX_RPC_BLOB_BYTES => {
-            return Err(oversize_blob_error(hash, len));
-        }
+        Ok(Some(len)) if len > MAX_RPC_BLOB_BYTES => return Ok(CappedBlob::Oversize(len)),
         Ok(_) => {}
         Err(error) if is_object_not_found(&error) => {
             return Err(not_found_error(format!("blob '{hash}' not found")));
         }
-        Err(error) => return Err(internal_error("blob.get size probe", error)),
+        Err(error) => return Err(internal_error(&format!("{context} size probe"), error)),
     }
     let data = match store.get_blob(&id).await {
         Ok(data) => data,
         Err(error) if is_object_not_found(&error) => {
             return Err(not_found_error(format!("blob '{hash}' not found")));
         }
-        Err(error) => return Err(internal_error("blob.get blob read", error)),
+        Err(error) => return Err(internal_error(&format!("{context} blob read"), error)),
     };
     // Second line, for stores whose blob_len could not tell us the size.
     if data.len() > MAX_RPC_BLOB_BYTES {
-        return Err(oversize_blob_error(hash, data.len()));
+        return Ok(CappedBlob::Oversize(data.len()));
     }
-    Ok(data)
+    Ok(CappedBlob::Loaded(data))
+}
+
+/// [load_blob_capped] as `blob.get` reads it: the bytes, or the typed
+/// INVALID_PARAMS refusal naming the cap for an oversize blob.
+async fn read_blob_capped<O: ObjectStore>(store: &O, hash: &str) -> Result<Vec<u8>, JsonRpcError> {
+    match load_blob_capped(store, hash, "blob.get").await? {
+        CappedBlob::Loaded(data) => Ok(data),
+        CappedBlob::Oversize(len) => Err(oversize_blob_error(hash, len)),
+    }
 }
 
 /// `diff.pr`: which two snapshots the PR's changed files are measured
@@ -1640,6 +1876,336 @@ async fn diff_snapshots_rpc(
         snapshot_tree_entries(&snapshot_store, &object_store, &head, "head snapshot").await?;
     let files = changed_paths(&object_store, &base_entries, &head_entries).await;
     wire_result(&DiffSnapshotsResult { files }, "diff.snapshots")
+}
+
+/// Context lines of unchanged text around each change in a `diff.file` hunk.
+pub const DIFF_FILE_CONTEXT_LINES: usize = 3;
+
+/// The most hunks one `diff.file` answer carries. Past it the answer is
+/// the verdict `truncated: true` with NO hunks: a file with more changes
+/// than this is a generated listing, not a review's read, and a cap is a
+/// verdict, never partial content.
+pub const MAX_DIFF_FILE_HUNKS: usize = 400;
+
+/// The most lines one `diff.file` answer carries, across every hunk -- the
+/// bound on what one console panel renders. Past it the answer is
+/// `truncated: true` with no hunks.
+pub const MAX_DIFF_FILE_LINES: usize = 20_000;
+
+/// The longest a `diff.file` line diff may run. Myers' algorithm is
+/// quadratic in the number of lines when the two sides share few of them (a
+/// regenerated or minified file), so the diff is given this budget on the
+/// blocking pool; a diff that is not done when the deadline passes answers
+/// `truncated: true` with NO hunks -- the coarse replacement `similar`
+/// falls back to on timeout is not a completed line diff, and serving it
+/// would let the same pair diff differently under load. The budget, not a
+/// line count, is what bounds the work: a long file that shares most lines
+/// is a cheap diff and stays diffable.
+pub const DIFF_FILE_DEADLINE: Duration = Duration::from_millis(500);
+
+/// The line-diff lane: the most `diff.file` line diffs one server process
+/// runs at once. Each may burn [DIFF_FILE_DEADLINE] on the blocking pool,
+/// which every redb read shares; without a lane, an authenticated reader
+/// with many connections could still hold one core per connection. The
+/// server owns ONE [crate::server::AppState], so this pool is process-wide
+/// in production (tests build their own, which keeps them isolated).
+pub const DIFF_FILE_SLOTS: usize = 4;
+
+/// How long a `diff.file` call waits for one of the [DIFF_FILE_SLOTS]
+/// slots before answering. A full lane answers the EXISTING `truncated`
+/// verdict (no hunks) rather than a new `SERVICE_BUSY` error class: the
+/// console already degrades to its "too large" copy, so the UI stays quiet
+/// and no retry storm starts on a busy server. The wait is long enough that
+/// a slow diff ahead of a caller does not normally consume it.
+pub const DIFF_FILE_SLOT_WAIT: Duration = Duration::from_secs(2);
+
+/// One side of a `diff.file` read.
+enum SideBlob {
+    /// The path names no file on this side (absent, or a directory): an
+    /// empty text to diff against.
+    Absent,
+    /// The file is over [MAX_RPC_BLOB_BYTES]: never read, never diffed.
+    Oversize,
+    /// The path names a gitlink: its id is a commit, not a blob, so there
+    /// is no text to read. The pair answers `binary`, never a one-sided
+    /// diff that hides the submodule pointer.
+    Gitlink,
+    /// The file's bytes.
+    Loaded(Vec<u8>),
+}
+
+impl SideBlob {
+    /// The bytes, or empty for an absent side (an added file has no base;
+    /// a deleted file has no head).
+    fn bytes_or_empty(self) -> Vec<u8> {
+        match self {
+            SideBlob::Loaded(bytes) => bytes,
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Split a tree path into its parent directory and its last segment; a
+/// bare name has the root (`""`) as its parent. A path with a leading or
+/// empty segment never reaches a `diff.file` lookup: that method refuses it
+/// first (the shared walker itself is lenient).
+fn split_path(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+/// Resolve one side of a `diff.file` call: the snapshot's tree walked to
+/// the path's directory, the last segment looked up there, and its blob
+/// loaded under the lane's cap. A side the path names no file on is
+/// [SideBlob::Absent] -- a file added in a NEW directory has no base, and
+/// that is an empty text, not an error. A dangling tree (an id the store
+/// does not hold) stays the typed 404 the browse reads answer.
+async fn side_blob<S: SnapshotStore, O: ObjectStore>(
+    snapshot_store: &S,
+    object_store: &O,
+    id: &SnapshotId,
+    label: &str,
+    path: &str,
+) -> Result<SideBlob, JsonRpcError> {
+    let Some(root) = snapshot_tree_hash(snapshot_store, id, label).await? else {
+        return Ok(SideBlob::Absent);
+    };
+    let (parent, name) = split_path(path);
+    let entries = match directory_entries(object_store, &root, parent, "diff.file").await? {
+        DirectoryWalk::Found(entries, _) => entries,
+        DirectoryWalk::NoEntry(_) => return Ok(SideBlob::Absent),
+        DirectoryWalk::Dangling(reason) => return Err(not_found_error(reason)),
+    };
+    let Some(entry) = entries.iter().find(|entry| entry.name == name) else {
+        return Ok(SideBlob::Absent);
+    };
+    if entry.kind == EntryKind::Gitlink {
+        return Ok(SideBlob::Gitlink);
+    }
+    if !entry.kind.has_blob_body() {
+        return Ok(SideBlob::Absent);
+    }
+    match load_blob_capped(object_store, &entry.id, "diff.file").await? {
+        CappedBlob::Loaded(bytes) => Ok(SideBlob::Loaded(bytes)),
+        CappedBlob::Oversize(_) => Ok(SideBlob::Oversize),
+    }
+}
+
+/// A line token without its terminator (`\r\n`, `\n` or a lone `\r`).
+fn line_text(token: &str) -> &str {
+    let text = token.strip_suffix('\n').unwrap_or(token);
+    text.strip_suffix('\r').unwrap_or(text)
+}
+
+/// A hunk range's `@@` start: 1-based, except an empty range (a pure
+/// addition where the base has no line, or a pure deletion) is pinned to
+/// the line before it -- git's `@@ -0,0 +1,N @@` rule, which is also how
+/// `similar` prints its own headers.
+fn range_start(range: &std::ops::Range<usize>) -> usize {
+    if range.is_empty() {
+        range.start
+    } else {
+        range.start + 1
+    }
+}
+
+/// The unified hunks between two texts, and whether a bound refused the
+/// diff. The texts are diffed line by line with `similar` (the same line
+/// tokenization the three-way merge uses) and grouped with
+/// [DIFF_FILE_CONTEXT_LINES] of context on each side -- the library's own
+/// unified-diff grouping -- so every hunk carries a `@@`-style header plus
+/// its lines in file order, terminators dropped.
+///
+/// Two bounds, in the order they bite: the diff itself runs under
+/// [DIFF_FILE_DEADLINE] (see [line_hunks_with_deadline]), and an answer that
+/// would pass [MAX_DIFF_FILE_HUNKS] or [MAX_DIFF_FILE_LINES] is refused as a
+/// verdict -- no hunks at all, not the ones that fit -- which is what the
+/// second element says. The line COUNT is not a bound: a long file that
+/// shares most lines is a cheap diff, so it stays diffable.
+fn line_hunks(old_text: &str, new_text: &str) -> (Vec<DiffHunk>, bool) {
+    line_hunks_with_deadline(old_text, new_text, Instant::now() + DIFF_FILE_DEADLINE)
+}
+
+/// [line_hunks] with the deadline explicit, so a test can hand it one that
+/// has already passed and prove the verdict without waiting out the clock.
+///
+/// The deadline is checked on the clock immediately after `similar`
+/// returns: `similar` has no public "I timed out" flag, but it checks the
+/// same `Instant` the same way (`deadline_exceeded` is `now > deadline`),
+/// so its fallback always lands past the deadline this check sees. A diff
+/// that made it is then grouped under the content caps; a diff that did not
+/// is the verdict, never the coarse replacement.
+fn line_hunks_with_deadline(
+    old_text: &str,
+    new_text: &str,
+    deadline: Instant,
+) -> (Vec<DiffHunk>, bool) {
+    let diff = similar::TextDiff::configure()
+        .deadline(deadline)
+        .diff_lines(old_text, new_text);
+    if Instant::now() > deadline {
+        return (Vec::new(), true);
+    }
+    let mut hunks = Vec::new();
+    let mut lines_so_far = 0usize;
+    for group in diff.grouped_ops(DIFF_FILE_CONTEXT_LINES) {
+        let Some(first) = group.first() else {
+            continue;
+        };
+        let last = group[group.len() - 1];
+        let group_lines: usize = group.iter().map(|op| diff.iter_changes(op).count()).sum();
+        if hunks.len() >= MAX_DIFF_FILE_HUNKS || lines_so_far + group_lines > MAX_DIFF_FILE_LINES {
+            return (Vec::new(), true);
+        }
+        let old_range = first.old_range().start..last.old_range().end;
+        let new_range = first.new_range().start..last.new_range().end;
+        let mut lines: Vec<DiffLine> = Vec::with_capacity(group_lines);
+        for op in &group {
+            for change in diff.iter_changes(op) {
+                lines.push(DiffLine {
+                    kind: match change.tag() {
+                        similar::ChangeTag::Equal => DiffLineKind::Context,
+                        similar::ChangeTag::Delete => DiffLineKind::Deletion,
+                        similar::ChangeTag::Insert => DiffLineKind::Addition,
+                    },
+                    text: line_text(change.value()).to_owned(),
+                });
+            }
+        }
+        lines_so_far += lines.len();
+        hunks.push(DiffHunk {
+            old_start: range_start(&old_range),
+            old_lines: old_range.len(),
+            new_start: range_start(&new_range),
+            new_lines: new_range.len(),
+            lines,
+        });
+    }
+    (hunks, false)
+}
+
+fn binary_diff(path: &str) -> DiffFileResult {
+    DiffFileResult {
+        path: path.to_owned(),
+        binary: true,
+        truncated: false,
+        hunks: Vec::new(),
+    }
+}
+
+fn truncated_diff(path: &str) -> DiffFileResult {
+    DiffFileResult {
+        path: path.to_owned(),
+        binary: false,
+        truncated: true,
+        hunks: Vec::new(),
+    }
+}
+
+/// The answer for two loaded texts: binary first (invalid UTF-8 or a NUL
+/// byte on either side -- the bytes git itself sniffs for), then the hunks
+/// under the caps.
+fn diff_file_result(path: &str, old: &[u8], new: &[u8]) -> DiffFileResult {
+    let (Ok(old_text), Ok(new_text)) = (std::str::from_utf8(old), std::str::from_utf8(new)) else {
+        return binary_diff(path);
+    };
+    if old_text.contains('\0') || new_text.contains('\0') {
+        return binary_diff(path);
+    }
+    let (hunks, truncated) = line_hunks(old_text, new_text);
+    DiffFileResult {
+        path: path.to_owned(),
+        binary: false,
+        truncated,
+        hunks,
+    }
+}
+
+/// `diff.file`: the line hunks between one path's two blobs, for the pair
+/// `diff.pr` / `diff.snapshots` named. Each side resolves its OWN tree to
+/// the path, so a file one side lacks diffs against empty text (an added
+/// file is all additions, a deleted one all deletions); both blobs load
+/// under [MAX_RPC_BLOB_BYTES]. A path neither side holds is the typed 404;
+/// a non-text file (or a gitlink) is `binary`; an oversize blob or an
+/// oversize diff is `truncated` -- partial content is never diffed. The
+/// diff itself is synchronous CPU that runs to its deadline whatever the
+/// runtime does, so it runs on the blocking pool, never on an async worker,
+/// behind the process-wide [DIFF_FILE_SLOTS] lane.
+async fn diff_file(state: &AppState, params: DiffFileParams) -> Result<Value, JsonRpcError> {
+    let snapshot_store = state
+        .snapshot_store()
+        .map_err(|error| internal_error("diff.file snapshot store", error))?;
+    let object_store = state
+        .object_store()
+        .map_err(|error| internal_error("diff.file object store", error))?;
+    let base = SnapshotId(params.base);
+    let head = SnapshotId(params.head);
+    let path = params.path;
+    if let Some(reason) = malformed_path(&path) {
+        return Err(not_found_error(reason));
+    }
+    let base_blob = side_blob(
+        &snapshot_store,
+        &object_store,
+        &base,
+        "base snapshot",
+        &path,
+    )
+    .await?;
+    let head_blob = side_blob(
+        &snapshot_store,
+        &object_store,
+        &head,
+        "head snapshot",
+        &path,
+    )
+    .await?;
+    if matches!(base_blob, SideBlob::Absent) && matches!(head_blob, SideBlob::Absent) {
+        return Err(not_found_error(format!(
+            "no file at '{}' in base {base} or head {head}",
+            echo_path(&path)
+        )));
+    }
+    let result =
+        if matches!(base_blob, SideBlob::Oversize) || matches!(head_blob, SideBlob::Oversize) {
+            truncated_diff(&path)
+        } else if matches!(base_blob, SideBlob::Gitlink) || matches!(head_blob, SideBlob::Gitlink) {
+            binary_diff(&path)
+        } else {
+            let (old, new) = (base_blob.bytes_or_empty(), head_blob.bytes_or_empty());
+            line_diff(&state.diff_file_slots, DIFF_FILE_SLOT_WAIT, path, old, new).await?
+        };
+    wire_result(&result, "diff.file")
+}
+
+/// Run one line diff on the blocking pool, holding a lane permit for the
+/// whole CPU burst. A call that cannot take a slot within `wait` answers
+/// the `truncated` verdict (no hunks) -- the same verdict as an oversize
+/// diff, so the console degrades quietly (see [DIFF_FILE_SLOT_WAIT]).
+async fn line_diff(
+    slots: &std::sync::Arc<tokio::sync::Semaphore>,
+    wait: Duration,
+    path: String,
+    old: Vec<u8>,
+    new: Vec<u8>,
+) -> Result<DiffFileResult, JsonRpcError> {
+    // Equal bytes need no diff at all: answer at once, without a slot and
+    // without touching the clock, so "two equal sides are never truncated"
+    // is true under load too.
+    if old == new {
+        return Ok(diff_file_result(&path, &old, &new));
+    }
+    // The OWNED permit travels into the blocking closure: dropping this
+    // future (an abandoned request) must not free the slot while the CPU
+    // work is still running.
+    let Ok(Ok(permit)) = tokio::time::timeout(wait, slots.clone().acquire_owned()).await else {
+        return Ok(truncated_diff(&path));
+    };
+    tokio::task::spawn_blocking(move || {
+        let _slot = permit;
+        diff_file_result(&path, &old, &new)
+    })
+    .await
+    .map_err(|error| internal_error("diff.file line diff", error))
 }
 
 // --- review: comments and verdicts -----------------------------------------
@@ -2267,6 +2833,9 @@ mod tests {
 
     /// `tree.list` lists one sorted level, walks `path` segment by segment,
     /// and 404s on a missing segment or a file in the middle of the path.
+    /// Empty segments stay LENIENT (the pre-delta contract): `/src` and
+    /// `src//` name `src`, and `//` names the root -- the `diff.file`
+    /// refusal of such a path is that lane's own rule, never this one's.
     #[tokio::test]
     async fn tree_list_lists_one_level_sorted_and_404s_on_bad_paths() {
         let (_tmp, app, _reader, state) = fixture().await;
@@ -2316,6 +2885,25 @@ mod tests {
         assert_eq!(nested.len(), 1);
         assert_eq!(nested[0]["name"], "inner.txt");
         assert_eq!(nested[0]["path"], "src/inner.txt");
+
+        // Leading / doubled slashes are skipped, not refused: the walker's
+        // long-standing leniency, kept for `tree.list`.
+        for (path, expected) in [
+            ("/src", "src"),
+            ("//src", "src"),
+            ("src//", "src"),
+            ("//", ""),
+        ] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call("tree.list", json!({ "hash": root.clone(), "path": path })),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            assert_eq!(body["result"]["path"], expected, "{path}: {body}");
+        }
 
         // A file where the path expects a directory is a 404, never an
         // empty listing.
@@ -2802,7 +3390,803 @@ mod tests {
         );
     }
 
-    /// All six browse methods -- and the three review reads -- are Read: a
+    // --- diff.file ---
+
+    /// One `diff.file` fixture. Base: `mod.txt` (3 lines), `far.txt` (12
+    /// lines), `del.txt`, `bin.dat` (invalid UTF-8 and a NUL), `nul.txt`
+    /// (valid UTF-8 with a NUL), `big.txt` (past the blob cap), `same.txt`,
+    /// and `src/nested.txt`. Head: `mod.txt` with its middle line changed,
+    /// `far.txt` with its first and last lines changed (two hunks, far
+    /// apart), `del.txt` gone, `new.txt` added, `src/new-dir/deep.txt`
+    /// added in a directory the base does not have, and the rest carried
+    /// over.
+    async fn diff_file_fixture(state: &AppState) -> (SnapshotId, SnapshotId) {
+        let mod_old = put_blob(state, b"one\ntwo\nthree\n".to_vec()).await;
+        let mod_new = put_blob(state, b"one\nTWO\nthree\n".to_vec()).await;
+        let far_text = (1..=12).map(|n| format!("line{n}\n")).collect::<String>();
+        let far_old = put_blob(
+            state,
+            far_text
+                .replace("line1\n", "first\n")
+                .replace("line12\n", "last\n")
+                .into_bytes(),
+        )
+        .await;
+        let far_new = put_blob(
+            state,
+            far_text
+                .replace("line1\n", "FIRST\n")
+                .replace("line12\n", "LAST\n")
+                .into_bytes(),
+        )
+        .await;
+        let del = put_blob(state, b"gone\n".to_vec()).await;
+        let added = put_blob(state, b"fresh\nfile\n".to_vec()).await;
+        let bin = put_blob(state, vec![0x89, 0x00, 0x50]).await;
+        let nul = put_blob(state, b"hi\0there\n".to_vec()).await;
+        let big = put_blob(state, vec![b'x'; MAX_RPC_BLOB_BYTES + 1]).await;
+        let same = put_blob(state, b"same\n".to_vec()).await;
+        let nested = put_blob(state, b"nested\n".to_vec()).await;
+        let src_base = put_tree(state, vec![blob_entry("nested.txt", &nested)]).await;
+        let new_dir = put_tree(state, vec![blob_entry("deep.txt", &added)]).await;
+        let src_head = put_tree(
+            state,
+            vec![
+                blob_entry("nested.txt", &nested),
+                tree_entry("new-dir", &new_dir),
+            ],
+        )
+        .await;
+        let base_tree = put_tree(
+            state,
+            vec![
+                blob_entry("mod.txt", &mod_old),
+                blob_entry("far.txt", &far_old),
+                blob_entry("del.txt", &del),
+                blob_entry("bin.dat", &bin),
+                blob_entry("nul.txt", &nul),
+                blob_entry("big.txt", &big),
+                blob_entry("same.txt", &same),
+                tree_entry("src", &src_base),
+            ],
+        )
+        .await;
+        let head_tree = put_tree(
+            state,
+            vec![
+                blob_entry("mod.txt", &mod_new),
+                blob_entry("far.txt", &far_new),
+                blob_entry("new.txt", &added),
+                blob_entry("bin.dat", &bin),
+                blob_entry("nul.txt", &nul),
+                blob_entry("big.txt", &big),
+                blob_entry("same.txt", &same),
+                tree_entry("src", &src_head),
+            ],
+        )
+        .await;
+        let base = put_snapshot(state, &base_tree, "master", 1000).await;
+        let head = put_snapshot(state, &head_tree, "feat-x", 2000).await;
+        (base, head)
+    }
+
+    async fn diff_file_call(
+        app: &Router,
+        bearer: &str,
+        base: &SnapshotId,
+        head: &SnapshotId,
+        path: &str,
+    ) -> JsonValue {
+        let (status, body) = post(
+            app,
+            RPC_PATH,
+            call(
+                "diff.file",
+                json!({ "base": base.0, "head": head.0, "path": path }),
+            ),
+            Some(bearer),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "diff.file {path}: {body}");
+        body
+    }
+
+    /// (old_start, old_lines, new_start, new_lines): the `@@` header.
+    fn hunk_header(hunk: &JsonValue) -> (u64, u64, u64, u64) {
+        (
+            hunk["old_start"].as_u64().unwrap(),
+            hunk["old_lines"].as_u64().unwrap(),
+            hunk["new_start"].as_u64().unwrap(),
+            hunk["new_lines"].as_u64().unwrap(),
+        )
+    }
+
+    /// (kind, text) per line, terminators already dropped by the server.
+    fn hunk_lines(hunk: &JsonValue) -> Vec<(&str, &str)> {
+        hunk["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| {
+                (
+                    line["kind"].as_str().unwrap(),
+                    line["text"].as_str().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// A modified file answers one hunk with git-style `@@` numbers and its
+    /// lines in file order: context, the deletion, the addition, context.
+    /// An unchanged file answers no hunks and neither flag.
+    #[tokio::test]
+    async fn diff_file_answers_a_modified_file_with_numbered_hunks() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let (base, head) = diff_file_fixture(&state).await;
+
+        let body = diff_file_call(&app, TOKEN, &base, &head, "mod.txt").await;
+        let result = &body["result"];
+        assert_eq!(result["path"], "mod.txt");
+        assert_eq!(result["binary"], false);
+        assert_eq!(result["truncated"], false);
+        let hunks = result["hunks"].as_array().unwrap();
+        assert_eq!(hunks.len(), 1, "{body}");
+        assert_eq!(hunk_header(&hunks[0]), (1, 3, 1, 3));
+        assert_eq!(
+            hunk_lines(&hunks[0]),
+            vec![
+                ("context", "one"),
+                ("deletion", "two"),
+                ("addition", "TWO"),
+                ("context", "three"),
+            ]
+        );
+
+        let body = diff_file_call(&app, TOKEN, &base, &head, "same.txt").await;
+        assert_eq!(body["result"]["hunks"].as_array().unwrap().len(), 0);
+        assert_eq!(body["result"]["binary"], false);
+        assert_eq!(body["result"]["truncated"], false);
+    }
+
+    /// Changes far apart are two hunks, each with its own `@@` range and
+    /// three lines of context on the sides that have them.
+    #[tokio::test]
+    async fn diff_file_splits_far_apart_changes_into_two_hunks() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let (base, head) = diff_file_fixture(&state).await;
+
+        let body = diff_file_call(&app, TOKEN, &base, &head, "far.txt").await;
+        let hunks = body["result"]["hunks"].as_array().unwrap();
+        assert_eq!(hunks.len(), 2, "{body}");
+        // Lines 1-4: the change at 1 plus the three lines after it.
+        assert_eq!(hunk_header(&hunks[0]), (1, 4, 1, 4));
+        assert_eq!(
+            hunk_lines(&hunks[0]),
+            vec![
+                ("deletion", "first"),
+                ("addition", "FIRST"),
+                ("context", "line2"),
+                ("context", "line3"),
+                ("context", "line4"),
+            ]
+        );
+        // Lines 9-12: the three lines before the change at 12, then it.
+        assert_eq!(hunk_header(&hunks[1]), (9, 4, 9, 4));
+        assert_eq!(
+            hunk_lines(&hunks[1]),
+            vec![
+                ("context", "line9"),
+                ("context", "line10"),
+                ("context", "line11"),
+                ("deletion", "last"),
+                ("addition", "LAST"),
+            ]
+        );
+    }
+
+    /// An added file is all additions against an empty base (old range
+    /// empty, so `old_start` is 0); a deleted file is all deletions with
+    /// an empty head range. A file added in a directory the base does not
+    /// have is still an added file -- the missing DIRECTORY is an empty
+    /// side, not a 404.
+    #[tokio::test]
+    async fn diff_file_answers_added_and_deleted_files_against_empty_text() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let (base, head) = diff_file_fixture(&state).await;
+
+        let body = diff_file_call(&app, TOKEN, &base, &head, "new.txt").await;
+        let hunks = body["result"]["hunks"].as_array().unwrap();
+        assert_eq!(hunks.len(), 1, "{body}");
+        assert_eq!(hunk_header(&hunks[0]), (0, 0, 1, 2));
+        assert_eq!(
+            hunk_lines(&hunks[0]),
+            vec![("addition", "fresh"), ("addition", "file")]
+        );
+
+        let body = diff_file_call(&app, TOKEN, &base, &head, "del.txt").await;
+        let hunks = body["result"]["hunks"].as_array().unwrap();
+        assert_eq!(hunks.len(), 1, "{body}");
+        assert_eq!(hunk_header(&hunks[0]), (1, 1, 0, 0));
+        assert_eq!(hunk_lines(&hunks[0]), vec![("deletion", "gone")]);
+
+        let body = diff_file_call(&app, TOKEN, &base, &head, "src/new-dir/deep.txt").await;
+        let hunks = body["result"]["hunks"].as_array().unwrap();
+        assert_eq!(hunks.len(), 1, "{body}");
+        assert_eq!(hunk_header(&hunks[0]), (0, 0, 1, 2));
+        assert!(hunk_lines(&hunks[0])
+            .iter()
+            .all(|(kind, _)| *kind == "addition"));
+    }
+
+    /// A path neither side holds is the typed 404 -- including a directory
+    /// on both sides -- and an unknown snapshot is named like `diff.pr`
+    /// names it. A path with a leading or empty segment is the 404 too
+    /// (never a lenient read of the root's file), and a 1 MiB path does
+    /// not come back: the 404 echoes at most 256 characters of it, plus a
+    /// trailing ellipsis.
+    #[tokio::test]
+    async fn diff_file_404s_when_neither_side_has_the_file() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let (base, head) = diff_file_fixture(&state).await;
+
+        for path in ["/mod.txt", "src//nested.txt", "/src/nested.txt"] {
+            let body = diff_file_call(&app, TOKEN, &base, &head, path).await;
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{path}: {body}"
+            );
+            assert_eq!(body["error"]["data"]["http_status"], 404, "{path}: {body}");
+            assert!(body.get("result").is_none(), "{path}: {body}");
+        }
+        let long_path = format!("/{}", "p".repeat(MAX_RPC_BLOB_BYTES));
+        let body = diff_file_call(&app, TOKEN, &base, &head, &long_path).await;
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(&format!("/{}…", "p".repeat(MAX_ECHOED_PATH_CHARS - 1))),
+            "{message}"
+        );
+        assert!(message.chars().count() < 512, "{message}");
+
+        for path in ["nope.txt", "src", "src/absent/deep.txt", ""] {
+            let body = diff_file_call(&app, TOKEN, &base, &head, path).await;
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{path}: {body}"
+            );
+            assert_eq!(body["error"]["data"]["http_status"], 404, "{path}: {body}");
+            assert!(body.get("result").is_none(), "{path}: {body}");
+        }
+        let body = diff_file_call(&app, TOKEN, &base, &head, "nope.txt").await;
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("no file at 'nope.txt'"),
+            "{body}"
+        );
+
+        let unknown = SnapshotId("noa_unknown_head".to_string());
+        let body = diff_file_call(&app, TOKEN, &base, &unknown, "mod.txt").await;
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 404, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("head snapshot"),
+            "{body}"
+        );
+    }
+
+    /// A non-text file (invalid UTF-8, or a NUL in valid UTF-8) is `binary`;
+    /// a blob past the lane's cap is `truncated`. Neither ever diffed a
+    /// partial read: both answer no hunks with the other flag false.
+    #[tokio::test]
+    async fn diff_file_names_binary_and_truncated_instead_of_partial_hunks() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let (base, head) = diff_file_fixture(&state).await;
+
+        for path in ["bin.dat", "nul.txt"] {
+            let body = diff_file_call(&app, TOKEN, &base, &head, path).await;
+            let result = &body["result"];
+            assert_eq!(result["binary"], true, "{path}: {body}");
+            assert_eq!(result["truncated"], false, "{path}: {body}");
+            assert_eq!(
+                result["hunks"].as_array().unwrap().len(),
+                0,
+                "{path}: {body}"
+            );
+        }
+
+        let body = diff_file_call(&app, TOKEN, &base, &head, "big.txt").await;
+        let result = &body["result"];
+        assert_eq!(result["binary"], false, "{body}");
+        assert_eq!(result["truncated"], true, "{body}");
+        assert_eq!(result["hunks"].as_array().unwrap().len(), 0, "{body}");
+    }
+
+    /// Two texts that share almost no lines -- a regenerated or minified
+    /// file -- answer in bounded time with the verdict, never a partial
+    /// diff: 50 000 distinct lines per side run under the 500 ms deadline,
+    /// and the coarse replacement `similar` falls back to on timeout is
+    /// itself refused whole by the line cap. The optimal edit script at this
+    /// size takes tens of seconds in a debug build, so answering in about
+    /// the deadline plus scheduling (well under 2 s) is what shows the
+    /// deadline is what stopped it.
+    #[tokio::test]
+    async fn diff_file_answers_a_whole_file_rewrite_in_bounded_time() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let lines = 50_000;
+        let old_text = (0..lines).map(|n| format!("old-{n}\n")).collect::<String>();
+        let new_text = (0..lines).map(|n| format!("new-{n}\n")).collect::<String>();
+        assert!(old_text.len() < MAX_RPC_BLOB_BYTES && new_text.len() < MAX_RPC_BLOB_BYTES);
+        let old = put_blob(&state, old_text.into_bytes()).await;
+        let new = put_blob(&state, new_text.into_bytes()).await;
+        let base_tree = put_tree(&state, vec![blob_entry("rewrite.txt", &old)]).await;
+        let head_tree = put_tree(&state, vec![blob_entry("rewrite.txt", &new)]).await;
+        let base = put_snapshot(&state, &base_tree, "master", 1000).await;
+        let head = put_snapshot(&state, &head_tree, "feat", 2000).await;
+
+        let started = Instant::now();
+        let body = diff_file_call(&app, TOKEN, &base, &head, "rewrite.txt").await;
+        let elapsed = started.elapsed();
+        let result = &body["result"];
+        assert_eq!(result["binary"], false, "{body}");
+        assert_eq!(result["truncated"], true, "{body}");
+        assert_eq!(result["hunks"].as_array().unwrap().len(), 0, "{body}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the line diff must stop at its deadline, took {elapsed:?}"
+        );
+    }
+
+    /// A line count is not a bound: a 60 000-line, 120 KB file with ONE
+    /// changed line answers that one small hunk -- the cheap case the
+    /// deadline-only bound protects -- and two equal sides, however long,
+    /// answer `hunks: []` with both flags false.
+    #[tokio::test]
+    async fn diff_file_diffs_a_long_file_with_one_change_and_equal_sides_stay_empty() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let lines = 60_000;
+        let old_text = "x\n".repeat(lines);
+        let mut new_text = old_text.clone();
+        // Change line 30 001 (each line is the two bytes `x\n`).
+        new_text.replace_range(60_000..60_002, "y\n");
+        assert_eq!(old_text.len(), 120_000);
+        assert_eq!(new_text.len(), 120_000);
+        let old = put_blob(&state, old_text.clone().into_bytes()).await;
+        let new = put_blob(&state, new_text.into_bytes()).await;
+        let base_tree = put_tree(&state, vec![blob_entry("long.txt", &old)]).await;
+        let head_tree = put_tree(&state, vec![blob_entry("long.txt", &new)]).await;
+        let base = put_snapshot(&state, &base_tree, "master", 1000).await;
+        let head = put_snapshot(&state, &head_tree, "feat", 2000).await;
+
+        let body = diff_file_call(&app, TOKEN, &base, &head, "long.txt").await;
+        let result = &body["result"];
+        assert_eq!(result["binary"], false, "{body}");
+        assert_eq!(result["truncated"], false, "{body}");
+        let hunks = result["hunks"].as_array().unwrap();
+        assert_eq!(hunks.len(), 1, "{body}");
+        assert_eq!(
+            result["hunks"][0]["old_start"].as_u64(),
+            Some(29_998),
+            "the hunk's first context line is 3 above the change: {body}"
+        );
+        let kinds: Vec<&str> = hunks[0]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "context", "context", "context", "deletion", "addition", "context", "context",
+                "context"
+            ],
+            "{body}"
+        );
+        assert_eq!(hunks[0]["lines"][3]["text"], "x", "{body}");
+        assert_eq!(hunks[0]["lines"][4]["text"], "y", "{body}");
+
+        // The SAME blob on both sides: equal, whatever the line count.
+        let equal_base_tree = put_tree(&state, vec![blob_entry("same-long.txt", &old)]).await;
+        let equal_head_tree = put_tree(&state, vec![blob_entry("same-long.txt", &old)]).await;
+        let equal_base = put_snapshot(&state, &equal_base_tree, "master", 3000).await;
+        let equal_head = put_snapshot(&state, &equal_head_tree, "feat", 4000).await;
+        let body = diff_file_call(&app, TOKEN, &equal_base, &equal_head, "same-long.txt").await;
+        assert_eq!(body["result"]["binary"], false, "{body}");
+        assert_eq!(body["result"]["truncated"], false, "{body}");
+        assert_eq!(
+            body["result"]["hunks"].as_array().unwrap().len(),
+            0,
+            "{body}"
+        );
+    }
+
+    /// A gitlink is `binary`, never a 404 and never a one-sided text diff:
+    /// the entry exists on that side, but its id is a commit, not a blob --
+    /// so there is no text, and reporting the side as absent would show a
+    /// submodule pointer as an added or deleted file.
+    #[tokio::test]
+    async fn diff_file_names_a_gitlink_binary_instead_of_404() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let gitlink = |name: &str, id: &str| TreeEntry {
+            name: name.to_string(),
+            kind: EntryKind::Gitlink,
+            id: id.to_string(),
+        };
+        let old = put_blob(&state, b"one\n".to_vec()).await;
+        let new = put_blob(&state, b"two\n".to_vec()).await;
+        let base_tree = put_tree(
+            &state,
+            vec![
+                blob_entry("mod.txt", &old),
+                gitlink("vendor", "aaaaaaa1"),
+                blob_entry("swap.txt", &old),
+                gitlink("back.txt", "aaaaaaa2"),
+            ],
+        )
+        .await;
+        let head_tree = put_tree(
+            &state,
+            vec![
+                blob_entry("mod.txt", &new),
+                gitlink("vendor", "bbbbbbb1"),
+                gitlink("swap.txt", "bbbbbbb2"),
+                blob_entry("back.txt", &new),
+            ],
+        )
+        .await;
+        let base = put_snapshot(&state, &base_tree, "master", 1000).await;
+        let head = put_snapshot(&state, &head_tree, "feat", 2000).await;
+
+        for path in ["vendor", "swap.txt", "back.txt"] {
+            let body = diff_file_call(&app, TOKEN, &base, &head, path).await;
+            let result = &body["result"];
+            assert_eq!(result["path"], path, "{path}: {body}");
+            assert_eq!(result["binary"], true, "{path}: {body}");
+            assert_eq!(result["truncated"], false, "{path}: {body}");
+            assert_eq!(
+                result["hunks"].as_array().unwrap().len(),
+                0,
+                "{path}: {body}"
+            );
+        }
+    }
+
+    /// A tree id the store does not hold stays the typed 404 on the
+    /// `diff.file` lane -- for the snapshot's ROOT tree and for a tree an
+    /// entry in it names. Reading either as an absent side would turn the
+    /// file into a one-sided all-additions or all-deletions diff.
+    #[tokio::test]
+    async fn diff_file_404s_on_a_dangling_tree() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let old = put_blob(&state, b"one\n".to_vec()).await;
+        let new = put_blob(&state, b"two\n".to_vec()).await;
+        let nested = put_tree(&state, vec![blob_entry("nested.txt", &new)]).await;
+        let base_tree = put_tree(
+            &state,
+            vec![
+                blob_entry("mod.txt", &old),
+                tree_entry("src", "noa_tree_ghost"),
+            ],
+        )
+        .await;
+        let head_tree = put_tree(
+            &state,
+            vec![blob_entry("mod.txt", &new), tree_entry("src", &nested)],
+        )
+        .await;
+        let base = put_snapshot(&state, &base_tree, "master", 1000).await;
+        let head = put_snapshot(&state, &head_tree, "feat", 2000).await;
+        // The head snapshot's own root tree is not in the store.
+        let ghost = put_snapshot(&state, "noa_tree_ghost", "ghost", 3000).await;
+
+        for (label, from, to, path) in [
+            ("dangling root", &base, &ghost, "mod.txt"),
+            ("dangling nested", &base, &head, "src/nested.txt"),
+        ] {
+            let body = diff_file_call(&app, TOKEN, from, to, path).await;
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{label}: {body}"
+            );
+            assert_eq!(body["error"]["data"]["http_status"], 404, "{label}: {body}");
+            assert!(body.get("result").is_none(), "{label}: {body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("noa_tree_ghost"),
+                "{label}: {body}"
+            );
+        }
+
+        // The dangling-nested message echoes the walked PREFIX, and that is
+        // caller-derived: a directory name past the cap must come back
+        // capped (256 chars plus an ellipsis), never in full.
+        let long_dir = format!("d{}", "p".repeat(MAX_ECHOED_PATH_CHARS * 4));
+        let long_base_tree = put_tree(
+            &state,
+            vec![
+                blob_entry("mod.txt", &old),
+                tree_entry(&long_dir, "noa_tree_ghost"),
+            ],
+        )
+        .await;
+        let long_base = put_snapshot(&state, &long_base_tree, "master", 5000).await;
+        let long_path = format!("{long_dir}/nested.txt");
+        let body = diff_file_call(&app, TOKEN, &long_base, &head, &long_path).await;
+        assert_eq!(
+            body["error"]["data"]["http_status"], 404,
+            "dangling long prefix: {body}"
+        );
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(&format!("d{}…", "p".repeat(MAX_ECHOED_PATH_CHARS - 1))),
+            "the prefix must be echoed capped: {message}"
+        );
+        assert!(message.chars().count() < 512, "{message}");
+    }
+
+    /// A reader may read a diff: the guard passes it, so the answer is the
+    /// resolver's own.
+    #[tokio::test]
+    async fn diff_file_is_read_capability() {
+        let (_tmp, app, reader, state) = fixture().await;
+        let (base, head) = diff_file_fixture(&state).await;
+        let body = diff_file_call(&app, &reader, &base, &head, "mod.txt").await;
+        assert_eq!(
+            body["result"]["hunks"].as_array().unwrap().len(),
+            1,
+            "{body}"
+        );
+    }
+
+    /// The caps are verdicts: a diff with 400 hunks is whole, one more
+    /// hunk answers NO hunks and says `truncated`; one hunk over the line
+    /// budget is refused the same way; a diff within both budgets is
+    /// whole. Terminators (LF, CRLF, a lone CR, none at EOF) never reach
+    /// the wire.
+    #[test]
+    fn line_hunks_caps_whole_hunks_and_lines() {
+        // Changes 8 lines apart: 3 + 3 lines of context never bridge an
+        // 8-line gap, so each change is its own hunk.
+        let spaced = |changes: usize, changed: &str| {
+            let mut text = String::new();
+            for _ in 0..changes {
+                for line in ["p", "q", "r", "s", "t", "u", "v"] {
+                    text.push_str(line);
+                    text.push('\n');
+                }
+                text.push_str(changed);
+                text.push('\n');
+            }
+            text
+        };
+        // Exactly at the hunk cap: 400 hunks, whole and not truncated.
+        let (hunks, truncated) = line_hunks(
+            &spaced(MAX_DIFF_FILE_HUNKS, "old"),
+            &spaced(MAX_DIFF_FILE_HUNKS, "new"),
+        );
+        assert_eq!(hunks.len(), MAX_DIFF_FILE_HUNKS);
+        assert!(!truncated);
+        // The first change is at line 8, with three lines of context on
+        // each side: the hunk spans lines 5-11.
+        assert_eq!(hunks[0].old_start, 5);
+        assert_eq!(hunks[0].old_lines, 7);
+        // Every hunk is whole: three context lines, the deletion, the
+        // addition, three context lines -- and the LAST one has no trailing
+        // context (the file ends at its change).
+        assert_eq!(hunks[0].lines.len(), 8);
+        assert_eq!(hunks[0].lines[3].kind, DiffLineKind::Deletion);
+        assert_eq!(hunks[0].lines[4].kind, DiffLineKind::Addition);
+        assert_eq!(hunks[MAX_DIFF_FILE_HUNKS - 1].lines.len(), 5);
+        assert_eq!(
+            hunks[MAX_DIFF_FILE_HUNKS - 1].lines[4].kind,
+            DiffLineKind::Addition
+        );
+
+        // One hunk past the cap: the verdict, no hunks at all.
+        let (hunks, truncated) = line_hunks(
+            &spaced(MAX_DIFF_FILE_HUNKS + 1, "old"),
+            &spaced(MAX_DIFF_FILE_HUNKS + 1, "new"),
+        );
+        assert!(hunks.is_empty());
+        assert!(truncated);
+
+        // Exactly at the line budget fits (20 000 insertions = 20 000 lines),
+        // one over does not. Insert-all is a cheap O(lines) answer -- no
+        // Myers search, no deadline in play -- so this boundary measures the
+        // cap itself rather than a timeout's coarse output.
+        let (hunks, truncated) = line_hunks("", &"x\n".repeat(MAX_DIFF_FILE_LINES));
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].lines.len(), MAX_DIFF_FILE_LINES);
+        assert!(!truncated);
+        let (hunks, truncated) = line_hunks("", &"x\n".repeat(MAX_DIFF_FILE_LINES + 1));
+        assert!(hunks.is_empty());
+        assert!(truncated);
+
+        // Terminators and the empty sides.
+        let (hunks, truncated) = line_hunks("", "x\ny\n");
+        assert!(!truncated);
+        assert_eq!(
+            (
+                hunks[0].old_start,
+                hunks[0].old_lines,
+                hunks[0].new_start,
+                hunks[0].new_lines
+            ),
+            (0, 0, 1, 2)
+        );
+        let (hunks, _) = line_hunks("x\n", "");
+        assert_eq!(
+            (
+                hunks[0].old_start,
+                hunks[0].old_lines,
+                hunks[0].new_start,
+                hunks[0].new_lines
+            ),
+            (1, 1, 0, 0)
+        );
+        let (hunks, _) = line_hunks("a\r\nb\r\n", "a\r\nB\r\n");
+        assert_eq!(hunks[0].lines[0].text, "a");
+        assert_eq!(hunks[0].lines[1].text, "b");
+        assert_eq!(hunks[0].lines[2].text, "B");
+        // A lone CR ends a line too.
+        let (hunks, _) = line_hunks("a\rb\r", "a\rB\r");
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(
+            hunks[0]
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "B"]
+        );
+        let (hunks, _) = line_hunks("a\nb", "a\nB");
+        assert_eq!(hunks[0].lines[2].text, "B");
+        let (hunks, truncated) = line_hunks("same\n", "same\n");
+        assert!(hunks.is_empty());
+        assert!(!truncated);
+    }
+
+    /// The line count is not a bound: a 60 000-line side with one changed
+    /// line is one small hunk (the deadline, not the line count, bounds the
+    /// work), and two equal long sides are empty and NOT truncated.
+    #[test]
+    fn line_hunks_answers_a_long_file_and_equal_sides_without_a_line_cap() {
+        let text = "x\n".repeat(60_000);
+        let mut changed = text.clone();
+        changed.replace_range(60_000..60_002, "y\n");
+        let (hunks, truncated) = line_hunks(&text, &changed);
+        assert!(!truncated);
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].old_start, 29_998);
+        assert_eq!(
+            hunks[0]
+                .lines
+                .iter()
+                .map(|line| (line.kind, line.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (DiffLineKind::Context, "x"),
+                (DiffLineKind::Context, "x"),
+                (DiffLineKind::Context, "x"),
+                (DiffLineKind::Deletion, "x"),
+                (DiffLineKind::Addition, "y"),
+                (DiffLineKind::Context, "x"),
+                (DiffLineKind::Context, "x"),
+                (DiffLineKind::Context, "x"),
+            ]
+        );
+
+        let (hunks, truncated) = line_hunks(&text, &text);
+        assert!(hunks.is_empty());
+        assert!(!truncated, "two equal sides never truncate on line count");
+    }
+
+    /// A line diff that does not finish before its deadline is the verdict,
+    /// never the coarse replacement `similar` falls back to: an already
+    /// expired deadline answers no hunks even for a rewrite whose coarse
+    /// form (2 000 deletions + 2 000 additions, one hunk) would FIT both
+    /// caps -- so only the deadline check can be what refused it.
+    #[test]
+    fn line_hunks_reports_a_missed_deadline_as_the_verdict() {
+        let old = "a\n".repeat(2_000);
+        let new = "b\n".repeat(2_000);
+        let started = Instant::now();
+        let (hunks, truncated) =
+            line_hunks_with_deadline(&old, &new, Instant::now() - Duration::from_secs(1));
+        assert!(hunks.is_empty());
+        assert!(truncated);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "an expired deadline must not wait it out, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A full lane is a verdict, not a hang and not a panic: with no permit
+    /// available for the whole wait, the call still answers `truncated`
+    /// with no hunks -- the same answer an oversize diff gives, so the
+    /// console degrades quietly.
+    #[tokio::test]
+    async fn line_diff_answers_the_verdict_when_the_lane_stays_full() {
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let started = Instant::now();
+        let result = line_diff(
+            &slots,
+            Duration::from_millis(20),
+            "src/a.txt".to_owned(),
+            b"one\n".to_vec(),
+            b"two\n".to_vec(),
+        )
+        .await
+        .expect("a full lane is not an error");
+        assert!(result.truncated);
+        assert!(!result.binary);
+        assert!(result.hunks.is_empty());
+        assert!(
+            started.elapsed() < DIFF_FILE_SLOT_WAIT,
+            "the wait is bounded by the given timeout, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Equal bytes never touch the lane and never reach the deadline: the
+    /// answer is `hunks: []` with both flags false even when every slot is
+    /// busy -- which is what makes the equal-sides claim true under load.
+    #[tokio::test]
+    async fn equal_byte_sides_answer_before_the_lane_and_the_deadline() {
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let same = b"same line
+"
+        .to_vec();
+        let started = Instant::now();
+        let result = line_diff(
+            &slots,
+            Duration::from_secs(30),
+            "src/a.txt".to_owned(),
+            same.clone(),
+            same,
+        )
+        .await
+        .expect("equal sides are not an error");
+        assert!(!result.truncated);
+        assert!(!result.binary);
+        assert!(result.hunks.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A 404 echoes at most [MAX_ECHOED_PATH_CHARS] characters of a path,
+    /// cut on a character boundary, plus an ellipsis when it was cut.
+    #[test]
+    fn echo_path_caps_a_path_at_256_characters_plus_an_ellipsis() {
+        assert_eq!(echo_path("src/a.ts"), "src/a.ts");
+        let exact: String = "é".repeat(MAX_ECHOED_PATH_CHARS);
+        assert_eq!(echo_path(&exact), exact);
+        let over = format!("{exact}x");
+        let echoed = echo_path(&over);
+        assert_eq!(echoed, format!("{exact}…"));
+        assert_eq!(echoed.chars().count(), MAX_ECHOED_PATH_CHARS + 1);
+    }
+
+    #[test]
+    fn split_path_keeps_the_root_as_the_parent_of_a_bare_name() {
+        assert_eq!(split_path("a.txt"), ("", "a.txt"));
+        assert_eq!(split_path("src/a.ts"), ("src", "a.ts"));
+        assert_eq!(split_path("src/deep/a.ts"), ("src/deep", "a.ts"));
+        assert_eq!(split_path(""), ("", ""));
+        assert_eq!(split_path("src/"), ("src", ""));
+    }
+
+    /// All seven browse methods -- and the three review reads -- are Read: a
     /// reader token reaches the handler (the fixture ids are absent on
     /// purpose, so the answer must be the handler's typed 404/result, never
     /// the guard's AUTH_ERROR).
@@ -2819,6 +4203,10 @@ mod tests {
             (
                 "diff.snapshots",
                 json!({ "base": "noa_a", "head": "noa_b" }),
+            ),
+            (
+                "diff.file",
+                json!({ "base": "noa_a", "head": "noa_b", "path": "a.txt" }),
             ),
             ("prs.comments.list", json!({ "number": 999 })),
             ("prs.reviews.list", json!({ "number": 999 })),
@@ -2933,6 +4321,7 @@ mod tests {
             "blob.get",
             "diff.pr",
             "diff.snapshots",
+            "diff.file",
             "prs.comments.list",
             "prs.reviews.list",
             "prs.review.summary",
@@ -3050,6 +4439,7 @@ mod tests {
             "blob.get",
             "diff.pr",
             "diff.snapshots",
+            "diff.file",
             "prs.comments.list",
             "prs.comments.create",
             "prs.reviews.list",
