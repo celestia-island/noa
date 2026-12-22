@@ -41,6 +41,8 @@ import {
 
 import { gateway } from "@/api/gateway";
 import type { GatewayError, MergeRequestRecord } from "@/api/types";
+import type { LabelRecord } from "@/bindings";
+import { LabelBadge } from "@/components/LabelBadge";
 import { toGatewayError, useAsyncData, useErrorCopy } from "@/composables/useAsyncData";
 import { tableColumns } from "@/components/table";
 import { useT } from "@/i18n";
@@ -129,6 +131,55 @@ export default defineComponent({
         }));
     });
 
+    // The Labels column: ONE bulk read per list answer (never a per-row
+    // read). A failed bulk read degrades to empty cells quietly -- the
+    // list's own error state owns failures of the list, and a badge read
+    // must not replace rows that already loaded.
+    const labelsByNumber = ref<Record<number, LabelRecord[]>>({});
+    let labelsSeq = 0;
+
+    async function loadLabels(numbers: number[]): Promise<void> {
+      const mine = ++labelsSeq;
+      if (numbers.length === 0) {
+        labelsByNumber.value = {};
+        return;
+      }
+      try {
+        const entries = await gateway.listPrLabelsBulk(numbers);
+        if (mine !== labelsSeq) return;
+        const next: Record<number, LabelRecord[]> = {};
+        for (const entry of entries) next[entry.number] = entry.labels ?? [];
+        labelsByNumber.value = next;
+      } catch {
+        if (mine !== labelsSeq) return;
+        labelsByNumber.value = {};
+      }
+    }
+
+    function labelsFor(number: number): LabelRecord[] {
+      return labelsByNumber.value[number] ?? [];
+    }
+
+    // The list lane replaces `data` on every reload (state filter, poll,
+    // create/merge); the labels follow the numbers the fresh answer names.
+    // An empty list asks for nothing at all.
+    watch(
+      () => list.data.value,
+      (records) => {
+        if (!records || records.length === 0) {
+          void loadLabels([]);
+          return;
+        }
+        const wanted = stateFilter.value;
+        const numbers = records
+          .filter((record) => wanted === "all" || record.state === wanted)
+          .map((record) => record.number)
+          .sort((a, b) => a - b);
+        void loadLabels(numbers);
+      },
+      { immediate: true },
+    );
+
     // Identity columns never wrap (2026-12-05 ruling): the title takes the
     // free width beside the fixed ones and ellipsizes; the branch columns clip
     // where a long ref name would otherwise open a second line.
@@ -137,6 +188,7 @@ export default defineComponent({
         { key: "number", title: t("mr.col.number"), width: "5.5rem", copyable: false },
         { key: "title", title: t("mr.col.title"), singleLine: true, minWidth: "14rem" },
         { key: "state", title: t("mr.col.state"), width: "8.5rem", copyable: false },
+        { key: "labels", title: t("mr.col.labels"), minWidth: "8rem", copyable: false },
         { key: "head", title: t("mr.col.source"), width: "11rem", singleLine: true, minWidth: "6rem" },
         { key: "base", title: t("mr.col.target"), width: "9rem", singleLine: true, minWidth: "5rem" },
         { key: "author", title: t("mr.col.author"), width: "8rem", singleLine: true },
@@ -346,6 +398,13 @@ export default defineComponent({
             const state = String(row["state"] ?? "");
             return <HkStatusPill state={statePill(state)} label={stateLabel(state)} />;
           },
+          "cell-labels": ({ row }: { row: Record<string, unknown> }) => (
+            <div class="noa-mr-labels">
+              {labelsFor(Number(row["number"])).map((label) => (
+                <LabelBadge key={label.name} label={label} size="sm" />
+              ))}
+            </div>
+          ),
           "cell-head": ({ row }: { row: Record<string, unknown> }) => (
             <span class="noa-mono noa-truncate" title={String(row["head"] ?? "")}>
               {String(row["head"] ?? "")}

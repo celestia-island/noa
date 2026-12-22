@@ -37,6 +37,7 @@ const messages: Record<string, string> = {
   "noa::nav.githubBridge": "Puente con GitHub",
   "noa::nav.users": "Usuarios",
   "noa::nav.roles": "Roles",
+  "noa::nav.labels": "Etiquetas",
 
   // ── header ────────────────────────────────────────────────────────
   "noa::header.project": "Proyecto",
@@ -170,6 +171,7 @@ const messages: Record<string, string> = {
   "noa::mr.col.number": "Número",
   "noa::mr.col.title": "Título",
   "noa::mr.col.state": "Estado",
+  "noa::mr.col.labels": "Etiquetas",
   "noa::mr.col.source": "Origen",
   "noa::mr.col.target": "Destino",
   "noa::mr.col.author": "Autor",
@@ -232,6 +234,23 @@ const messages: Record<string, string> = {
   "noa::mr.labels.create.submit": "Crear etiqueta",
   "noa::mr.labels.create.creating": "Creando…",
   "noa::mr.labels.loadError": "No se pudieron cargar las etiquetas.",
+
+  // ── label catalog page (slice 4b) ──
+  "noa::labels.title": "Etiquetas",
+  "noa::labels.subtitle": "El catálogo de etiquetas compartido por todas las solicitudes de fusión.",
+  "noa::labels.col.color": "Color",
+  "noa::labels.col.name": "Etiqueta",
+  "noa::labels.col.description": "Descripción",
+  "noa::labels.col.actions": "Acciones",
+  "noa::labels.empty.title": "Aún no hay etiquetas",
+  "noa::labels.empty.description": "Crea una etiqueta abajo para organizar las solicitudes de fusión.",
+
+ "noa::labels.empty.reader": "Aún no hay etiquetas; un operador puede crear la primera.",
+  "noa::labels.delete": "Eliminar",
+  "noa::labels.delete.title": "Eliminar etiqueta",
+  "noa::labels.delete.confirm": "¿Eliminar la etiqueta “{name}”? Se quitará de todas las solicitudes de fusión. Esta acción no se puede deshacer.",
+  "noa::labels.delete.deleting": "Eliminando…",
+  "noa::labels.create.title": "Crear una etiqueta",
 
   // ── change sets and the file viewer ──────────────────────────────
   "noa::mr.changes.summary": "Archivos modificados: {count}",

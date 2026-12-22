@@ -37,6 +37,7 @@ const messages: Record<string, string> = {
   "noa::nav.githubBridge": "GitHub 橋接",
   "noa::nav.users": "使用者",
   "noa::nav.roles": "角色",
+  "noa::nav.labels": "標籤",
 
   // ── header ────────────────────────────────────────────────────────
   "noa::header.project": "專案",
@@ -170,6 +171,7 @@ const messages: Record<string, string> = {
   "noa::mr.col.number": "編號",
   "noa::mr.col.title": "標題",
   "noa::mr.col.state": "狀態",
+  "noa::mr.col.labels": "標籤",
   "noa::mr.col.source": "來源",
   "noa::mr.col.target": "目標",
   "noa::mr.col.author": "作者",
@@ -232,6 +234,23 @@ const messages: Record<string, string> = {
   "noa::mr.labels.create.submit": "新增標籤",
   "noa::mr.labels.create.creating": "建立中…",
   "noa::mr.labels.loadError": "無法載入標籤。",
+
+  // ── label catalog page (slice 4b) ──
+  "noa::labels.title": "標籤",
+  "noa::labels.subtitle": "所有合併請求共用的標籤目錄。",
+  "noa::labels.col.color": "顏色",
+  "noa::labels.col.name": "標籤",
+  "noa::labels.col.description": "描述",
+  "noa::labels.col.actions": "操作",
+  "noa::labels.empty.title": "還沒有標籤",
+  "noa::labels.empty.description": "在下方新增一個標籤來整理合併請求。",
+
+ "noa::labels.empty.reader": "還沒有標籤；操作員可以建立第一個。",
+  "noa::labels.delete": "刪除",
+  "noa::labels.delete.title": "刪除標籤",
+  "noa::labels.delete.confirm": "要刪除標籤「{name}」嗎？它會從每個合併請求上移除，且無法復原。",
+  "noa::labels.delete.deleting": "刪除中…",
+  "noa::labels.create.title": "新增標籤",
 
   // ── change sets and the file viewer ──────────────────────────────
   "noa::mr.changes.summary": "{count} 個檔案有變更",

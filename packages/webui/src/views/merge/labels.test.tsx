@@ -10,7 +10,7 @@ import { setRpcClientFactory } from "@/api/gateway";
 import { installNoaI18n } from "@/i18n";
 import { useSessionStore } from "@/stores/session";
 import MergeRequestDetailView from "./MergeRequestDetailView";
-import { LABEL_PALETTE, contrastText } from "./MrLabels";
+import { LABEL_PALETTE, contrastText } from "@/components/labels";
 import type { LabelRecord } from "@/bindings";
 import { FakeRpcHub, statusRefusal, type RecordedCall, type Responder } from "@/test/rpcFake";
 

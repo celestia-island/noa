@@ -67,3 +67,6 @@ export * from "./label_delete_params";
 export * from "./label_delete_result";
 export * from "./pr_labels_set_params";
 export * from "./pr_labels_set_result";
+export * from "./pr_labels_bulk_params";
+export * from "./pr_label_entry";
+export * from "./pr_labels_bulk_result";

@@ -37,6 +37,7 @@ const messages: Record<string, string> = {
   "noa::nav.githubBridge": "GitHub ブリッジ",
   "noa::nav.users": "ユーザー",
   "noa::nav.roles": "ロール",
+  "noa::nav.labels": "ラベル",
 
   // ── header ────────────────────────────────────────────────────────
   "noa::header.project": "プロジェクト",
@@ -170,6 +171,7 @@ const messages: Record<string, string> = {
   "noa::mr.col.number": "番号",
   "noa::mr.col.title": "タイトル",
   "noa::mr.col.state": "状態",
+  "noa::mr.col.labels": "ラベル",
   "noa::mr.col.source": "ソース",
   "noa::mr.col.target": "ターゲット",
   "noa::mr.col.author": "作成者",
@@ -232,6 +234,23 @@ const messages: Record<string, string> = {
   "noa::mr.labels.create.submit": "ラベルを作成",
   "noa::mr.labels.create.creating": "作成中…",
   "noa::mr.labels.loadError": "ラベルを読み込めませんでした。",
+
+  // ── label catalog page (slice 4b) ──
+  "noa::labels.title": "ラベル",
+  "noa::labels.subtitle": "すべてのマージリクエストで共有されるラベルカタログ。",
+  "noa::labels.col.color": "色",
+  "noa::labels.col.name": "ラベル",
+  "noa::labels.col.description": "説明",
+  "noa::labels.col.actions": "操作",
+  "noa::labels.empty.title": "ラベルはまだありません",
+  "noa::labels.empty.description": "下のフォームからラベルを作成してマージリクエストを整理できます。",
+
+ "noa::labels.empty.reader": "ラベルはまだありません。オペレーターが最初のものを作成できます。",
+  "noa::labels.delete": "削除",
+  "noa::labels.delete.title": "ラベルを削除",
+  "noa::labels.delete.confirm": "ラベル「{name}」を削除しますか？すべてのマージリクエストから取り除かれ、元に戻せません。",
+  "noa::labels.delete.deleting": "削除中…",
+  "noa::labels.create.title": "ラベルを作成",
 
   // ── change sets and the file viewer ──────────────────────────────
   "noa::mr.changes.summary": "変更ファイル {count} 件",

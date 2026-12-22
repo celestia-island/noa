@@ -86,6 +86,7 @@ describe("rpc gateway adapter", () => {
     await rpc.createLabel({ name: "docs", color: "#059669" });
     await rpc.deleteLabel("bug");
     await rpc.listPrLabels(7);
+    await rpc.listPrLabelsBulk([7, 9]);
     await rpc.setPrLabels(7, ["bug", "docs"]);
     expect(hub.latest.calls).toEqual([
       { method: "system.health", params: {} },
@@ -131,6 +132,7 @@ describe("rpc gateway adapter", () => {
       { method: "labels.create", params: { name: "docs", color: "#059669" } },
       { method: "labels.delete", params: { name: "bug" } },
       { method: "prs.labels.list", params: { number: 7 } },
+      { method: "prs.labels.bulk", params: { numbers: [7, 9] } },
       { method: "prs.labels.set", params: { number: 7, labels: ["bug", "docs"] } },
     ]);
     expect(hub.clients).toHaveLength(1);
@@ -195,6 +197,7 @@ describe("rpc gateway adapter", () => {
       "labels.create": label,
       "labels.delete": { deleted: true },
       "prs.labels.list": { labels: [label] },
+      "prs.labels.bulk": { entries: [{ number: 7, labels: [label] }] },
       "prs.labels.set": { labels: [label] },
     });
     const rpc = createRpcGateway("http://noa.test");
@@ -202,6 +205,7 @@ describe("rpc gateway adapter", () => {
     await expect(rpc.createLabel({ name: "bug", color: "#dc2626", description: "Something broke" })).resolves.toEqual(label);
     await expect(rpc.deleteLabel("bug")).resolves.toBe(true);
     await expect(rpc.listPrLabels(7)).resolves.toEqual([label]);
+    await expect(rpc.listPrLabelsBulk([7])).resolves.toEqual([{ number: 7, labels: [label] }]);
     await expect(rpc.setPrLabels(7, ["bug"])).resolves.toEqual([label]);
     expect(hub.calls("labels.create")[0]?.params).toEqual({ name: "bug", color: "#dc2626", description: "Something broke" });
   });
