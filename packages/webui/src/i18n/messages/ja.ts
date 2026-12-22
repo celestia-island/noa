@@ -202,6 +202,7 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.canMerge": "レビューゲートを通過",
   "noa::mr.review.summary.blocked": "レビューによりマージをブロック",
   "noa::mr.review.summary.blocking": "マージがブロックされる理由：",
+  "noa::mr.review.summary.stale": "{count} 件の判定は古い head のものです",
   "noa::mr.review.overviewChip": "レビュー：承認 {approvals} / {required}",
 
   // ── change sets and the file viewer ──────────────────────────────

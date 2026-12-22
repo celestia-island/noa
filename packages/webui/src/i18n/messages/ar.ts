@@ -202,6 +202,7 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.canMerge": "تم اجتياز بوابة المراجعة",
   "noa::mr.review.summary.blocked": "الدمج محظور بواسطة المراجعة",
   "noa::mr.review.summary.blocking": "أسباب حظر الدمج:",
+  "noa::mr.review.summary.stale": "{count} من الأصوات تخص head أقدم",
   "noa::mr.review.overviewChip": "المراجعة: {approvals} من {required} موافقات",
 
   // ── change sets and the file viewer ──────────────────────────────

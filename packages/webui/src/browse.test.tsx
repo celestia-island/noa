@@ -125,7 +125,7 @@ function discussionResponder(
   };
 }
 
-const OPEN_GATE: ReviewSummary = { approvals: 1, changes_requested: 0, required: 1, can_merge: true, blocking: [] };
+const OPEN_GATE: ReviewSummary = { approvals: 1, changes_requested: 0, stale: 0, required: 1, can_merge: true, blocking: [] };
 
 const mrResponder = (source = "head-tip"): Responder => (call) => {
   switch (call.method) {
@@ -397,15 +397,16 @@ describe("merge request discussion", () => {
   let hub: FakeRpcHub;
 
   const COMMENT: PrComment = { seq: 1, author: "bob", body: "first!", created_us: 1_700_000_000_000_000 };
-  const CHANGE_REQUEST: PrReview = { author: "bob", verdict: "changes_requested", created_us: 1 };
+  const CHANGE_REQUEST: PrReview = { author: "bob", verdict: "changes_requested", head: "tree-a", created_us: 1 };
   const BLOCKED: ReviewSummary = {
     approvals: 0,
     changes_requested: 1,
+    stale: 0,
     required: 1,
     can_merge: false,
     blocking: ["needs 1 more approval", "bob requested changes"],
   };
-  const OPEN: ReviewSummary = { approvals: 1, changes_requested: 0, required: 1, can_merge: true, blocking: [] };
+  const OPEN: ReviewSummary = { approvals: 1, changes_requested: 0, stale: 0, required: 1, can_merge: true, blocking: [] };
 
   beforeEach(() => {
     installNoaI18n();
@@ -467,7 +468,7 @@ describe("merge request discussion", () => {
     let summary = BLOCKED;
     hub.respond = (call) => {
       if (call.method === "prs.review.submit") {
-        reviews = [{ author: "ada", verdict: (call.params as { verdict: PrReview["verdict"] }).verdict, created_us: 2 }];
+        reviews = [{ author: "ada", verdict: (call.params as { verdict: PrReview["verdict"] }).verdict, head: "tree-b", created_us: 2 }];
         summary = OPEN;
         return reviews[0];
       }
@@ -501,6 +502,31 @@ describe("merge request discussion", () => {
       expect(mine!.text()).toContain("Approved");
       expect(button(wrapper, "Approve")!.classes("hk-btn-primary")).toBe(true);
       expect(button(wrapper, "Request changes")!.classes("hk-btn-outline")).toBe(true);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("says how many verdicts are for an older head when the head moved", async () => {
+    const STALE: ReviewSummary = {
+      approvals: 0,
+      changes_requested: 0,
+      stale: 1,
+      required: 1,
+      can_merge: false,
+      blocking: ["needs 1 more approval", "head has moved: 1 approval is for an older head"],
+    };
+    hub.respond = responder([], [], STALE);
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      expect(wrapper.find(".noa-review-gate .hk-status-pill-warn").exists()).toBe(true);
+      expect(wrapper.text()).toContain("1 verdict(s) are for an older head");
+      // The reasons are still listed: the stale line explains the count, it
+      // does not replace the server's blocking reasons.
+      expect(wrapper.findAll(".noa-review-reasons li").map((li) => li.text())).toEqual([
+        "needs 1 more approval",
+        "head has moved: 1 approval is for an older head",
+      ]);
     } finally {
       wrapper.unmount();
     }
@@ -667,7 +693,7 @@ describe("merge request discussion", () => {
     hub.respond = async (call) => {
       if (call.method === "prs.review.submit") {
         await held;
-        reviews = [{ author: "ada", verdict: "approved", created_us: 2 }];
+        reviews = [{ author: "ada", verdict: "approved", head: "tree-b", created_us: 2 }];
         return reviews[0];
       }
       return responder([], reviews, OPEN)(call);
@@ -719,7 +745,7 @@ describe("merge request discussion", () => {
   it("an unreadable base policy is a closed gate: a red light and the server's reason", async () => {
     const reason =
       "base policy is unreadable: TOML parse error at line 2, column 24: invalid type: string \"one\", expected u32 (.noa/policy.toml), fix it on the base branch";
-    hub.respond = responder([], [], { approvals: 0, changes_requested: 0, required: null, can_merge: false, blocking: [reason] });
+    hub.respond = responder([], [], { approvals: 0, changes_requested: 0, stale: 0, required: null, can_merge: false, blocking: [reason] });
     const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7");
     try {
       // The chip carries the red light without a number; the header button
@@ -741,7 +767,7 @@ describe("merge request discussion", () => {
   });
 
   it("an ungated policy shows the ungated line and a neutral light", async () => {
-    hub.respond = responder([], [CHANGE_REQUEST], { approvals: 0, changes_requested: 1, required: 0, can_merge: true, blocking: [] });
+    hub.respond = responder([], [CHANGE_REQUEST], { approvals: 0, changes_requested: 1, stale: 0, required: 0, can_merge: true, blocking: [] });
     const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
     try {
       expect(wrapper.text()).toContain("No approval gate · 0 approvals · 1 change request");

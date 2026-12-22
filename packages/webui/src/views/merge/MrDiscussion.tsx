@@ -6,6 +6,10 @@
 // (the PR author excluded), the policy's requirement and the server's own
 // reasons -- read from `prs.review.summary`, the same policy read the
 // merge gate enforces, so what the console says is what the merge does.
+// A verdict is bound to the head it was cast on: when the head moves, the
+// summary's `stale` count names the approvals that are no longer counted,
+// and the panel says so in its own muted line instead of leaving the count
+// to drop unexplained.
 // The page loads that summary once (the header button reads it too) and
 // hands it down here.
 //
@@ -242,6 +246,9 @@ export const MrDiscussion = defineComponent({
               <HkStatusPill state={gatePill(summary)} label={gateLabel(t, summary)} />
               <span>{gateLine(t, summary)}</span>
             </div>
+            {summary.stale > 0 ? (
+              <p class="noa-muted">{t("mr.review.summary.stale", { count: summary.stale })}</p>
+            ) : null}
             {summary.blocking.length > 0 ? (
               <div class="noa-muted">
                 <p>{t("mr.review.summary.blocking")}</p>

@@ -202,6 +202,7 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.canMerge": "Verrou de revue franchi",
   "noa::mr.review.summary.blocked": "Fusion bloquée par la revue",
   "noa::mr.review.summary.blocking": "Raisons du blocage de la fusion :",
+  "noa::mr.review.summary.stale": "{count} verdict(s) portent sur un head plus ancien",
   "noa::mr.review.overviewChip": "Revue : {approvals} approbations sur {required}",
 
   // ── change sets and the file viewer ──────────────────────────────

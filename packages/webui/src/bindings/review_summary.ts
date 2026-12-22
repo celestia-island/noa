@@ -13,6 +13,12 @@ approvals: number,
  */
 changes_requested: number, 
 /**
+ * Approvals cast for an older head: the head moved after they were
+ * made, so the gate ignores them. Named so the console can explain a
+ * count that dropped without a verdict being withdrawn.
+ */
+stale: number, 
+/**
  * The BASE policy's `[merge] required_approvals` (0 = no gate);
  * `null` when that policy is unreadable -- the gate is then closed and
  * `blocking` says why. Always on the wire (never omitted), so the

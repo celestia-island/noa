@@ -12,7 +12,7 @@ use crate::{
     merge::{extract_conflicts, merge_trees_recursive, ConflictResolution},
     object::{ObjectStore, TreeId},
     server::{
-        policy::{unreadable_reason, PolicyRead},
+        policy::{unreadable_reason, PolicyRead, POLICY_PATH},
         pr_store::{PrRecord, PrStore},
         review_store::ReviewGate,
         user_registry::Identity,
@@ -429,14 +429,17 @@ pub async fn merge_pr(
             }
         }
         // Slice 3c — the review gate: `required_approvals` OTHER identities
-        // must carry `approved` as their LATEST verdict, and no latest
-        // `changes_requested` may stand, however many approvals do. The PR
-        // CREATOR's own verdicts never count either way — the identity that
-        // created the record (`created_by`), not the display `author` the
-        // client sent, so a fixed console author or a spoofed one cannot
-        // turn the exclusion into a free self-approval. `0` — the default —
-        // is no gate, so a policy file that predates the key parses and
-        // behaves unchanged.
+        // must carry `approved` as their LATEST verdict ON THE HEAD THE MERGE
+        // IS ABOUT, and no `changes_requested` may stand (a change request is
+        // a veto on any head until its requester re-reviews). The head tree
+        // hash is read HERE, from the head workspace tip the merge is about:
+        // an approval stamped for an earlier head is stale and does not
+        // carry over a push. The PR CREATOR's own verdicts never count
+        // either way — the identity that created the record (`created_by`),
+        // not the display `author` the client sent, so a fixed console author
+        // or a spoofed one cannot turn the exclusion into a free
+        // self-approval. `0` — the default — is no gate, so a policy file
+        // that predates the key parses and behaves unchanged.
         if rules.required_approvals > 0 {
             let reviews = state
                 .review_store
@@ -446,6 +449,7 @@ pub async fn merge_pr(
             let gate = ReviewGate::evaluate(
                 &reviews,
                 record.gate_author(),
+                &head_snap.tree_hash,
                 rules.required_approvals,
                 record.created_by.is_some(),
             );
@@ -454,12 +458,14 @@ pub async fn merge_pr(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     Json(serde_json::json!({
                         "error": format!(
-                            "merge blocked: {} of {} approvals ({} change request{})",
+                            "merge blocked: {} ({} of {} approvals, {} change request{})",
+                            gate.blocking.first().map(String::as_str).unwrap_or("review gate"),
                             gate.counts.approvals,
                             rules.required_approvals,
                             gate.counts.changes_requested,
                             if gate.counts.changes_requested == 1 { "" } else { "s" }
-                        )
+                        ),
+                        "blocking": gate.blocking,
                     })),
                 ));
             }
@@ -532,6 +538,47 @@ pub async fn merge_pr(
 
     let entries = merged.into_tree_entries(&ConflictResolution::Ours);
     let merged_tree_id = object_store.put_tree(&entries).await.map_err(err_json)?;
+
+    // A merge must not LAND a weaker policy than the base it replaces. The
+    // merged tree becomes the trust root every later merge reads, so an
+    // approved PR that deletes or lowers `.noa/policy.toml` would switch the
+    // gate off for good. Re-read the policy from the tree actually about to
+    // be pinned: a missing policy, an unreadable one, or a lower
+    // requirement than the base's is 422. A base with no requirement (0 or
+    // absent) grants nothing to weaken, so any merged policy is acceptable.
+    if let Some(base_required) = policy.merge.as_ref().map(|rules| rules.required_approvals) {
+        if base_required > 0 {
+            let merged_policy =
+                crate::server::policy::load_policy_from_noa_tree(&object_store, &merged_tree_id.0)
+                    .await
+                    .map_err(err_json)?;
+            let (landed, weakened) = match merged_policy {
+                PolicyRead::Parsed(merged_policy) => {
+                    match merged_policy
+                        .merge
+                        .as_ref()
+                        .map(|rules| rules.required_approvals)
+                    {
+                        Some(merged_required) => {
+                            (merged_required.to_string(), merged_required < base_required)
+                        }
+                        None => ("missing".to_string(), true),
+                    }
+                }
+                PolicyRead::Malformed(_) => ("unreadable".to_string(), true),
+            };
+            if weakened {
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "merge blocked: this merge would weaken {POLICY_PATH} (required_approvals {base_required} -> {landed})"
+                        )
+                    })),
+                ));
+            }
+        }
+    }
 
     let parents = if body.squash {
         vec![base_ws.head.clone()]
@@ -1157,11 +1204,13 @@ mod tests {
     }
 
     /// The two-workspace topology with the repo policy on the BASE side --
-    /// where the gate reads it -- an optional different policy on the head
-    /// side (the tree the PR author controls), and one open PR created by
-    /// the operator `lab` over the REST lane with the console's fixed
-    /// display author `"noa"` and a body-sent `created_by` it must lose
-    /// to the identity: the shape the product produces.
+    /// where the gate reads it -- and on the head side (the tree the PR
+    /// author controls) either the SAME policy (`None`: the branch did not
+    /// touch it), a different one (`Some`), or none at all (`Some("")`:
+    /// the branch deleted it). One open PR created by the operator `lab`
+    /// over the REST lane with the console's fixed display author `"noa"`
+    /// and a body-sent `created_by` it must lose to the identity: the shape
+    /// the product produces.
     async fn seed_open_pr_with_base_policy(
         app: &Router,
         db: &Arc<redb::Database>,
@@ -1181,10 +1230,22 @@ mod tests {
             serde_json::json!({"name": "a.txt", "id": "111", "kind": "Blob"}),
             serde_json::json!({"name": "b.txt", "id": "222", "kind": "Blob"}),
         ];
-        if let Some(head_policy) = head_policy {
-            let blob = upload_blob(app, head_policy).await;
-            head_entries
-                .push(serde_json::json!({"name": ".noa/policy.toml", "id": blob, "kind": "Blob"}));
+        match head_policy {
+            // The head did not touch the policy: carry the base blob so the
+            // merge keeps it (and the landed-policy check compares equal).
+            None => head_entries.push(serde_json::json!({
+                "name": ".noa/policy.toml",
+                "id": base_policy_blob,
+                "kind": "Blob",
+            })),
+            // Deleted on the head: the merged tree drops it.
+            Some("") => {}
+            Some(head_policy) => {
+                let blob = upload_blob(app, head_policy).await;
+                head_entries.push(
+                    serde_json::json!({"name": ".noa/policy.toml", "id": blob, "kind": "Blob"}),
+                );
+            }
         }
         let head_tree = upload_tree(app, serde_json::Value::Array(head_entries)).await;
         seed_workspace(app, "master", &base_tree, "lab", "base", 1000).await;
@@ -1227,11 +1288,49 @@ mod tests {
     /// produces a verdict is not what these tests test (the RPC lane has
     /// its own), and going through it would only re-test that lane.
     async fn review(db: &Arc<redb::Database>, pr: u64, author: &str, verdict: ReviewVerdict) {
-        AppState::new(Arc::clone(db))
-            .review_store
-            .set_review(pr, author, verdict, 1)
+        let state = AppState::new(Arc::clone(db));
+        let record = state.pr_store.get(pr).await.unwrap().unwrap();
+        let workspace = state
+            .workspace_manager()
+            .unwrap()
+            .get(&record.head)
+            .await
+            .unwrap()
+            .unwrap();
+        let snapshot = state
+            .snapshot_store()
+            .unwrap()
+            .get(&workspace.head)
             .await
             .unwrap();
+        state
+            .review_store
+            .set_review(pr, author, verdict, &snapshot.tree_hash, 1)
+            .await
+            .unwrap();
+    }
+
+    /// Push to the named workspace: advance its head to a snapshot of
+    /// `tree_hash` whose parent is the current head -- the move that makes
+    /// earlier verdicts stale.
+    async fn push_head(db: &Arc<redb::Database>, workspace: &str, tree_hash: &str) {
+        let state = AppState::new(Arc::clone(db));
+        let current = state
+            .workspace_manager()
+            .unwrap()
+            .get(workspace)
+            .await
+            .unwrap()
+            .unwrap();
+        advance_workspace_head(
+            db,
+            workspace,
+            tree_hash,
+            vec![current.head.0.as_str()],
+            "push",
+            3000,
+        )
+        .await;
     }
 
     async fn merge(app: &Router) -> (StatusCode, serde_json::Value) {
@@ -1266,7 +1365,7 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(
             body["error"],
-            "merge blocked: 0 of 1 approvals (0 change requests)"
+            "merge blocked: needs 1 more approval (0 of 1 approvals, 0 change requests)"
         );
         assert_pr_open(&app).await;
     }
@@ -1297,7 +1396,7 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(
             body["error"],
-            "merge blocked: 0 of 1 approvals (0 change requests)",
+            "merge blocked: needs 1 more approval (0 of 1 approvals, 0 change requests)",
         );
         assert_pr_open(&app).await;
 
@@ -1310,7 +1409,8 @@ mod tests {
 
     /// The gate reads the BASE tree, not the PR's head: the author pushes
     /// `required_approvals = 0` on their own branch and the trunk's
-    /// requirement still stands.
+    /// requirement still stands -- and once an approval opens the gate, the
+    /// landed-policy check still refuses to LAND that weaker policy.
     #[tokio::test]
     async fn test_review_gate_reads_the_base_policy_not_the_heads() {
         let (_tmp, db, app) = make_app().await;
@@ -1326,12 +1426,16 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(
             body["error"],
-            "merge blocked: 0 of 1 approvals (0 change requests)",
+            "merge blocked: needs 1 more approval (0 of 1 approvals, 0 change requests)",
         );
         review(&db, number, "bob", ReviewVerdict::Approved).await;
         let (status, body) = merge(&app).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["state"], "merged");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            "merge blocked: this merge would weaken .noa/policy.toml (required_approvals 1 -> 0)"
+        );
+        assert_pr_open(&app).await;
     }
 
     /// A base policy that does not parse fails CLOSED: a broken `[merge]`
@@ -1375,7 +1479,7 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(
             body["error"],
-            "merge blocked: 2 of 1 approvals (1 change request)",
+            "merge blocked: dave requested changes (2 of 1 approvals, 1 change request)",
         );
 
         // The LATEST verdict is the one that counts: dave approves, and the
@@ -1487,5 +1591,172 @@ mod tests {
             body["error"],
             "base head snapshot not found: noa_missing_base"
         );
+    }
+
+    /// A stale approval must not merge a moved head: the verdict is stamped
+    /// with the head tree hash it was cast for, the gate counts only that
+    /// head, and the 422 names the moved head (the blocking list carries it
+    /// too). Re-approving on the current head opens the gate.
+    #[tokio::test]
+    async fn test_a_stale_approval_does_not_merge_a_moved_head() {
+        let (_tmp, db, app) = make_app().await;
+        let number = seed_open_pr_with_base_policy(&app, &db, GATE_POLICY, None).await;
+        review(&db, number, "bob", ReviewVerdict::Approved).await;
+
+        // The branch edits files but leaves the policy untouched: the merged
+        // tree keeps it (this test is about the approval, not the policy).
+        let policy_blob = upload_blob(&app, GATE_POLICY).await;
+        let moved_tree = upload_tree(
+            &app,
+            serde_json::json!([
+                {"name": "a.txt", "id": "111", "kind": "Blob"},
+                {"name": "b.txt", "id": "222", "kind": "Blob"},
+                {"name": "c.txt", "id": "333", "kind": "Blob"},
+                {"name": ".noa/policy.toml", "id": policy_blob, "kind": "Blob"},
+            ]),
+        )
+        .await;
+        push_head(&db, "feat-x", &moved_tree).await;
+
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("head has moved"), "{error}");
+        assert!(error.contains("1 approval is for an older head"), "{error}");
+        let blocking = body["blocking"].as_array().unwrap();
+        assert!(
+            blocking
+                .iter()
+                .any(|reason| reason.as_str().unwrap().contains("head has moved")),
+            "{body}"
+        );
+        assert_pr_open(&app).await;
+
+        // The same reviewer re-approves the head that now exists.
+        review(&db, number, "bob", ReviewVerdict::Approved).await;
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["state"], "merged");
+    }
+
+    /// A change request is a veto across heads: bob requests changes on
+    /// head A, the head moves to B, and bob's standing verdict still blocks
+    /// -- even though a current approval satisfies the count -- until he
+    /// re-reviews on B.
+    #[tokio::test]
+    async fn test_a_change_request_on_an_earlier_head_still_blocks() {
+        let (_tmp, db, app) = make_app().await;
+        let number = seed_open_pr_with_base_policy(&app, &db, GATE_POLICY, None).await;
+        review(&db, number, "bob", ReviewVerdict::ChangesRequested).await;
+
+        // The branch edits files but leaves the policy untouched: the merged
+        // tree keeps it (this test is about the approval, not the policy).
+        let policy_blob = upload_blob(&app, GATE_POLICY).await;
+        let moved_tree = upload_tree(
+            &app,
+            serde_json::json!([
+                {"name": "a.txt", "id": "111", "kind": "Blob"},
+                {"name": "b.txt", "id": "222", "kind": "Blob"},
+                {"name": "c.txt", "id": "333", "kind": "Blob"},
+                {"name": ".noa/policy.toml", "id": policy_blob, "kind": "Blob"},
+            ]),
+        )
+        .await;
+        push_head(&db, "feat-x", &moved_tree).await;
+        review(&db, number, "carol", ReviewVerdict::Approved).await;
+
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("bob requested changes"), "{error}");
+        assert_pr_open(&app).await;
+
+        review(&db, number, "bob", ReviewVerdict::Approved).await;
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["state"], "merged");
+    }
+
+    /// The merge never lands a weaker policy than the base had: deleting it,
+    /// lowering the requirement, or leaving an unreadable one behind is 422
+    /// on the tree about to be pinned; raising it, or adding one to a base
+    /// that required nothing, is fine.
+    #[tokio::test]
+    async fn test_a_merge_never_lands_a_weaker_policy_than_the_base() {
+        // The PR deletes the policy (delete-vs-untouched drops it): the base
+        // required 1, the merged tree has none.
+        let (_tmp, db, app) = make_app().await;
+        let number = seed_open_pr_with_base_policy(&app, &db, GATE_POLICY, Some("")).await;
+        review(&db, number, "bob", ReviewVerdict::Approved).await;
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            "merge blocked: this merge would weaken .noa/policy.toml (required_approvals 1 -> missing)"
+        );
+        assert_pr_open(&app).await;
+
+        // The PR lowers it from 1 to 0.
+        let (_tmp, db, app) = make_app().await;
+        let number = seed_open_pr_with_base_policy(
+            &app,
+            &db,
+            GATE_POLICY,
+            Some("[merge]\nrequired_approvals = 0\n"),
+        )
+        .await;
+        review(&db, number, "bob", ReviewVerdict::Approved).await;
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            "merge blocked: this merge would weaken .noa/policy.toml (required_approvals 1 -> 0)"
+        );
+        assert_pr_open(&app).await;
+
+        // The PR leaves an unreadable policy behind.
+        let (_tmp, db, app) = make_app().await;
+        let number = seed_open_pr_with_base_policy(
+            &app,
+            &db,
+            GATE_POLICY,
+            Some("[merge\nrequired_approvals = 1\n"),
+        )
+        .await;
+        review(&db, number, "bob", ReviewVerdict::Approved).await;
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            "merge blocked: this merge would weaken .noa/policy.toml (required_approvals 1 -> unreadable)"
+        );
+
+        // Raising the requirement is not weakening.
+        let (_tmp, db, app) = make_app().await;
+        let number = seed_open_pr_with_base_policy(
+            &app,
+            &db,
+            GATE_POLICY,
+            Some("[merge]\nrequired_approvals = 2\n"),
+        )
+        .await;
+        review(&db, number, "bob", ReviewVerdict::Approved).await;
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["state"], "merged");
+
+        // A base with no requirement grants nothing to weaken: a PR that
+        // ADDS one merges (and the new one governs the next merge).
+        let (_tmp, db, app) = make_app().await;
+        seed_open_pr_with_base_policy(
+            &app,
+            &db,
+            "[merge]\nrequire_verify_claim = false\n",
+            Some("[merge]\nrequired_approvals = 1\n"),
+        )
+        .await;
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["state"], "merged");
     }
 }

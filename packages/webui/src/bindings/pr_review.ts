@@ -14,6 +14,18 @@ author: string,
  */
 verdict: ReviewVerdict, 
 /**
+ * The head workspace tip's SNAPSHOT TREE hash at submission time. The
+ * merge gate counts an approval only while this equals the tree hash of
+ * the head the merge is about, so a push that moves the head
+ * invalidates the approval instead of inheriting it. A
+ * `changes_requested` keeps its veto across heads: it stands until its
+ * author re-reviews (which overwrites this row).
+ *
+ * `serde(default)` keeps a row written before this field readable; its
+ * empty head matches no live head, so it is stale (fail closed).
+ */
+head: string, 
+/**
  * Unix microseconds of the latest submission.
  */
 created_us: number, };

@@ -202,6 +202,7 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.canMerge": "Гейт ревью пройден",
   "noa::mr.review.summary.blocked": "Слияние заблокировано ревью",
   "noa::mr.review.summary.blocking": "Причины блокировки слияния:",
+  "noa::mr.review.summary.stale": "{count} вердикт(ов) относятся к старому head",
   "noa::mr.review.overviewChip": "Ревью: одобрений {approvals} из {required}",
 
   // ── change sets and the file viewer ──────────────────────────────
