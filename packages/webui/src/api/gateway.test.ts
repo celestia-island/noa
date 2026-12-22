@@ -98,6 +98,9 @@ describe("rpc gateway adapter", () => {
     await rpc.reopenIssue(7);
     await rpc.createIssueComment(7, "hi");
     await rpc.setIssueLabels(7, ["bug"]);
+    await rpc.search("needle");
+    await rpc.search("needle", []);
+    await rpc.search("needle", ["projects", "runs"]);
     expect(hub.latest.calls).toEqual([
       { method: "system.health", params: {} },
       { method: "repos.list", params: {} },
@@ -156,6 +159,10 @@ describe("rpc gateway adapter", () => {
       { method: "issues.reopen", params: { number: 7 } },
       { method: "issues.comments.create", params: { number: 7, body: "hi" } },
       { method: "issues.labels.set", params: { number: 7, labels: ["bug"] } },
+      // Absent and empty kinds both mean "every corpus", so neither rides.
+      { method: "search.query", params: { q: "needle" } },
+      { method: "search.query", params: { q: "needle" } },
+      { method: "search.query", params: { q: "needle", kinds: ["projects", "runs"] } },
     ]);
     expect(hub.clients).toHaveLength(1);
   });

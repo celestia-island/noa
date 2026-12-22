@@ -338,12 +338,15 @@ const messages: Record<string, string> = {
 
   // ── search / activity ────────────────────────────────────────────
   "noa::search.title": "搜尋",
-  "noa::search.placeholder": "搜尋專案、合併請求、提交與執行",
+  "noa::search.placeholder": "搜尋專案、合併請求、議題、標籤、里程碑、執行和使用者",
   "noa::search.empty.title": "搜尋此伺服器",
-  "noa::search.empty.description": "輸入至少兩個字元，即可跨專案與合併請求搜尋。",
+  "noa::search.empty.description": "在本伺服器上跨專案、合併請求、議題、標籤、里程碑、執行和使用者搜尋。",
   "noa::search.noResults": "沒有符合「{query}」的結果。",
   "noa::search.group.projects": "專案",
   "noa::search.group.mergeRequests": "合併請求",
+  "noa::search.group.issues": "議題",
+  "noa::search.group.labels": "標籤",
+  "noa::search.group.milestones": "里程碑",
   "noa::search.group.runs": "執行",
   "noa::search.group.users": "使用者",
   "noa::activity.title": "動態",

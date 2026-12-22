@@ -338,12 +338,15 @@ const messages: Record<string, string> = {
 
   // ── search / activity ────────────────────────────────────────────
   "noa::search.title": "搜索",
-  "noa::search.placeholder": "搜索项目、合并请求、提交和运行",
+  "noa::search.placeholder": "搜索项目、合并请求、议题、标签、里程碑、运行和用户",
   "noa::search.empty.title": "搜索此服务器",
-  "noa::search.empty.description": "输入至少两个字符即可跨项目和合并请求搜索。",
+  "noa::search.empty.description": "在本服务器上跨项目、合并请求、议题、标签、里程碑、运行和用户搜索。",
   "noa::search.noResults": "没有与“{query}”匹配的结果。",
   "noa::search.group.projects": "项目",
   "noa::search.group.mergeRequests": "合并请求",
+  "noa::search.group.issues": "议题",
+  "noa::search.group.labels": "标签",
+  "noa::search.group.milestones": "里程碑",
   "noa::search.group.runs": "运行",
   "noa::search.group.users": "用户",
   "noa::activity.title": "动态",

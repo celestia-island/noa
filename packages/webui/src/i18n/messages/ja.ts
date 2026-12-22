@@ -338,12 +338,15 @@ const messages: Record<string, string> = {
 
   // ── search / activity ────────────────────────────────────────────
   "noa::search.title": "検索",
-  "noa::search.placeholder": "プロジェクト、マージリクエスト、コミット、実行を検索",
+  "noa::search.placeholder": "プロジェクト、マージリクエスト、課題、ラベル、マイルストーン、実行、ユーザーを検索",
   "noa::search.empty.title": "このサーバーを検索",
-  "noa::search.empty.description": "2 文字以上入力すると、プロジェクトとマージリクエストを横断して検索します。",
+  "noa::search.empty.description": "このサーバー上のプロジェクト、マージリクエスト、課題、ラベル、マイルストーン、実行、ユーザーを横断して検索します。",
   "noa::search.noResults": "「{query}」に一致するものはありません。",
   "noa::search.group.projects": "プロジェクト",
   "noa::search.group.mergeRequests": "マージリクエスト",
+  "noa::search.group.issues": "課題",
+  "noa::search.group.labels": "ラベル",
+  "noa::search.group.milestones": "マイルストーン",
   "noa::search.group.runs": "実行",
   "noa::search.group.users": "ユーザー",
   "noa::activity.title": "アクティビティ",

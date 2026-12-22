@@ -7,12 +7,13 @@
 //! dispatch pipeline; the record carries a `log_ref` pointer for
 //! consumers).
 
+use serde::{Deserialize, Serialize};
+
 use axum::{
     extract::{Path, Query, State},
     Json,
 };
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
-use serde::{Deserialize, Serialize};
 
 use super::handlers::AppState;
 use crate::error::Result;
@@ -201,6 +202,71 @@ impl RunRegistry {
         })
         .await
         .map_err(|e| anyhow::anyhow!("runs list join: {e}"))?
+    }
+
+    /// Every run matching `predicate`, scanning the WHOLE `runs` table.
+    /// Collected matches are the `limit` NEWEST by `started_us` (ties keep
+    /// the reverse-key order: repo descending, number descending) and come
+    /// back newest first. The cap bounds the MATCHES, not the scan: an older
+    /// run is still found when the newest rows do not match -- which is what
+    /// the server-wide search behind `search.query` needs and the per-repo
+    /// `list` page cannot give (its limit/offset act on all runs, before any
+    /// filter). A missing table is an empty answer, not an error; a row that
+    /// no longer decodes is skipped, exactly like `list`.
+    pub async fn filter<F>(&self, limit: usize, predicate: F) -> Result<Vec<RunRecord>>
+    where
+        F: Fn(&RunRecord) -> bool + Send + 'static,
+    {
+        let db = std::sync::Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || -> Result<Vec<RunRecord>> {
+            let txn = db.begin_read()?;
+            let table = match txn.open_table(RUNS_TABLE) {
+                Ok(t) => t,
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+                Err(e) => return Err(e.into()),
+            };
+            let mut out: Vec<RunRecord> = Vec::new();
+            if limit == 0 {
+                return Ok(out);
+            }
+            // Keep the `limit` newest matches while scanning the whole table
+            // once: a bounded insertion beats collecting every match (a
+            // common needle can match thousands) and sorting afterwards.
+            for row in table.range::<&str>(..)?.rev() {
+                let Ok(run) = serde_json::from_str::<RunRecord>(row?.1.value()) else {
+                    continue;
+                };
+                if !predicate(&run) {
+                    continue;
+                }
+                if out.len() < limit {
+                    out.push(run);
+                    continue;
+                }
+                // Replace the OLDEST kept match when this one is newer; the
+                // tie-break mirrors the answer order (repo then number
+                // descending), so equal instants keep the same winners a
+                // sort-then-truncate would.
+                let key = |kept: &RunRecord| (kept.started_us, kept.repo.clone(), kept.number);
+                let (oldest_index, oldest) = out
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, kept)| key(kept))
+                    .expect("out is non-empty after limit > 0");
+                if key(&run) > key(oldest) {
+                    out[oldest_index] = run;
+                }
+            }
+            out.sort_by(|a, b| {
+                b.started_us
+                    .cmp(&a.started_us)
+                    .then_with(|| b.repo.cmp(&a.repo))
+                    .then_with(|| b.number.cmp(&a.number))
+            });
+            Ok(out)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("runs filter join: {e}"))?
     }
 }
 
