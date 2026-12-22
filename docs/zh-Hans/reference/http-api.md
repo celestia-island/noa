@@ -275,7 +275,7 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
 里程碑六个同样只在 RPC 车道，直接读写里程碑存储（一张 redb 表：`milestones` 目录，键为小写名称）。
 目录是全局的：`MilestoneRecord = { name, title, description?, due_us?, state }`，名称规则与标签相同（先 trim 再转小写并校验
 `^[a-z0-9][a-z0-9-]{0,31}$`，所以唯一性**大小写不敏感**），`title` 去首尾空白后 1–80 字符，`description` 可选
-（去空白后最多 512 字节），`due_us` 是可选的截止时间（Unix 微秒），`state` ∈ `open|closed`。
+（去空白后最多 512 字节），`due_us` 是可选的截止时间（Unix 微秒；取值范围 0..=253402300799999999，即公元 9999 年末——超范围在 create 与 update 两处都是 `-32602`，不写入），`state` ∈ `open|closed`。
 与标签不同，一个 PR 的里程碑**不是**联结表而是 `PrRecord` 自身的一个字段（`milestone: string | null`，至多一个），
 所以 `prs.get` / `prs.list` 直接带着它、`prs.list` 按它过滤、列表页用一次 `prs.milestone.bulk` 读整页。
 未知 PR / 未知里程碑一律 404（`-32602` 带 `data.http_status = 404`）：

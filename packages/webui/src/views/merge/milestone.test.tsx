@@ -373,8 +373,9 @@ describe("merge request milestone", () => {
     vi.stubEnv("TZ", "America/Los_Angeles");
     try {
       expect(dueUsToDate(Date.parse("2027-06-30T12:00:00Z") * 1000)).toBe("2027-06-30");
-      expect(dueLabel(Date.parse("2027-06-30T12:00:00Z") * 1000)).not.toContain("Jun 29");
-      expect(dueLabel(Date.parse("2027-06-30T12:00:00Z") * 1000)).not.toContain("June 29");
+      // The localized date-only label (hikari formats in en-US here) reads
+      // the SAME day in Los Angeles, never the day before.
+      expect(dueLabel(Date.parse("2027-06-30T12:00:00Z") * 1000)).toBe("6/30/2027");
     } finally {
       vi.unstubAllEnvs();
     }

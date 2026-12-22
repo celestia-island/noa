@@ -245,15 +245,13 @@ impl MilestoneStore {
         .await?
     }
 
-    /// Add one catalog milestone. A duplicate name (case-insensitive,
-    /// because the name is canonicalised first) is refused and nothing is
-    /// written; so are a malformed name, a blank or over-long title and an
-    /// over-long description.
     /// The latest due instant the console can render: the end of year 9999
     /// (a timestamp beyond Date's range would break every page that lists
     /// the milestone). Negative values are before the epoch and refused too.
     pub const MAX_DUE_US: i64 = 253_402_300_799_999_999;
 
+    /// Validate a due instant: absent passes through, anything outside
+    /// 0..=[Self::MAX_DUE_US] is refused naming the bound.
     fn canonical_due_us(due_us: Option<i64>) -> std::result::Result<Option<i64>, anyhow::Error> {
         match due_us {
             None => Ok(None),
@@ -265,6 +263,10 @@ impl MilestoneStore {
         }
     }
 
+    /// Add one catalog milestone. A duplicate name (case-insensitive,
+    /// because the name is canonicalised first) is refused and nothing is
+    /// written; so are a malformed name, a blank or over-long title, an
+    /// over-long description and a due instant outside the renderable range.
     pub async fn create(
         &self,
         name: &str,
@@ -443,6 +445,10 @@ impl MilestoneStore {
         .await?
     }
 
+    /// Set or clear the milestone on ONE pull request in one write
+    /// transaction: the catalog check and the record rewrite commit together,
+    /// an unknown milestone is refused naming it, and an unknown request
+    answers None.
     pub async fn set_on_pr(&self, pr: u64, milestone: Option<&str>) -> Result<Option<PrRecord>> {
         let wanted = milestone.map(lookup_name);
         let db = Arc::clone(&self.db);
