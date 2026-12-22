@@ -151,6 +151,10 @@ const messages: Record<string, string> = {
   "noa::project.code.commits": "커밋",
   "noa::project.code.commitsEmpty": "이 ref에 아직 커밋이 없습니다.",
   "noa::project.code.truncated": "표시된 것보다 더 많은 커밋이 있습니다.",
+  "noa::project.code.browse": "파일 탐색",
+  "noa::project.code.ref": "브랜치 또는 태그",
+  "noa::project.code.backToDefault": "기본 브랜치 탐색",
+  "noa::project.code.backToRoot": "저장소 루트로 돌아가기",
 
   // ── merge requests ───────────────────────────────────────────────
   "noa::mr.title": "병합 요청",

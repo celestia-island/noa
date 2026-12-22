@@ -151,6 +151,10 @@ const messages: Record<string, string> = {
   "noa::project.code.commits": "Commits",
   "noa::project.code.commitsEmpty": "Aún no hay commits en esta referencia.",
   "noa::project.code.truncated": "Existen más commits de los que se muestran.",
+  "noa::project.code.browse": "Explorar archivos",
+  "noa::project.code.ref": "Rama o etiqueta",
+  "noa::project.code.backToDefault": "Explorar la rama predeterminada",
+  "noa::project.code.backToRoot": "Volver a la raíz del repositorio",
 
   // ── merge requests ───────────────────────────────────────────────
   "noa::mr.title": "Solicitudes de fusión",

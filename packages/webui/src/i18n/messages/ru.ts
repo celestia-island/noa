@@ -151,6 +151,10 @@ const messages: Record<string, string> = {
   "noa::project.code.commits": "Коммиты",
   "noa::project.code.commitsEmpty": "На этой ссылке ещё нет коммитов.",
   "noa::project.code.truncated": "Коммитов больше, чем показано.",
+  "noa::project.code.browse": "Просмотреть файлы",
+  "noa::project.code.ref": "Ветка или тег",
+  "noa::project.code.backToDefault": "Открыть ветвь по умолчанию",
+  "noa::project.code.backToRoot": "Вернуться в корень репозитория",
 
   // ── merge requests ───────────────────────────────────────────────
   "noa::mr.title": "Запросы на слияние",

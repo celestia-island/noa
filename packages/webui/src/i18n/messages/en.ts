@@ -151,6 +151,10 @@ const messages: Record<string, string> = {
   "noa::project.code.commits": "Commits",
   "noa::project.code.commitsEmpty": "No commits on this ref yet.",
   "noa::project.code.truncated": "More commits exist than are listed.",
+  "noa::project.code.browse": "Browse files",
+  "noa::project.code.ref": "Branch or tag",
+  "noa::project.code.backToDefault": "Browse the default branch",
+  "noa::project.code.backToRoot": "Back to the repository root",
 
   // ── merge requests ───────────────────────────────────────────────
   "noa::mr.title": "Merge requests",

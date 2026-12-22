@@ -138,6 +138,7 @@ export const ROUTE_META: Record<string, RouteMeta> = {
   activity: { titleKey: "activity.title", navKey: "activity" },
   projects: { titleKey: "projects.title", navKey: "projects" },
   project: { titleKey: "project.tab.overview", navKey: "projects" },
+  projectCode: { titleKey: "project.code.title", navKey: "projects" },
   snapshots: { titleKey: "snapshots.title", navKey: "snapshots" },
   snapshot: { titleKey: "snapshots.detailTitle", navKey: "snapshots" },
   projectMergeRequests: { titleKey: "mr.title", navKey: "merge-requests" },
@@ -184,6 +185,7 @@ export interface ProjectTab {
 
 export const PROJECT_TABS: ProjectTab[] = [
   { key: "overview", labelKey: "project.tab.overview", to: (p) => `/projects/${p}` },
+  { key: "code", labelKey: "project.code.title", to: (p) => `/projects/${p}/code` },
   { key: "merge-requests", labelKey: "project.tab.mergeRequests", to: (p) => `/projects/${p}/merge-requests` },
   { key: "runs", labelKey: "project.tab.runs", to: (p) => `/projects/${p}/runs` },
 ];
@@ -191,8 +193,8 @@ export const PROJECT_TABS: ProjectTab[] = [
 /** Route name → project tab key (the project group's active row). */
 export const PROJECT_TAB_BY_ROUTE: Record<string, string> = {
   project: "overview",
+  projectCode: "code",
   projectMergeRequests: "merge-requests",
   projectMergeRequest: "merge-requests",
   projectRuns: "runs",
 };
-

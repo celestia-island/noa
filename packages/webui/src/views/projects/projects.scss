@@ -61,6 +61,23 @@
   font-weight: 600;
 }
 
+// The Code card's header row: the title keeps hikari's card-title type and
+// the browse-files link sits on the same line (the overview's entry into
+// the repository code browser).
+.noa-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8, 0.5rem);
+  min-width: 0;
+}
+
+// A branch row's own link into the code browser, beside the name button
+// that swaps the inline commit list.
+.noa-code-branch-browse {
+  font-size: var(--text-xs, 0.75rem);
+}
+
 .noa-code-tags {
   display: flex;
   align-items: flex-start;
@@ -97,4 +114,41 @@
 .noa-code-note {
   margin: 0;
   font-size: var(--text-sm, 0.875rem);
+}
+
+// ── the repository code browser (Project → Code) ────────────────────
+// Geometry only: the tree table, crumbs and file link are hikari/browse
+// classes reused from browse.scss.
+.noa-repo-code-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+  min-width: 0;
+}
+
+.noa-repo-code {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 0.5rem);
+  min-width: 0;
+}
+
+// A typed 404's own message plus the links back to the default ref / root:
+// the error state above explains the state, this line names what was missing.
+.noa-repo-code-recovery {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4, 0.25rem);
+  min-width: 0;
+}
+
+.noa-repo-code-detail {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.noa-repo-code-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-12, 0.75rem);
 }

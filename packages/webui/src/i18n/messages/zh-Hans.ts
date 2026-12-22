@@ -151,6 +151,10 @@ const messages: Record<string, string> = {
   "noa::project.code.commits": "提交",
   "noa::project.code.commitsEmpty": "该引用上还没有提交。",
   "noa::project.code.truncated": "还有更早的提交未列出。",
+  "noa::project.code.browse": "浏览文件",
+  "noa::project.code.ref": "分支或标签",
+  "noa::project.code.backToDefault": "浏览默认分支",
+  "noa::project.code.backToRoot": "返回仓库根目录",
 
   // ── merge requests ───────────────────────────────────────────────
   "noa::mr.title": "合并请求",

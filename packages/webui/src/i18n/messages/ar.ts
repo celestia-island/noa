@@ -151,6 +151,10 @@ const messages: Record<string, string> = {
   "noa::project.code.commits": "الالتزامات",
   "noa::project.code.commitsEmpty": "لا توجد التزامات على هذا المرجع بعد.",
   "noa::project.code.truncated": "توجد التزامات أكثر مما هو معروض.",
+  "noa::project.code.browse": "تصفح الملفات",
+  "noa::project.code.ref": "فرع أو وسم",
+  "noa::project.code.backToDefault": "تصفح الفرع الافتراضي",
+  "noa::project.code.backToRoot": "العودة إلى جذر المستودع",
 
   // ── merge requests ───────────────────────────────────────────────
   "noa::mr.title": "طلبات الدمج",

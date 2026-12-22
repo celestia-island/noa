@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 
+import { PROJECT_TABS, PROJECT_TAB_BY_ROUTE, ROUTE_META } from "./app/navigation";
 import { NOA_MESSAGES } from "./i18n/messages";
+import { router } from "./router";
 
 // Structural contracts for the console's chrome. Cheap source pins for rules
 // a rendering test cannot observe:
@@ -82,6 +84,19 @@ describe("console chrome contracts", () => {
       }
       expect(router, route).toContain(`path: "${route}"`);
     }
+  });
+
+  it("registers the repository code page as a project tab route", () => {
+    const keys = PROJECT_TABS.map((tab) => tab.key);
+    expect(keys.indexOf("code")).toBe(keys.indexOf("overview") + 1);
+    expect(PROJECT_TABS.find((tab) => tab.key === "code")?.to("demo")).toBe("/projects/demo/code");
+    expect(PROJECT_TAB_BY_ROUTE["projectCode"]).toBe("code");
+    expect(ROUTE_META["projectCode"]).toEqual({ titleKey: "project.code.title", navKey: "projects" });
+    // The ref rides the route query: an encoded slash round-trips to the bare
+    // branch name the server resolves.
+    const matched = router.resolve("/projects/demo/code?ref=feature%2Fx&path=src%2Flib");
+    expect(matched.name).toBe("projectCode");
+    expect(matched.query).toEqual({ ref: "feature/x", path: "src/lib" });
   });
 
   it("reads data only through the gateway, never fetch", () => {
