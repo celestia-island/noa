@@ -470,4 +470,37 @@ describe("issue tracker", () => {
       wrapper.unmount();
     }
   });
+  it("drops the previous issue while a same-route number change is in flight", async () => {
+    const shelf: Shelf = {
+      issues: [ISSUE7, { ...ISSUE7, number: 8, title: "Second issue" }],
+      catalog: [BUG, DOCS],
+      attached: [],
+      comments: [],
+    };
+    const base = responder(shelf);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    hub.respond = async (call) => {
+      if (call.method === "issues.get" && (call.params as { number: number }).number === 8) await held;
+      return base(call);
+    };
+    const { wrapper, router } = await mountPage(IssueDetailView, "/issues/7");
+    try {
+      expect(wrapper.text()).toContain("#7 Add feature");
+      void router.push("/issues/8");
+      await settle(3);
+      // While #8 is in flight the OLD record (title, Close button, body)
+      // must not be painted or actionable under the new number.
+      expect(wrapper.text()).not.toContain("#7 Add feature");
+      expect(wrapper.text()).not.toContain("Ship the feature");
+      release();
+      await settle(5);
+      expect(wrapper.text()).toContain("#8 Second issue");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
 });

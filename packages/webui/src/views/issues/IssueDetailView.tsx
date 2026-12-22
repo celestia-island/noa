@@ -203,6 +203,11 @@ export default defineComponent({
         actionError.value = null;
         writeError.value = null;
         draft.value = "";
+        // The component is reused across a same-route number change: drop
+        // the previous issue's answer BEFORE the read so its header, body,
+        // Close/Reopen and composer never act on the old number while the
+        // new one is in flight.
+        lane.data.value = null;
         void lane.reload();
       },
     );

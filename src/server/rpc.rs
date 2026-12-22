@@ -4194,7 +4194,8 @@ fn issue_not_found(number: u64) -> JsonRpcError {
 
 /// `issues.list`: every matching issue, sorted by number ascending, capped
 /// at [MAX_ISSUE_LIST] rows + `truncated`. `state` must be `open` |
-/// `closed`; absent or blank = all, any other spelling is INVALID_PARAMS.
+/// `closed` (case-insensitive, trimmed); absent or blank = all, any other
+/// spelling is INVALID_PARAMS.
 /// `project` is an exact match on the stored value; absent or blank = all.
 async fn issues_list(state: &AppState, params: IssuesListParams) -> Result<Value, JsonRpcError> {
     let project = params
@@ -4282,9 +4283,23 @@ async fn issue_create(
 }
 
 /// `issues.update`: change ONLY the fields the params carry (absent / null =
-/// keep); a real change bumps `updated_us`. A refused field is INVALID_PARAMS
-/// and changes nothing; an unknown issue is the typed 404.
+/// keep); a field equal to the stored value and a no-field call are no-ops
+/// that leave `updated_us` alone, a REAL change bumps it. An unknown issue is
+/// the typed 404 (checked first); a refused field is INVALID_PARAMS and
+/// changes nothing.
 async fn issue_update(state: &AppState, params: IssueUpdateParams) -> Result<Value, JsonRpcError> {
+    // The typed 404 wins over a refused field: an unknown issue names itself
+    // first, exactly like `issues.labels.set` (a caller looking at #999
+    // hears "not found", not "title is blank", whichever way it is wrong).
+    if state
+        .issue_store
+        .get(params.number)
+        .await
+        .map_err(|error| internal_error("issues.update read", error))?
+        .is_none()
+    {
+        return Err(issue_not_found(params.number));
+    }
     let updated = state
         .issue_store
         .update(
@@ -4333,6 +4348,17 @@ async fn issue_comment_create(
     params: IssueCommentCreateParams,
     author: &str,
 ) -> Result<Value, JsonRpcError> {
+    // Existence first, so the unknown issue is the typed 404 even when the
+    // body would be refused too (the same precedence as `issues.update`).
+    if state
+        .issue_store
+        .get(params.number)
+        .await
+        .map_err(|error| internal_error("issues.comments.create read", error))?
+        .is_none()
+    {
+        return Err(issue_not_found(params.number));
+    }
     let comment = state
         .issue_store
         .add_comment(
@@ -9845,6 +9871,29 @@ mod tests {
                 error_codes::INVALID_PARAMS,
                 "{method}: {body}"
             );
+            assert_eq!(
+                body["error"]["data"]["http_status"], 404,
+                "{method}: {body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("issue #999"),
+                "{method}: {body}"
+            );
+        }
+
+        // Existence wins over field validation: a bad field ON an unknown
+        // issue is still the typed 404, exactly like labels.set.
+        for (method, params) in [
+            ("issues.update", json!({ "number": 999, "title": "   " })),
+            (
+                "issues.comments.create",
+                json!({ "number": 999, "body": "" }),
+            ),
+        ] {
+            let body = issue_call(&app, &operator, method, params).await;
             assert_eq!(
                 body["error"]["data"]["http_status"], 404,
                 "{method}: {body}"

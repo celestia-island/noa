@@ -339,10 +339,10 @@ issue 八个同样只在 RPC 车道，直接读写 issue 存储（三张 redb �
 `issue_comments` 键 `(issue, seq)`；`issue_labels` 键 `(issue, name)`、值为空）。`IssueRecord = { number, project, title, body, author, state, created_us, updated_us }`，
 `state` ∈ `open|closed`；`author` 恒为**连接身份**的名字（`me` 的来源），从不是 token。
 `IssueComment = { seq, author, body, created_us }`，`seq` 是**每 issue 独立**的自增序号（从 1 起）。
-未知 issue 一律 404（`-32602` 带 `data.http_status = 404`）：
+未知 issue 一律 404（`-32602` 带 `data.http_status = 404`；存在性先于字段校验：号码不存在时，即使字段也不合法，答案仍是 404）：
 
 - `issues.list { project?, state? }`（read）：返回 `{ issues: IssueRecord[], truncated: bool }`，按 `number` 升序；
-  `project` 按存储值**精确匹配**、缺省或空串 = 不过滤；`state` ∈ `open|closed`、缺省或空串 = 全部，其他拼写 → `-32602`。
+  `project` 按存储值**精确匹配**、缺省或空串 = 不过滤；`state` ∈ `open|closed`（去空白、**大小写不敏感**）、缺省或空串 = 全部，其他拼写 → `-32602`。
   没有分页：最多返回 500 条，更多匹配时 `truncated: true`。
 - `issues.get { number }`（read）：返回 `{ issue: IssueRecord, labels: LabelRecord[], comments: IssueComment[] }`——
   label 按名称升序（目录行已不在的归属行被跳过），comment 按 `seq` 升序（最早在前）。
@@ -350,7 +350,7 @@ issue 八个同样只在 RPC 车道，直接读写 issue 存储（三张 redb �
   `project` 去首尾空白后 1–64 字符，`title` 去首尾空白后 1–200 字符，`body` 去首尾空白后最多 64 KiB——不合法 → `-32602` 消息给出原因，什么都不写。
   新 issue 的 `state = open`，`created_us = updated_us` 为服务端当前微秒。
 - `issues.update { number, title?, body? }`（write）：**只改给出的字段**（缺省或 `null` = 保持原值）；给出的字段先全部校验（标题 1–200 字符、正文 ≤ 64 KiB），
-  不合法 → `-32602` 且一个字段都不改；真正改写时 `updated_us` 置为当前微秒；两个字段都缺省时原样返回记录。返回存储后的 `IssueRecord`。
+  不合法 → `-32602` 且一个字段都不改；真正改写时 `updated_us` 置为当前微秒；两个字段都缺省、或给出的值都与存储值相同，则原样返回记录且不动 `updated_us`。返回存储后的 `IssueRecord`。
 - `issues.close { number }` / `issues.reopen { number }`（write）：把状态改为 `closed` / `open`；**幂等**——对已经处于目标状态的 issue
   原样返回同一记录且不动 `updated_us`，真正的状态转换才更新 `updated_us`；返回存储后的 `IssueRecord`。
 - `issues.comments.create { number, body }`（write）：以连接身份追加评论（params 里的 `author` 忽略）；`body` 去首尾空白后非空且 ≤ 16 KiB，

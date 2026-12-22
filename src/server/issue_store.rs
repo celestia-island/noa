@@ -336,11 +336,24 @@ impl IssueStore {
                 if title.is_none() && body.is_none() {
                     return Ok(Some(record));
                 }
+                // Supplying a field equal to the stored one is not a change:
+                // only the fields that actually differ rewrite the record and
+                // bump updated_us (the same no-op rule as a state set).
+                let mut changed = false;
                 if let Some(title) = title {
-                    record.title = title;
+                    if record.title != title {
+                        record.title = title;
+                        changed = true;
+                    }
                 }
                 if let Some(body) = body {
-                    record.body = body;
+                    if record.body != body {
+                        record.body = body;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    return Ok(Some(record));
                 }
                 record.updated_us = now_us;
                 let data = rmp_serde::to_vec_named(&record)?;
@@ -648,6 +661,15 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(same, updated);
+        // A supplied field equal to the stored value is not a change either:
+        // the record comes back with its updated_us untouched.
+        let same = store
+            .update(created.number, Some("  New title "), Some("New body"), 500)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(same, updated, "identical values are a no-op");
+        assert_eq!(same.updated_us, 300);
 
         assert!(store
             .update(999, Some("x"), None, 500)

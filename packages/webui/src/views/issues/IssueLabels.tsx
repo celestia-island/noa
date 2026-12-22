@@ -65,8 +65,11 @@ export const IssueLabels = defineComponent({
         // Re-read both the issue's labels and the catalog on open: a stale
         // seed would drop a label someone else attached or send a name the
         // catalog no longer holds.
+        // Start BOTH reads, then await BOTH: waiting only on the catalog
+        // would leave a rejected issue read unhandled when the catalog
+        // itself failed.
         const freshIssue = gateway.getIssue(props.number);
-        await catalog.reload();
+        await Promise.allSettled([catalog.reload(), freshIssue]);
         const fresh = await freshIssue;
         if (catalog.error.value) {
           modalError.value = catalog.error.value;
