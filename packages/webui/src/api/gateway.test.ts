@@ -210,6 +210,43 @@ describe("rpc gateway adapter", () => {
     expect(hub.calls("labels.create")[0]?.params).toEqual({ name: "bug", color: "#dc2626", description: "Something broke" });
   });
 
+   it("sends the people methods with their named params and unwraps the bulk envelopes", async () => {
+     const rpc = createRpcGateway("http://noa.test");
+     hub.respond = canned({
+       "prs.assignee.set": MR,
+       "prs.reviewers.set": { ...MR, reviewers: ["bob"] },
+       "prs.assignee.bulk": { entries: [{ number: 7, assignee: null }] },
+       "prs.reviewers.bulk": { entries: [{ number: 7, reviewers: ["bob"] }] },
+     });
+     // null is sent explicitly (the server reads null and absent alike); the
+     // reviewer list goes as given, for the server to sort.
+     await expect(rpc.setPrAssignee(7, null)).resolves.toEqual(MR);
+     await expect(rpc.setPrReviewers(7, ["carol", "bob"])).resolves.toEqual({ ...MR, reviewers: ["bob"] });
+     await expect(rpc.listPrAssigneesBulk([7, 7])).resolves.toEqual([{ number: 7, assignee: null }]);
+     await expect(rpc.listPrReviewersBulk([7])).resolves.toEqual([{ number: 7, reviewers: ["bob"] }]);
+     await rpc.listMergeRequests({ assignee: "bob", reviewer: "carol" });
+     await rpc.listMergeRequests({ assignee: "", reviewer: undefined });
+     await rpc.createMergeRequest({
+       title: "t",
+       body: "b",
+       base: "main",
+       head: "work",
+       author: "ada",
+       assignee: "bob",
+       reviewers: ["carol"],
+     });
+     expect(hub.latest.calls).toEqual([
+       { method: "prs.assignee.set", params: { number: 7, assignee: null } },
+       { method: "prs.reviewers.set", params: { number: 7, reviewers: ["carol", "bob"] } },
+       { method: "prs.assignee.bulk", params: { numbers: [7, 7] } },
+       { method: "prs.reviewers.bulk", params: { numbers: [7] } },
+       { method: "prs.list", params: { assignee: "bob", reviewer: "carol" } },
+       // An empty people filter is no filter, pruned like every other.
+       { method: "prs.list", params: {} },
+       { method: "prs.create", params: { title: "t", body: "b", base: "main", head: "work", author: "ada", assignee: "bob", reviewers: ["carol"] } },
+     ]);
+   });
+
   it("maps each refusal onto the console's error kind, keeping the status as evidence", async () => {
     const cases: Array<[unknown, Record<string, unknown>]> = [
       // -32005 with the handler's status: a rejected credential vs. a refused role.

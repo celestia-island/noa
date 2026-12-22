@@ -57,6 +57,10 @@
 //! | milestones.delete | -- | write |
 //! | prs.milestone.set | -- | write |
 //! | prs.milestone.bulk | -- | read |
+//! | prs.assignee.set | -- | write |
+//! | prs.reviewers.set | -- | write |
+//! | prs.assignee.bulk | -- | read |
+//! | prs.reviewers.bulk | -- | read |
 //!
 //! Deliberately NOT exposed: github.token (it mints a live GitHub
 //! credential; that blast radius stays on the HTTP lane) and admin.export
@@ -145,6 +149,27 @@
 //! transaction as the catalog delete, and the answer reports how many
 //! (`cleared_requests`); an unknown milestone is the typed 404.
 //!
+//! Four people rows complete the request record (slice 4d): the ONE
+//! `assignee` and the `reviewers` list are fields of the `PrRecord` like
+//! the milestone, and every name in them is an IDENTITY from the user
+//! registry -- a known user name, or the bootstrap identity `bootstrap` --
+//! never free text. `prs.assignee.set { number, assignee? }` sets or clears
+//! the one assignee and `prs.reviewers.set { number, reviewers }` replaces
+//! the whole list (distinct, sorted, at most [MAX_REVIEWERS] raw entries),
+//! both in ONE write transaction that checks the registry, both answering
+//! the stored `PrRecord`; an unknown user, or the request's own author
+//! (`created_by`, else `author`) as a reviewer, is INVALID_PARAMS naming
+//! them and nothing is written, and an unknown request is the typed 404.
+//! `prs.create` accepts the same two members under the same rules (an
+//! unknown name is the replayed 400). `prs.list` filters on them
+//! (`assignee` = exact match on the field, `reviewer` = membership in the
+//! list) before it paginates, and `prs.assignee.bulk { numbers }` /
+//! `prs.reviewers.bulk { numbers }` read a whole list page's worth under
+//! the milestone.bulk rules. Deleting a user (`DELETE /api/v1/users/{name}`,
+//! REST only) CASCADES: every request naming them loses the assignee field
+//! and drops them from its reviewers in the same transaction as the
+//! registry delete, so the RPC surface can never read a dangling name.
+//!
 //! Two further read rows have no REST twin either: `repos.refs.list` derives
 //! a repo's branches and tags from the shared RefStore -- branches are
 //! `mirror/<repo>/<rest>` where `<rest>` starts with neither `tags/` nor `pr/`,
@@ -201,6 +226,7 @@ use super::{
     mirror,
     policy::{unreadable_reason, PolicyRead},
     pr_handlers::{self, CreatePrBody, ListPrsParams, MergePrBody},
+    pr_people::{self, MAX_REVIEWERS},
     pr_store::PrRecord,
     repo_registry::{self, RegisterRepoBody, RepoEntry},
     review_store::{tally, PrComment, PrReview, ReviewGate, ReviewVerdict},
@@ -272,7 +298,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 42] = [
+pub const METHOD_TABLE: [(&str, Capability); 46] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -328,6 +354,14 @@ pub const METHOD_TABLE: [(&str, Capability); 42] = [
     ("milestones.delete", Capability::Write),
     ("prs.milestone.set", Capability::Write),
     ("prs.milestone.bulk", Capability::Read),
+    // The people group (slice 4d): the one assignee and the reviewers of a
+    // request, both fields of its record and both checked against the user
+    // registry. The list's bulk reads are read; setting either field is a
+    // write.
+    ("prs.assignee.set", Capability::Write),
+    ("prs.reviewers.set", Capability::Write),
+    ("prs.assignee.bulk", Capability::Read),
+    ("prs.reviewers.bulk", Capability::Read),
 ];
 
 /// The capability a method requires. TOTAL by construction: an unknown name
@@ -902,6 +936,47 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                 async move {
                     let params: PrMilestoneBulkParams = parse_params(ctx.params)?;
                     pr_milestone_bulk(&state, params).await
+                }
+            }
+        })
+        // --- people: the request's assignee and reviewers ---
+        .method_ctx("prs.assignee.set", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: PrAssigneeSetParams = parse_params(ctx.params)?;
+                    pr_assignee_set(&state, params).await
+                }
+            }
+        })
+        .method_ctx("prs.reviewers.set", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: PrReviewersSetParams = parse_params(ctx.params)?;
+                    pr_reviewers_set(&state, params).await
+                }
+            }
+        })
+        .method_ctx("prs.assignee.bulk", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: PrPeopleBulkParams = parse_params(ctx.params)?;
+                    pr_assignee_bulk(&state, params).await
+                }
+            }
+        })
+        .method_ctx("prs.reviewers.bulk", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: PrPeopleBulkParams = parse_params(ctx.params)?;
+                    pr_reviewers_bulk(&state, params).await
                 }
             }
         })
@@ -1562,6 +1637,112 @@ pub struct PrMilestoneEntry {
 pub struct PrMilestoneBulkResult {
     /// One entry per stored request, sorted by number.
     pub entries: Vec<PrMilestoneEntry>,
+}
+
+// --- people: the request's assignee and reviewers --------------------------
+
+/// prs.assignee.set params: the request plus the identity to assign it to.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_assignee_set_params.ts"
+)]
+pub struct PrAssigneeSetParams {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// The assignee's identity name (a known user, or `bootstrap`); absent
+    /// or `null` unassigns the request.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub assignee: Option<String>,
+}
+
+/// prs.reviewers.set params: the request plus its new complete reviewer
+/// list.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_reviewers_set_params.ts"
+)]
+pub struct PrReviewersSetParams {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// The new complete list of identity names (each a known user, or
+    /// `bootstrap`, never the request's author); stored distinct and
+    /// sorted. More than 10 entries is INVALID_PARAMS stating the cap.
+    pub reviewers: Vec<String>,
+}
+
+/// prs.assignee.bulk / prs.reviewers.bulk params: the pull requests whose
+/// people to read. One type for both methods: the shape is the same, and
+/// the barrel exports it once.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_people_bulk_params.ts"
+)]
+pub struct PrPeopleBulkParams {
+    /// Pull-request numbers; duplicates collapse and unknown numbers are
+    /// skipped. More than 200 numbers in one call is INVALID_PARAMS.
+    #[ts(type = "number[]")]
+    pub numbers: Vec<u64>,
+}
+
+/// One entry of `prs.assignee.bulk`: a stored request and its assignee.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_assignee_entry.ts"
+)]
+pub struct PrAssigneeEntry {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// The assignee's identity name, or `null` for an unassigned request.
+    /// Always on the wire (never omitted), so the contract spells the null.
+    pub assignee: Option<String>,
+}
+
+/// prs.assignee.bulk result: one entry per stored request named, sorted by
+/// number; numbers with no stored request are omitted.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_assignee_bulk_result.ts"
+)]
+pub struct PrAssigneeBulkResult {
+    /// One entry per stored request, sorted by number.
+    pub entries: Vec<PrAssigneeEntry>,
+}
+
+/// One entry of `prs.reviewers.bulk`: a stored request and its reviewers.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_reviewers_entry.ts"
+)]
+pub struct PrReviewersEntry {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// The stored reviewer list, distinct and sorted (empty = none). A name
+    /// the registry no longer holds is passed through verbatim: the record
+    /// is the truth, and the page decides how to paint it.
+    pub reviewers: Vec<String>,
+}
+
+/// prs.reviewers.bulk result: one entry per stored request named, sorted by
+/// number; numbers with no stored request are omitted.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_reviewers_bulk_result.ts"
+)]
+pub struct PrReviewersBulkResult {
+    /// One entry per stored request, sorted by number.
+    pub entries: Vec<PrReviewersEntry>,
 }
 
 /// One entry of `tree.list`, with its full path from the tree root.
@@ -3588,11 +3769,137 @@ async fn pr_milestone_bulk(
     wire_result(&PrMilestoneBulkResult { entries }, "prs.milestone.bulk")
 }
 
+// --- people: the request's assignee and reviewers --------------------------
+//
+// The record's `assignee` and `reviewers` are fields of its own (like the
+// milestone), and every name in them is an identity the USER REGISTRY
+// knows. The helpers in `pr_people` check the registry and rewrite the
+// record in ONE write transaction, so this lane maps: a stated refusal (an
+// unknown user, the author as a reviewer, too many reviewers) to
+// INVALID_PARAMS carrying the module's message, `None` to the typed 404,
+// and anything else to the constant internal error.
+
+/// The most pull-request numbers one `prs.assignee.bulk` /
+/// `prs.reviewers.bulk` call accepts: the same ceiling as the other bulk
+/// reads, for the same reason (one list page).
+pub const MAX_BULK_PEOPLE_PRS: usize = MAX_BULK_LABEL_PRS;
+
+/// Map a people-store failure: a stated refusal is the caller's
+/// INVALID_PARAMS with the module's message; anything else is the server's
+/// internal error.
+fn people_store_error(context: &str, error: anyhow::Error) -> JsonRpcError {
+    match pr_people::refusal_message(&error) {
+        Some(message) => JsonRpcError::invalid_params(&message),
+        None => internal_error(context, error),
+    }
+}
+
+/// `prs.assignee.set`: assign one request to an identity, or unassign it,
+/// in one write transaction that also checks the user registry. An unknown
+/// request is the typed 404; an unknown user is INVALID_PARAMS naming them
+/// and the record stands untouched. The answer is the stored `PrRecord`.
+async fn pr_assignee_set(
+    state: &AppState,
+    params: PrAssigneeSetParams,
+) -> Result<Value, JsonRpcError> {
+    let updated = pr_people::set_assignee(state, params.number, params.assignee.as_deref())
+        .await
+        .map_err(|error| people_store_error("prs.assignee.set write", error))?;
+    match updated {
+        Some(record) => wire_result(&record, "prs.assignee.set"),
+        None => Err(not_found_error(format!(
+            "pull request #{} not found",
+            params.number
+        ))),
+    }
+}
+
+/// `prs.reviewers.set`: replace the request's WHOLE reviewer list in one
+/// write transaction that also checks the user registry. An unknown
+/// request is the typed 404; an unknown user, the request's own author,
+/// or more than [MAX_REVIEWERS] raw entries is INVALID_PARAMS naming the
+/// reason and the stored list stands untouched. The answer is the stored
+/// `PrRecord` (the list distinct and sorted).
+async fn pr_reviewers_set(
+    state: &AppState,
+    params: PrReviewersSetParams,
+) -> Result<Value, JsonRpcError> {
+    if params.reviewers.len() > MAX_REVIEWERS {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "a pull request takes at most {MAX_REVIEWERS} reviewers; {} were given",
+            params.reviewers.len()
+        )));
+    }
+    let updated = pr_people::set_reviewers(state, params.number, &params.reviewers)
+        .await
+        .map_err(|error| people_store_error("prs.reviewers.set write", error))?;
+    match updated {
+        Some(record) => wire_result(&record, "prs.reviewers.set"),
+        None => Err(not_found_error(format!(
+            "pull request #{} not found",
+            params.number
+        ))),
+    }
+}
+
+/// The shared body of the two people bulk reads: the cap counts the RAW
+/// input before any dedupe (the labels.bulk / milestone.bulk rule); the
+/// store then answers one entry per STORED request named, sorted by number
+/// (unknown numbers skipped, duplicates collapsed by the store).
+fn check_people_bulk(params: &PrPeopleBulkParams, method: &str) -> Result<(), JsonRpcError> {
+    if params.numbers.len() > MAX_BULK_PEOPLE_PRS {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "at most {MAX_BULK_PEOPLE_PRS} pull request numbers are allowed ({method})"
+        )));
+    }
+    Ok(())
+}
+
+/// `prs.assignee.bulk`: the assignee of many requests in one read, for the
+/// merge-request list, under exactly the milestone.bulk rules -- `null` for
+/// an unassigned request.
+async fn pr_assignee_bulk(
+    state: &AppState,
+    params: PrPeopleBulkParams,
+) -> Result<Value, JsonRpcError> {
+    check_people_bulk(&params, "prs.assignee.bulk")?;
+    let entries = state
+        .pr_store
+        .assignees_of(&params.numbers)
+        .await
+        .map_err(|error| internal_error("prs.assignee.bulk read", error))?;
+    let entries = entries
+        .into_iter()
+        .map(|(number, assignee)| PrAssigneeEntry { number, assignee })
+        .collect();
+    wire_result(&PrAssigneeBulkResult { entries }, "prs.assignee.bulk")
+}
+
+/// `prs.reviewers.bulk`: the reviewers of many requests in one read, for the
+/// merge-request list, under exactly the milestone.bulk rules -- the stored
+/// list verbatim (empty for a request with none).
+async fn pr_reviewers_bulk(
+    state: &AppState,
+    params: PrPeopleBulkParams,
+) -> Result<Value, JsonRpcError> {
+    check_people_bulk(&params, "prs.reviewers.bulk")?;
+    let entries = state
+        .pr_store
+        .reviewers_of(&params.numbers)
+        .await
+        .map_err(|error| internal_error("prs.reviewers.bulk read", error))?;
+    let entries = entries
+        .into_iter()
+        .map(|(number, reviewers)| PrReviewersEntry { number, reviewers })
+        .collect();
+    wire_result(&PrReviewersBulkResult { entries }, "prs.reviewers.bulk")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::object::{EntryKind, ObjectStore, TreeEntries, TreeEntry};
-    use crate::server::pr_store::PrRecord;
+    use crate::server::pr_store::{PeopleCascade, PrRecord};
     use crate::server::router_with_rpc;
     use crate::snapshot::{
         content_addressed_snapshot_id_with_ts, Snapshot, SnapshotId, SnapshotStore,
@@ -3819,6 +4126,8 @@ mod tests {
                 created_by: Some("lab".to_string()),
                 created_at: 1,
                 milestone: None,
+                assignee: None,
+                reviewers: Vec::new(),
                 merge_snapshot: merge_snapshot.map(str::to_string),
                 metadata: None,
             })
@@ -5497,6 +5806,8 @@ mod tests {
             "prs.labels.bulk",
             "milestones.list",
             "prs.milestone.bulk",
+            "prs.assignee.bulk",
+            "prs.reviewers.bulk",
             "repos.refs.list",
             "repos.commits",
         ] {
@@ -5514,6 +5825,8 @@ mod tests {
             "milestones.update",
             "milestones.delete",
             "prs.milestone.set",
+            "prs.assignee.set",
+            "prs.reviewers.set",
         ] {
             assert_eq!(required_capability(method), Capability::Write, "{method}");
         }
@@ -5641,6 +5954,10 @@ mod tests {
             "milestones.delete",
             "prs.milestone.set",
             "prs.milestone.bulk",
+            "prs.assignee.set",
+            "prs.reviewers.set",
+            "prs.assignee.bulk",
+            "prs.reviewers.bulk",
             "repos.refs.list",
             "repos.commits",
         ];
@@ -8075,6 +8392,687 @@ mod tests {
         // Without the member the record simply carries none.
         let body = body_get(&app, "prs.create", create(None)).await;
         assert_eq!(body["result"]["milestone"], JsonValue::Null, "{body}");
+    }
+
+    // --- people: the request's assignee and reviewers ---
+
+    /// POST one REST call with a bearer and return the status plus body.
+    async fn rest(app: &Router, method: &str, uri: &str, bearer: &str) -> (StatusCode, JsonValue) {
+        let response = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {bearer}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(JsonValue::Null),
+        )
+    }
+
+    /// A reader reads both people bulk methods and the guard refuses both
+    /// writes (-32005) before any handler; an operator then assigns,
+    /// replaces the reviewer list (distinct, sorted, blanks dropped) and
+    /// clears both fields, each answer being the stored `PrRecord`.
+    #[tokio::test]
+    async fn a_reader_reads_people_and_the_guard_refuses_the_writes() {
+        let (_tmp, app, reader, operator, state) = fixture_with_operator().await;
+        let number = seed_reviewable_pr(&state).await;
+
+        for (method, entry) in [
+            (
+                "prs.assignee.bulk",
+                json!({ "number": number, "assignee": null }),
+            ),
+            (
+                "prs.reviewers.bulk",
+                json!({ "number": number, "reviewers": [] }),
+            ),
+        ] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call(method, json!({ "numbers": [number] })),
+                Some(&reader),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{method}: {body}");
+            assert_eq!(body["result"], json!({ "entries": [entry] }), "{method}");
+        }
+
+        // Every write is refused by the guard before the handler runs.
+        for (method, params) in [
+            (
+                "prs.assignee.set",
+                json!({ "number": number, "assignee": "viewer" }),
+            ),
+            (
+                "prs.reviewers.set",
+                json!({ "number": number, "reviewers": ["viewer"] }),
+            ),
+        ] {
+            let (status, body) = post(&app, RPC_PATH, call(method, params), Some(&reader)).await;
+            assert_eq!(status, StatusCode::OK, "{method}: {body}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::AUTH_ERROR,
+                "{method}: {body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("lacks 'write'"),
+                "{method}: {body}"
+            );
+        }
+        let record = body_get(&app, "prs.get", json!({ "number": number })).await;
+        assert_eq!(record["result"]["assignee"], JsonValue::Null, "{record}");
+        assert_eq!(record["result"]["reviewers"], json!([]), "{record}");
+
+        // An operator assigns the reader: the answer IS the stored record.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.assignee.set",
+                json!({ "number": number, "assignee": "viewer" }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["number"], number, "{body}");
+        assert_eq!(body["result"]["assignee"], "viewer", "{body}");
+        let record = body_get(&app, "prs.get", json!({ "number": number })).await;
+        assert_eq!(
+            record["result"]["assignee"], "viewer",
+            "read back as stored"
+        );
+        // The bootstrap identity is not a registry row and is still assignable.
+        let body = body_get(
+            &app,
+            "prs.assignee.set",
+            json!({ "number": number, "assignee": "bootstrap" }),
+        )
+        .await;
+        assert_eq!(body["result"]["assignee"], "bootstrap", "{body}");
+
+        // The reviewer list round-trips distinct, sorted and blank-free.
+        let body = body_get(
+            &app,
+            "prs.reviewers.set",
+            json!({ "number": number, "reviewers": ["viewer", "bootstrap", "viewer", "  "] }),
+        )
+        .await;
+        assert_eq!(
+            body["result"]["reviewers"],
+            json!(["bootstrap", "viewer"]),
+            "{body}"
+        );
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.reviewers.bulk", json!({ "numbers": [number] })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["result"],
+            json!({ "entries": [{ "number": number, "reviewers": ["bootstrap", "viewer"] }] }),
+            "{body}"
+        );
+
+        // Clearing: an absent member unassigns, an empty list clears.
+        let body = body_get(&app, "prs.assignee.set", json!({ "number": number })).await;
+        assert_eq!(body["result"]["assignee"], JsonValue::Null, "{body}");
+        let body = body_get(
+            &app,
+            "prs.reviewers.set",
+            json!({ "number": number, "reviewers": [] }),
+        )
+        .await;
+        assert_eq!(body["result"]["reviewers"], json!([]), "{body}");
+    }
+
+    /// The people lane's refusals: an unknown assignee or reviewer, the
+    /// request's own author as a reviewer, and more than ten raw entries
+    /// are INVALID_PARAMS naming the reason, and every one leaves the
+    /// record untouched; an unknown request is the typed 404 on both.
+    #[tokio::test]
+    async fn people_writes_refuse_unknown_users_the_author_and_the_cap() {
+        let (_tmp, app, _reader, _operator, state) = fixture_with_operator().await;
+        // The fixture's request was created by "lab".
+        let number = seed_reviewable_pr(&state).await;
+
+        for (params, needle) in [
+            (
+                json!({ "number": number, "assignee": "nope" }),
+                "unknown user 'nope'",
+            ),
+            (
+                json!({ "number": number, "reviewers": ["viewer", "lab"] }),
+                "'lab' created this pull request and cannot be one of its reviewers",
+            ),
+            (
+                json!({ "number": number, "reviewers": ["nope"] }),
+                "unknown user 'nope'",
+            ),
+        ] {
+            let method = if params.get("reviewers").is_some() {
+                "prs.reviewers.set"
+            } else {
+                "prs.assignee.set"
+            };
+            let (status, body) = post(&app, RPC_PATH, call(method, params), Some(TOKEN)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(needle),
+                "{body}"
+            );
+            assert!(body.get("result").is_none(), "{body}");
+        }
+        // Over the cap: eleven entries that collapse to ONE are still
+        // refused, stating the cap (the cap counts the raw input).
+        let repeated = vec!["viewer"; 11];
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.reviewers.set",
+                json!({ "number": number, "reviewers": repeated }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("at most 10 reviewers"),
+            "{body}"
+        );
+        let record = body_get(&app, "prs.get", json!({ "number": number })).await;
+        assert_eq!(record["result"]["assignee"], JsonValue::Null, "{record}");
+        assert_eq!(record["result"]["reviewers"], json!([]), "{record}");
+
+        // Unknown targets are the typed 404 on both writes.
+        for (method, params) in [
+            (
+                "prs.assignee.set",
+                json!({ "number": 999, "assignee": "viewer" }),
+            ),
+            (
+                "prs.reviewers.set",
+                json!({ "number": 999, "reviewers": ["viewer"] }),
+            ),
+        ] {
+            let (status, body) = post(&app, RPC_PATH, call(method, params), Some(TOKEN)).await;
+            assert_eq!(status, StatusCode::OK, "{method}: {body}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{method}: {body}"
+            );
+            assert_eq!(
+                body["error"]["data"]["http_status"], 404,
+                "{method}: {body}"
+            );
+        }
+    }
+
+    /// `prs.list` filters on both people fields before it paginates: the
+    /// assignee is an exact match on the field, the reviewer a membership,
+    /// they compose with each other and with `state`, the empty spelling is
+    /// no filter, and the REST twin (`?assignee=` / `?reviewer=`) shares
+    /// the param.
+    #[tokio::test]
+    async fn prs_list_filters_on_assignee_and_reviewer_before_paginating() {
+        let (_tmp, app, _reader, _operator, state) = fixture_with_operator().await;
+        let first = seed_reviewable_pr(&state).await;
+        let second = seed_reviewable_pr(&state).await;
+        let third = seed_reviewable_pr(&state).await;
+        pr_people::set_assignee(&state, first, Some("viewer"))
+            .await
+            .unwrap()
+            .unwrap();
+        pr_people::set_reviewers(&state, first, &["op".to_string()])
+            .await
+            .unwrap()
+            .unwrap();
+        pr_people::set_assignee(&state, second, Some("viewer"))
+            .await
+            .unwrap()
+            .unwrap();
+        pr_people::set_reviewers(&state, second, &["op".to_string(), "bootstrap".to_string()])
+            .await
+            .unwrap()
+            .unwrap();
+        pr_people::set_assignee(&state, third, Some("op"))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let numbers = |body: &JsonValue| -> Vec<u64> {
+            let rows = body["result"]
+                .as_array()
+                .unwrap_or_else(|| body.as_array().unwrap());
+            rows.iter()
+                .map(|record| record["number"].as_u64().unwrap())
+                .collect()
+        };
+        let listed = body_get(&app, "prs.list", json!({ "assignee": "viewer" })).await;
+        assert_eq!(
+            numbers(&listed),
+            [second, first],
+            "newest first like every list"
+        );
+        let listed = body_get(&app, "prs.list", json!({ "reviewer": "op" })).await;
+        assert_eq!(numbers(&listed), [second, first], "membership");
+        let listed = body_get(&app, "prs.list", json!({ "reviewer": "bootstrap" })).await;
+        assert_eq!(numbers(&listed), [second]);
+        let listed = body_get(
+            &app,
+            "prs.list",
+            json!({ "assignee": "viewer", "reviewer": "bootstrap" }),
+        )
+        .await;
+        assert_eq!(numbers(&listed), [second], "the two compose");
+        let listed = body_get(
+            &app,
+            "prs.list",
+            json!({ "assignee": "viewer", "state": "merged" }),
+        )
+        .await;
+        assert!(
+            listed["result"].as_array().unwrap().is_empty(),
+            "composes with state"
+        );
+        let all = body_get(&app, "prs.list", json!({ "assignee": "", "reviewer": "" })).await;
+        assert_eq!(
+            all["result"].as_array().unwrap().len(),
+            3,
+            "empty = no filter"
+        );
+        let none = body_get(&app, "prs.list", json!({ "reviewer": "nobody" })).await;
+        assert!(none["result"].as_array().unwrap().is_empty());
+
+        // The REST twin shares the param: the same filter, the same rows.
+        let (status, body) = rest(&app, "GET", "/api/v1/prs?assignee=op", TOKEN).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(numbers(&body), [third]);
+        let (status, body) = rest(&app, "GET", "/api/v1/prs?reviewer=op", TOKEN).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(numbers(&body), [second, first]);
+        let (status, body) = rest(&app, "GET", "/api/v1/prs?assignee=viewer&limit=1", TOKEN).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            numbers(&body),
+            [second],
+            "the filter runs before the pagination: {body}"
+        );
+    }
+
+    /// Both people bulk reads mirror the milestone.bulk rules exactly: a
+    /// reader can call them, duplicates collapse, an unknown number is
+    /// SKIPPED, entries sort by number, the cap counts the RAW input before
+    /// any dedupe, and exactly at the cap is accepted.
+    #[tokio::test]
+    async fn prs_people_bulk_mirrors_the_milestone_bulk_rules() {
+        let (_tmp, app, reader, operator, state) = fixture_with_operator().await;
+        let assigned = seed_reviewable_pr(&state).await;
+        let bare = seed_reviewable_pr(&state).await;
+        assert!(bare > assigned, "seed order numbers the requests apart");
+        body_get(
+            &app,
+            "prs.assignee.set",
+            json!({ "number": assigned, "assignee": "viewer" }),
+        )
+        .await;
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.reviewers.set",
+                json!({ "number": assigned, "reviewers": ["op"] }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        for (method, entries) in [
+            (
+                "prs.assignee.bulk",
+                json!([
+                    { "number": assigned, "assignee": "viewer" },
+                    { "number": bare, "assignee": null },
+                ]),
+            ),
+            (
+                "prs.reviewers.bulk",
+                json!([
+                    { "number": assigned, "reviewers": ["op"] },
+                    { "number": bare, "reviewers": [] },
+                ]),
+            ),
+        ] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call(
+                    method,
+                    json!({ "numbers": [bare, 999, assigned, assigned] }),
+                ),
+                Some(&reader),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{method}: {body}");
+            assert_eq!(body["result"], json!({ "entries": entries }), "{method}");
+
+            // Above the cap is INVALID_PARAMS; the cap counts the raw input;
+            // exactly at the cap is accepted (unknown numbers skip).
+            let over: Vec<u64> = (0..=MAX_BULK_PEOPLE_PRS as u64).collect();
+            let (_, body) = post(
+                &app,
+                RPC_PATH,
+                call(method, json!({ "numbers": over })),
+                Some(&reader),
+            )
+            .await;
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{method}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("at most 200"),
+                "{method}: {body}"
+            );
+            let repeated = vec![7u64; MAX_BULK_PEOPLE_PRS + 1];
+            let (_, body) = post(
+                &app,
+                RPC_PATH,
+                call(method, json!({ "numbers": repeated })),
+                Some(&reader),
+            )
+            .await;
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{method}"
+            );
+            let at_cap: Vec<u64> = (1000..1000 + MAX_BULK_PEOPLE_PRS as u64).collect();
+            let body = body_get(&app, method, json!({ "numbers": at_cap })).await;
+            assert_eq!(
+                body["result"]["entries"].as_array().unwrap().len(),
+                0,
+                "{method}: {body}"
+            );
+        }
+        assert_eq!(MAX_BULK_PEOPLE_PRS, MAX_BULK_LABEL_PRS, "the same ceiling");
+    }
+
+    /// `prs.create` carries an optional assignee and reviewer list under the
+    /// same rules: known names land on the new record (reviewers distinct
+    /// and sorted), an unknown assignee, the creator as a reviewer, or more
+    /// than ten reviewers is refused by name as the replayed 400 and creates
+    /// nothing (no record, no gap).
+    #[tokio::test]
+    async fn prs_create_accepts_people_and_refuses_unknown_names() {
+        let (_tmp, app, _reader, _operator, state) = fixture_with_operator().await;
+        seed_reviewable_pr(&state).await;
+        let create = |assignee: Option<&str>, reviewers: &[&str]| {
+            let mut params = json!({
+                "title": "Ship it",
+                "body": "",
+                "base": "master",
+                "head": "feat-x",
+                "author": "noa",
+            });
+            if let Some(assignee) = assignee {
+                params["assignee"] = json!(assignee);
+            }
+            if !reviewers.is_empty() {
+                params["reviewers"] = json!(reviewers);
+            }
+            params
+        };
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.create",
+                create(Some("viewer"), &["viewer", "op", "op"]),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("error").is_none(), "{body}");
+        assert_eq!(body["result"]["assignee"], "viewer", "{body}");
+        assert_eq!(
+            body["result"]["reviewers"],
+            json!(["op", "viewer"]),
+            "distinct, sorted: {body}"
+        );
+
+        for (params, needle) in [
+            (create(Some("nope"), &[]), "unknown user 'nope'"),
+            (
+                create(None, &["bootstrap"]),
+                "'bootstrap' created this pull request and cannot be one of its reviewers",
+            ),
+            (create(None, &["nope"]), "unknown user 'nope'"),
+            (create(None, &["op"; 11]), "at most 10 reviewers"),
+        ] {
+            let (status, body) =
+                post(&app, RPC_PATH, call("prs.create", params), Some(TOKEN)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+            assert_eq!(body["error"]["data"]["http_status"], 400, "{body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(needle),
+                "{body}"
+            );
+        }
+        // Nothing a refused create asked for landed: two records stand (the
+        // seed and the one good create), and the next number is untouched
+        // by the refusals.
+        let listed = body_get(&app, "prs.list", json!({})).await;
+        assert_eq!(listed["result"].as_array().unwrap().len(), 2, "{listed}");
+
+        // Without the members the record carries nobody.
+        let body = body_get(&app, "prs.create", create(None, &[])).await;
+        assert_eq!(body["result"]["assignee"], JsonValue::Null, "{body}");
+        assert_eq!(body["result"]["reviewers"], json!([]), "{body}");
+    }
+
+    /// Deleting a user cascades to every request that named them: the
+    /// REST delete (admin) clears the assignee field and drops them from
+    /// every reviewer list in the same transaction, the RPC reads (get,
+    /// list filters, bulk) never show a dangling name afterwards, and a
+    /// user re-created under the same name does not resurrect anywhere.
+    #[tokio::test]
+    async fn a_user_delete_leaves_no_dangling_name() {
+        let (_tmp, app, _reader, operator, state) = fixture_with_operator().await;
+        let first = seed_reviewable_pr(&state).await;
+        let second = seed_reviewable_pr(&state).await;
+        for (method, params) in [
+            (
+                "prs.assignee.set",
+                json!({ "number": first, "assignee": "op" }),
+            ),
+            (
+                "prs.reviewers.set",
+                json!({ "number": first, "reviewers": ["op", "viewer"] }),
+            ),
+            (
+                "prs.reviewers.set",
+                json!({ "number": second, "reviewers": ["viewer"] }),
+            ),
+        ] {
+            let (status, body) = post(&app, RPC_PATH, call(method, params), Some(&operator)).await;
+            assert_eq!(status, StatusCode::OK, "{method}: {body}");
+        }
+        let assignees = body_get(
+            &app,
+            "prs.assignee.bulk",
+            json!({ "numbers": [first, second] }),
+        )
+        .await;
+        assert_eq!(assignees["result"]["entries"][0]["assignee"], "op");
+
+        // Deleting a user through the store clears both fields in the same
+        // transaction and reports both counts.
+        let viewer = state.user_registry.delete("viewer").await.unwrap().unwrap();
+        assert_eq!(
+            viewer,
+            PeopleCascade {
+                assignee: 0,
+                reviewers: 2,
+                verdicts: 0,
+                comments: 0,
+            }
+        );
+        // The REST delete cascades the same way (204, admin).
+        let (status, _body) = rest(&app, "DELETE", "/api/v1/users/op", TOKEN).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        for number in [first, second] {
+            let record = body_get(&app, "prs.get", json!({ "number": number })).await;
+            assert_eq!(record["result"]["assignee"], JsonValue::Null, "{record}");
+            assert_eq!(record["result"]["reviewers"], json!([]), "{record}");
+        }
+        for params in [
+            json!({ "assignee": "op" }),
+            json!({ "reviewer": "viewer" }),
+            json!({ "reviewer": "op" }),
+        ] {
+            let listed = body_get(&app, "prs.list", params).await;
+            assert!(listed["result"].as_array().unwrap().is_empty(), "{listed}");
+        }
+        let assignees = body_get(
+            &app,
+            "prs.assignee.bulk",
+            json!({ "numbers": [first, second] }),
+        )
+        .await;
+        assert_eq!(
+            assignees["result"],
+            json!({ "entries": [
+                { "number": first, "assignee": null },
+                { "number": second, "assignee": null },
+            ] }),
+            "{assignees}"
+        );
+        let reviewers = body_get(
+            &app,
+            "prs.reviewers.bulk",
+            json!({ "numbers": [first, second] }),
+        )
+        .await;
+        assert_eq!(reviewers["result"]["entries"][0]["reviewers"], json!([]));
+
+        // A user re-created under the same name must not resurrect on any
+        // request that named them: the FIELDS are gone, not hidden. The
+        // re-created name is assignable again.
+        state.user_registry.create("op", "operator").await.unwrap();
+        let record = body_get(&app, "prs.get", json!({ "number": first })).await;
+        assert_eq!(record["result"]["assignee"], JsonValue::Null, "{record}");
+        let listed = body_get(&app, "prs.list", json!({ "assignee": "op" })).await;
+        assert!(listed["result"].as_array().unwrap().is_empty());
+    }
+
+    /// Deleting a user removes their review verdicts and comments in the
+    /// same transaction: a dead identity's approval no longer counts toward
+    /// the summary and their change request no longer blocks.
+    #[tokio::test]
+    async fn a_user_delete_clears_their_verdicts_and_comments() {
+        let (_tmp, app, _reader, operator, state) = fixture_with_operator().await;
+        let number = seed_reviewable_pr(&state).await;
+        // The operator casts a change request plus a comment on the request.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.review.submit",
+                json!({ "number": number, "verdict": "changes_requested" }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.comments.create",
+                json!({ "number": number, "body": "please fix" }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let summary = body_get(&app, "prs.review.summary", json!({ "number": number })).await;
+        assert_eq!(summary["result"]["changes_requested"], 1, "{summary}");
+        let comments = body_get(&app, "prs.comments.list", json!({ "number": number })).await;
+        assert_eq!(comments["result"]["comments"].as_array().unwrap().len(), 1);
+        // Delete the operator (admin REST route): verdict, comment and any
+        // people fields go together, and the counts name them.
+        let (status, _body) = rest(&app, "DELETE", "/api/v1/users/op", TOKEN).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let summary = body_get(&app, "prs.review.summary", json!({ "number": number })).await;
+        assert_eq!(summary["result"]["changes_requested"], 0, "{summary}");
+        assert_eq!(summary["result"]["approvals"], 0, "{summary}");
+        let comments = body_get(&app, "prs.comments.list", json!({ "number": number })).await;
+        assert_eq!(comments["result"]["comments"], json!([]), "{comments}");
+        let reviews = body_get(&app, "prs.reviews.list", json!({ "number": number })).await;
+        assert_eq!(reviews["result"]["reviews"], json!([]), "{reviews}");
+
+        // The counts the registry delete returns are the nonzero ones: one
+        // verdict and one comment went with the operator.
+        state
+            .user_registry
+            .create("dana", "operator")
+            .await
+            .unwrap();
+        state
+            .review_store
+            .set_review(number, "dana", ReviewVerdict::Approved, &"x".repeat(64), 1)
+            .await
+            .unwrap();
+        state
+            .review_store
+            .add_comment(number, "dana", "one more", 2)
+            .await
+            .unwrap();
+        let dana = state.user_registry.delete("dana").await.unwrap().unwrap();
+        assert_eq!(dana.verdicts, 1, "one verdict cleared");
+        assert_eq!(dana.comments, 1, "one comment cleared");
     }
 
     /// Binding files the `ts(export_to = ...)` attribute declares into the

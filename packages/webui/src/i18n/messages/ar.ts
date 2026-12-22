@@ -434,6 +434,24 @@ const messages: Record<string, string> = {
   "noa::milestones.create.title": "إنشاء معلم",
   "noa::milestones.create.submit": "إنشاء معلم",
   "noa::milestones.create.creating": "جارٍ الإنشاء…",
+
+  // ── people (slice 4d): the assignee and the reviewers ──
+  "noa::mr.col.assignee": "المكلَّف",
+  "noa::mr.col.reviewers": "المراجعون",
+  "noa::mr.assignee.title": "المكلَّف",
+  "noa::mr.assignee.none": "لا يوجد مكلَّف",
+  "noa::mr.assignee.filter.all": "كل المكلَّفين",
+  "noa::mr.reviewers.title": "المراجعون",
+  "noa::mr.reviewers.none": "لا يوجد مراجعون",
+  "noa::mr.reviewers.filter.all": "كل المراجعين",
+  "noa::mr.reviewers.editor.title": "تعديل المراجعين",
+  "noa::mr.reviewers.editor.empty": "لا يوجد أي آخر يُمكن تكليفه بالمراجعة.",
+  "noa::mr.reviewers.editor.save": "حفظ المراجعين",
+  "noa::mr.reviewers.editor.saving": "جارٍ الحفظ…",
+  "noa::mr.people.edit": "تعديل",
+  "noa::mr.people.loadError": "تعذّر تحميل المستخدمين.",
+  "noa::mr.new.field.assignee": "المكلَّف (اختياري)",
+  "noa::mr.new.field.reviewers": "المراجعون (اختياري)",
 };
 
 export default messages;

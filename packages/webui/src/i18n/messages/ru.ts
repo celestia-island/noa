@@ -434,6 +434,24 @@ const messages: Record<string, string> = {
   "noa::milestones.create.title": "Создать этап",
   "noa::milestones.create.submit": "Создать этап",
   "noa::milestones.create.creating": "Создание…",
+
+  // ── people (slice 4d): the assignee and the reviewers ──
+  "noa::mr.col.assignee": "Исполнитель",
+  "noa::mr.col.reviewers": "Рецензенты",
+  "noa::mr.assignee.title": "Исполнитель",
+  "noa::mr.assignee.none": "Не назначен",
+  "noa::mr.assignee.filter.all": "Все исполнители",
+  "noa::mr.reviewers.title": "Рецензенты",
+  "noa::mr.reviewers.none": "Нет рецензентов",
+  "noa::mr.reviewers.filter.all": "Все рецензенты",
+  "noa::mr.reviewers.editor.title": "Изменить рецензентов",
+  "noa::mr.reviewers.editor.empty": "Других идентификаторов для рецензии нет.",
+  "noa::mr.reviewers.editor.save": "Сохранить рецензентов",
+  "noa::mr.reviewers.editor.saving": "Сохранение…",
+  "noa::mr.people.edit": "Изменить",
+  "noa::mr.people.loadError": "Не удалось загрузить пользователей.",
+  "noa::mr.new.field.assignee": "Исполнитель (необязательно)",
+  "noa::mr.new.field.reviewers": "Рецензенты (необязательно)",
 };
 
 export default messages;

@@ -8,7 +8,7 @@
 // tab query), so Back leaves the page rather than walking the sections.
 //
 //   overview — the request's own record: description, labels, the one
-//              milestone, and the facts rail,
+//              milestone, the assignee and reviewers, and the facts rail,
 //   commits  — the DERIVED commit list: the server has no per-workspace
 //              history endpoint yet, but every snapshot record carries the
 //              workspace it was committed to, so the branch's own snapshots
@@ -66,6 +66,7 @@ import { MrChanges } from "./MrChanges";
 import { MrDiscussion, firstBlockingReason, gatePill } from "./MrDiscussion";
 import { MrLabels } from "./MrLabels";
 import { MrMilestone } from "./MrMilestone";
+import { MrPeople } from "./MrPeople";
 import "./merge.scss";
 
 type MrJob = "merge" | "close";
@@ -383,6 +384,19 @@ export default defineComponent({
             <MrMilestone
               number={record.number}
               milestone={record.milestone ?? null}
+              onSet={(next) => {
+                lane.data.value = next;
+              }}
+            />
+            {/* The assignee and reviewers are fields of the record too: the
+                lane adopts the record either set answers with. The gate
+                author (never a reviewer option) is the identity the server
+                stamped, not the display author. */}
+            <MrPeople
+              number={record.number}
+              assignee={record.assignee ?? null}
+              reviewers={record.reviewers ?? []}
+              author={record.created_by ?? record.author}
               onSet={(next) => {
                 lane.data.value = next;
               }}

@@ -436,6 +436,24 @@ const messages: Record<string, string> = {
   "noa::milestones.create.title": "Create a milestone",
   "noa::milestones.create.submit": "Create milestone",
   "noa::milestones.create.creating": "Creating…",
+
+  // ── people (slice 4d): the assignee and the reviewers ──
+  "noa::mr.col.assignee": "Assignee",
+  "noa::mr.col.reviewers": "Reviewers",
+  "noa::mr.assignee.title": "Assignee",
+  "noa::mr.assignee.none": "No assignee",
+  "noa::mr.assignee.filter.all": "All assignees",
+  "noa::mr.reviewers.title": "Reviewers",
+  "noa::mr.reviewers.none": "No reviewers",
+  "noa::mr.reviewers.filter.all": "All reviewers",
+  "noa::mr.reviewers.editor.title": "Edit reviewers",
+  "noa::mr.reviewers.editor.empty": "No other identity can be asked to review.",
+  "noa::mr.reviewers.editor.save": "Save reviewers",
+  "noa::mr.reviewers.editor.saving": "Saving…",
+  "noa::mr.people.edit": "Edit",
+  "noa::mr.people.loadError": "The users could not be loaded.",
+  "noa::mr.new.field.assignee": "Assignee (optional)",
+  "noa::mr.new.field.reviewers": "Reviewers (optional)",
 };
 
 export default messages;

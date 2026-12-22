@@ -279,6 +279,49 @@ impl ReviewStore {
         .await?
     }
 
+    /// Remove every verdict the named identity cast, INSIDE a caller's write
+    /// transaction -- the review half of a user delete. A deleted
+    /// reviewer's approval must stop counting and their change request must
+    /// stop vetoing: the tally keys rows by author and would otherwise keep
+    /// a dead identity's verdict alive (and a re-created name would inherit
+    /// it). Returns how many verdict rows went.
+    pub(crate) fn clear_person_in(txn: &redb::WriteTransaction, name: &str) -> Result<u32> {
+        let mut table = txn.open_table(PR_REVIEWS)?;
+        let mut doomed: Vec<(u64, String)> = Vec::new();
+        for entry in table.iter()? {
+            let (key, _) = entry?;
+            if key.value().1 == name {
+                doomed.push((key.value().0, key.value().1.to_string()));
+            }
+        }
+        // Collect first, remove after: a removal during an open iteration
+        // would invalidate the cursor.
+        for (pr, author) in &doomed {
+            table.remove((*pr, author.as_str()))?;
+        }
+        Ok(doomed.len() as u32)
+    }
+
+    /// Remove every comment the named identity posted, inside the same
+    /// transaction. Comments are history rather than verdicts, but keeping a
+    /// deleted identity's posts while the registry no longer knows them is
+    /// the dangling-name case this cascade exists to prevent.
+    pub(crate) fn clear_comments_in(txn: &redb::WriteTransaction, name: &str) -> Result<u32> {
+        let mut table = txn.open_table(PR_COMMENTS)?;
+        let mut doomed: Vec<(u64, u64)> = Vec::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            let comment: PrComment = rmp_serde::from_slice(value.value())?;
+            if comment.author == name {
+                doomed.push((key.value().0, key.value().1));
+            }
+        }
+        for key in &doomed {
+            table.remove(*key)?;
+        }
+        Ok(doomed.len() as u32)
+    }
+
     /// Every reviewer's latest verdict, sorted by author.
     pub async fn list_reviews(&self, pr: u64) -> Result<Vec<PrReview>> {
         let db = self.db.clone();
