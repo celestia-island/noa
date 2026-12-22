@@ -49,6 +49,7 @@
 //! | labels.create | -- | write |
 //! | labels.delete | -- | write |
 //! | prs.labels.list | -- | read |
+//! | prs.labels.bulk | -- | read |
 //! | prs.labels.set | -- | write |
 //!
 //! Deliberately NOT exposed: github.token (it mints a live GitHub
@@ -93,19 +94,26 @@
 //! requester re-reviews. A missing head workspace or snapshot is the typed
 //! 404 the merge path answers.
 //!
-//! Five label rows have no REST twin either: the label CATALOG (`labels.*`)
-//! and the labels attached to one request (`prs.labels.*`). The catalog is
+//! Six label rows have no REST twin either: the label CATALOG (`labels.*`),
+//! the labels attached to one request (`prs.labels.list` / `prs.labels.set`)
+//! and the merge-request list's bulk read (`prs.labels.bulk`). The catalog is
 //! global: a name is 1..=32 characters matching `^[a-z0-9][a-z0-9-]*$`,
 //! stored lowercased so uniqueness is case-insensitive; the colour is
-//! `#rrggbb` and the description optional. `labels.list` and
-//! `prs.labels.list` are reads; `labels.create`, `labels.delete` and
+//! `#rrggbb` and the description optional. `labels.list`, `prs.labels.list`
+//! and `prs.labels.bulk` are reads; `labels.create`, `labels.delete` and
 //! `prs.labels.set` are writes (operator or admin). `prs.labels.set`
 //! replaces the request's WHOLE set in one write transaction and refuses any
 //! name the catalog does not hold (INVALID_PARAMS naming the unknown ones,
 //! nothing written); `labels.delete` cascades to every attachment in the same
 //! transaction, so no request is left wearing a label the catalog has
 //! forgotten. An unknown request is the typed 404 on both `prs.labels.*`
-//! methods; an unknown catalog label on `labels.delete` is the typed 404 too.
+//! single-request methods; an unknown catalog label on `labels.delete` is the
+//! typed 404 too. `prs.labels.bulk { numbers }` answers many requests' labels
+//! in one read: duplicates collapse, more than [MAX_BULK_LABEL_PRS] numbers
+//! is INVALID_PARAMS stating the cap, and a number with no stored request is
+//! SKIPPED (a list page may name a row that vanished) rather than failing the
+//! batch; the entries come back sorted by number, with an empty `labels`
+//! array for a request that carries none.
 //!
 //! Two further read rows have no REST twin either: `repos.refs.list` derives
 //! a repo's branches and tags from the shared RefStore -- branches are
@@ -233,7 +241,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 35] = [
+pub const METHOD_TABLE: [(&str, Capability); 36] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -277,6 +285,7 @@ pub const METHOD_TABLE: [(&str, Capability); 35] = [
     ("labels.create", Capability::Write),
     ("labels.delete", Capability::Write),
     ("prs.labels.list", Capability::Read),
+    ("prs.labels.bulk", Capability::Read),
     ("prs.labels.set", Capability::Write),
 ];
 
@@ -774,6 +783,16 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                 }
             }
         })
+        .method_ctx("prs.labels.bulk", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: PrLabelsBulkParams = parse_params(ctx.params)?;
+                    pr_labels_bulk(&state, params).await
+                }
+            }
+        })
         .method_ctx("prs.labels.set", {
             let state = state.clone();
             move |ctx: RpcRequestCtx| {
@@ -1236,6 +1255,42 @@ pub struct PrLabelsSetParams {
     pub number: u64,
     /// The new complete set of label names; every one must exist in the catalog.
     pub labels: Vec<String>,
+}
+
+/// prs.labels.bulk params: the pull requests whose labels to read.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_labels_bulk_params.ts"
+)]
+pub struct PrLabelsBulkParams {
+    /// Pull-request numbers; duplicates collapse and unknown numbers are
+    /// skipped. More than 200 numbers in one call is INVALID_PARAMS.
+    #[ts(type = "number[]")]
+    pub numbers: Vec<u64>,
+}
+
+/// One entry of `prs.labels.bulk`: a stored request and its labels.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/pr_label_entry.ts")]
+pub struct PrLabelEntry {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// The labels attached to the request, sorted by name (empty = none).
+    pub labels: Vec<LabelRecord>,
+}
+
+/// prs.labels.bulk result: one entry per stored request named, sorted by
+/// number; numbers with no stored request are omitted.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_labels_bulk_result.ts"
+)]
+pub struct PrLabelsBulkResult {
+    /// One entry per stored request, sorted by number.
+    pub entries: Vec<PrLabelEntry>,
 }
 
 /// prs.labels.set result: the request's labels after the replacement.
@@ -2994,6 +3049,11 @@ async fn merge_rules(state: &AppState, record: &PrRecord) -> Result<PolicyRead, 
 // colour, an unknown label in a set) is INVALID_PARAMS carrying the store's
 // own message; a storage fault stays the constant internal error.
 
+/// The most pull-request numbers one `prs.labels.bulk` call accepts: a merge
+/// request list page asks for one page of rows, so the ceiling is generous
+/// for the console and bounds the store reads one call can trigger.
+pub const MAX_BULK_LABEL_PRS: usize = 200;
+
 /// Map a label-store failure: a stated refusal is the caller's INVALID_PARAMS
 /// with the store's message; anything else is the server's internal error.
 fn label_store_error(context: &str, error: anyhow::Error) -> JsonRpcError {
@@ -3053,6 +3113,41 @@ async fn pr_labels_list(state: &AppState, params: PrNumberParams) -> Result<Valu
         .await
         .map_err(|error| internal_error("prs.labels.list read", error))?;
     wire_result(&LabelsListResult { labels }, "prs.labels.list")
+}
+
+/// `prs.labels.bulk`: the labels of many requests in one read, for the
+/// merge-request list. Duplicate numbers are collapsed; more than
+/// [MAX_BULK_LABEL_PRS] input numbers is INVALID_PARAMS stating the cap; a
+/// number with no stored request is SKIPPED (a list page may name a row that
+/// vanished), and every remaining request answers one entry with its labels
+/// (empty for a request that carries none), entries sorted by number.
+async fn pr_labels_bulk(
+    state: &AppState,
+    params: PrLabelsBulkParams,
+) -> Result<Value, JsonRpcError> {
+    if params.numbers.len() > MAX_BULK_LABEL_PRS {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "at most {MAX_BULK_LABEL_PRS} pull request numbers are allowed"
+        )));
+    }
+    let mut numbers = params.numbers;
+    numbers.sort_unstable();
+    numbers.dedup();
+    let mut entries: Vec<PrLabelEntry> = Vec::with_capacity(numbers.len());
+    for number in numbers {
+        match state.pr_store.get(number).await {
+            Ok(Some(_)) => {}
+            Ok(None) => continue,
+            Err(error) => return Err(internal_error("prs.labels.bulk read", error)),
+        }
+        let labels = state
+            .label_store
+            .labels_of(number)
+            .await
+            .map_err(|error| internal_error("prs.labels.bulk read", error))?;
+        entries.push(PrLabelEntry { number, labels });
+    }
+    wire_result(&PrLabelsBulkResult { entries }, "prs.labels.bulk")
 }
 
 /// `prs.labels.set`: replace the request's WHOLE label set in one write
@@ -4973,6 +5068,7 @@ mod tests {
             "prs.review.summary",
             "labels.list",
             "prs.labels.list",
+            "prs.labels.bulk",
             "repos.refs.list",
             "repos.commits",
         ] {
@@ -5105,6 +5201,7 @@ mod tests {
             "labels.create",
             "labels.delete",
             "prs.labels.list",
+            "prs.labels.bulk",
             "prs.labels.set",
             "repos.refs.list",
             "repos.commits",
@@ -6804,6 +6901,115 @@ mod tests {
                 "{method}: {body}"
             );
         }
+    }
+
+    /// The merge-request list's bulk label read: a reader can call it; a
+    /// duplicate number collapses, an unknown number is SKIPPED (never
+    /// failing the batch), entries sort by number and each carries that
+    /// request's labels (empty for a request with none); more than
+    /// [`MAX_BULK_LABEL_PRS`] numbers is INVALID_PARAMS stating the cap.
+    #[tokio::test]
+    async fn prs_labels_bulk_reads_the_list_and_skips_unknown_numbers() {
+        let (_tmp, app, reader, operator, state) = fixture_with_operator().await;
+        let labelled = seed_labels(&state).await;
+        let bare = seed_reviewable_pr(&state).await;
+        assert!(bare > labelled, "seed order numbers the requests apart");
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.labels.set",
+                json!({ "number": labelled, "labels": ["docs", "bug"] }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["result"]["labels"].as_array().unwrap().len(),
+            2,
+            "{body}"
+        );
+
+        // Duplicates collapse and the unknown number is skipped: the three
+        // stored requests (two real, one unknown) answer two sorted entries.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.labels.bulk",
+                json!({ "numbers": [bare, 999, labelled, labelled] }),
+            ),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let entries = body["result"]["entries"].as_array().unwrap();
+        let numbers: Vec<u64> = entries
+            .iter()
+            .map(|entry| entry["number"].as_u64().unwrap())
+            .collect();
+        assert_eq!(numbers, [labelled, bare], "{body}");
+        let names = |entry: &JsonValue| -> Vec<String> {
+            entry["labels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|label| label["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(names(&entries[0]), ["bug", "docs"], "{body}");
+        assert!(names(&entries[1]).is_empty(), "{body}");
+
+        // Above the cap is INVALID_PARAMS stating the cap; the cap itself is
+        // accepted (unknown numbers skip, so the entries are empty).
+        let over: Vec<u64> = (0..=MAX_BULK_LABEL_PRS as u64).collect();
+        assert_eq!(over.len(), MAX_BULK_LABEL_PRS + 1);
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.labels.bulk", json!({ "numbers": over })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        let cap = format!("{MAX_BULK_LABEL_PRS}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(cap.as_str()),
+            "{body}"
+        );
+        assert!(body.get("result").is_none(), "{body}");
+
+        // The cap counts the RAW input, before any dedupe: 201 numbers that
+        // collapse to one are still refused (the cap bounds the request the
+        // client sent, not what the server would keep).
+        let repeated = vec![7u64; MAX_BULK_LABEL_PRS + 1];
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.labels.bulk", json!({ "numbers": repeated })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+
+        let at_cap: Vec<u64> = (1000..1000 + MAX_BULK_LABEL_PRS as u64).collect();
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.labels.bulk", json!({ "numbers": at_cap })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(
+            body["result"]["entries"].as_array().unwrap().len(),
+            0,
+            "{body}"
+        );
     }
 
     /// Binding files the `ts(export_to = ...)` attribute declares into the

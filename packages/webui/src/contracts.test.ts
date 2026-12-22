@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { PROJECT_TABS, PROJECT_TAB_BY_ROUTE, ROUTE_META } from "./app/navigation";
+import { NAV_GROUPS, PROJECT_TABS, PROJECT_TAB_BY_ROUTE, ROUTE_META } from "./app/navigation";
 import { NOA_MESSAGES } from "./i18n/messages";
 import { router } from "./router";
 
@@ -97,6 +97,15 @@ describe("console chrome contracts", () => {
     const matched = router.resolve("/projects/demo/code?ref=feature%2Fx&path=src%2Flib");
     expect(matched.name).toBe("projectCode");
     expect(matched.query).toEqual({ ref: "feature/x", path: "src/lib" });
+  });
+
+  it("registers the labels catalog page under settings", () => {
+    const settings = NAV_GROUPS.find((group) => group.id === "settings");
+    const row = settings?.items.find((item) => item.key === "labels");
+    expect(row?.labelKey).toBe("nav.labels");
+    expect(row?.route).toBe("/labels");
+    expect(ROUTE_META["labels"]).toEqual({ titleKey: "labels.title", navKey: "labels" });
+    expect(router.resolve("/labels").name).toBe("labels");
   });
 
   it("reads data only through the gateway, never fetch", () => {
