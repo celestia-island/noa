@@ -37,6 +37,7 @@ const messages: Record<string, string> = {
   "noa::nav.githubBridge": "Passerelle GitHub",
   "noa::nav.users": "Utilisateurs",
   "noa::nav.roles": "Rôles",
+  "noa::nav.labels": "Étiquettes",
 
   // ── header ────────────────────────────────────────────────────────
   "noa::header.project": "Projet",
@@ -170,6 +171,7 @@ const messages: Record<string, string> = {
   "noa::mr.col.number": "Numéro",
   "noa::mr.col.title": "Titre",
   "noa::mr.col.state": "État",
+  "noa::mr.col.labels": "Étiquettes",
   "noa::mr.col.source": "Source",
   "noa::mr.col.target": "Cible",
   "noa::mr.col.author": "Auteur",
@@ -232,6 +234,21 @@ const messages: Record<string, string> = {
   "noa::mr.labels.create.submit": "Créer l'étiquette",
   "noa::mr.labels.create.creating": "Création…",
   "noa::mr.labels.loadError": "Les étiquettes n'ont pas pu être chargées.",
+
+  // ── label catalog page (slice 4b) ──
+  "noa::labels.title": "Étiquettes",
+  "noa::labels.subtitle": "Le catalogue d’étiquettes partagé par toutes les demandes de fusion.",
+  "noa::labels.col.color": "Couleur",
+  "noa::labels.col.name": "Étiquette",
+  "noa::labels.col.description": "Description",
+  "noa::labels.col.actions": "Actions",
+  "noa::labels.empty.title": "Aucune étiquette",
+  "noa::labels.empty.description": "Créez une étiquette ci-dessous pour organiser les demandes de fusion.",
+  "noa::labels.delete": "Supprimer",
+  "noa::labels.delete.title": "Supprimer l’étiquette",
+  "noa::labels.delete.confirm": "Supprimer l’étiquette « {name} » ? Elle sera retirée de toutes les demandes de fusion. Cette action est irréversible.",
+  "noa::labels.delete.deleting": "Suppression…",
+  "noa::labels.create.title": "Créer une étiquette",
 
   // ── change sets and the file viewer ──────────────────────────────
   "noa::mr.changes.summary": "Fichiers modifiés : {count}",

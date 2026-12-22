@@ -37,6 +37,7 @@ const messages: Record<string, string> = {
   "noa::nav.githubBridge": "GitHub 桥接",
   "noa::nav.users": "用户",
   "noa::nav.roles": "角色",
+  "noa::nav.labels": "标签",
 
   // ── header ────────────────────────────────────────────────────────
   "noa::header.project": "项目",
@@ -170,6 +171,7 @@ const messages: Record<string, string> = {
   "noa::mr.col.number": "编号",
   "noa::mr.col.title": "标题",
   "noa::mr.col.state": "状态",
+  "noa::mr.col.labels": "标签",
   "noa::mr.col.source": "源",
   "noa::mr.col.target": "目标",
   "noa::mr.col.author": "作者",
@@ -232,6 +234,21 @@ const messages: Record<string, string> = {
   "noa::mr.labels.create.submit": "新建标签",
   "noa::mr.labels.create.creating": "创建中…",
   "noa::mr.labels.loadError": "无法加载标签。",
+
+  // ── label catalog page (slice 4b) ──
+  "noa::labels.title": "标签",
+  "noa::labels.subtitle": "所有合并请求共用的标签目录。",
+  "noa::labels.col.color": "颜色",
+  "noa::labels.col.name": "标签",
+  "noa::labels.col.description": "描述",
+  "noa::labels.col.actions": "操作",
+  "noa::labels.empty.title": "还没有标签",
+  "noa::labels.empty.description": "在下方新建一个标签来整理合并请求。",
+  "noa::labels.delete": "删除",
+  "noa::labels.delete.title": "删除标签",
+  "noa::labels.delete.confirm": "要删除标签“{name}”吗？它会被从每个合并请求上移除，且无法撤销。",
+  "noa::labels.delete.deleting": "删除中…",
+  "noa::labels.create.title": "新建标签",
 
   // ── change sets and the file viewer ──────────────────────────────
   "noa::mr.changes.summary": "{count} 个文件有变更",

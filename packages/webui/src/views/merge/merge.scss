@@ -154,6 +154,33 @@
   flex-wrap: wrap;
 }
 
+// The merge-request list's Labels column: the badge set wraps inside the
+// cell so long sets stay readable instead of stretching the row.
+.noa-mr-labels {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4, 0.25rem);
+  flex-wrap: wrap;
+}
+
+// The catalog page's colour cell: a swatch plus its hex value.
+.noa-label-row {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+  flex-wrap: wrap;
+}
+
+.noa-label-row-swatch {
+  width: 1rem;
+  height: 1rem;
+  border-radius: var(--radius-full, 9999px);
+  border: 1px solid var(--border-input);
+  display: inline-block;
+  flex: none;
+  background: rgb(var(--color-muted));
+}
+
 .noa-label-options {
   display: flex;
   flex-direction: column;

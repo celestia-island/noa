@@ -37,6 +37,7 @@ const messages: Record<string, string> = {
   "noa::nav.githubBridge": "GitHub bridge",
   "noa::nav.users": "Users",
   "noa::nav.roles": "Roles",
+  "noa::nav.labels": "Labels",
 
   // ── header ────────────────────────────────────────────────────────
   "noa::header.project": "Project",
@@ -170,6 +171,7 @@ const messages: Record<string, string> = {
   "noa::mr.col.number": "Number",
   "noa::mr.col.title": "Title",
   "noa::mr.col.state": "State",
+  "noa::mr.col.labels": "Labels",
   "noa::mr.col.source": "Source",
   "noa::mr.col.target": "Target",
   "noa::mr.col.author": "Author",
@@ -234,6 +236,21 @@ const messages: Record<string, string> = {
   "noa::mr.labels.create.submit": "Create label",
   "noa::mr.labels.create.creating": "Creating…",
   "noa::mr.labels.loadError": "The labels could not be loaded.",
+
+  // ── label catalog page (slice 4b) ──
+  "noa::labels.title": "Labels",
+  "noa::labels.subtitle": "The label catalog shared by every merge request.",
+  "noa::labels.col.color": "Color",
+  "noa::labels.col.name": "Label",
+  "noa::labels.col.description": "Description",
+  "noa::labels.col.actions": "Actions",
+  "noa::labels.empty.title": "No labels yet",
+  "noa::labels.empty.description": "Create a label below to organize merge requests.",
+  "noa::labels.delete": "Delete",
+  "noa::labels.delete.title": "Delete label",
+  "noa::labels.delete.confirm": "Delete label “{name}”? It will be removed from every merge request. This cannot be undone.",
+  "noa::labels.delete.deleting": "Deleting…",
+  "noa::labels.create.title": "Create a label",
 
   // ── change sets and the file viewer ──────────────────────────────
   "noa::mr.changes.summary": "{count} changed files",

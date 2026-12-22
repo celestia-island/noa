@@ -37,6 +37,7 @@ const messages: Record<string, string> = {
   "noa::nav.githubBridge": "Шлюз GitHub",
   "noa::nav.users": "Пользователи",
   "noa::nav.roles": "Роли",
+  "noa::nav.labels": "Метки",
 
   // ── header ────────────────────────────────────────────────────────
   "noa::header.project": "Проект",
@@ -170,6 +171,7 @@ const messages: Record<string, string> = {
   "noa::mr.col.number": "Номер",
   "noa::mr.col.title": "Заголовок",
   "noa::mr.col.state": "Статус",
+  "noa::mr.col.labels": "Метки",
   "noa::mr.col.source": "Источник",
   "noa::mr.col.target": "Цель",
   "noa::mr.col.author": "Автор",
@@ -232,6 +234,21 @@ const messages: Record<string, string> = {
   "noa::mr.labels.create.submit": "Создать метку",
   "noa::mr.labels.create.creating": "Создание…",
   "noa::mr.labels.loadError": "Не удалось загрузить метки.",
+
+  // ── label catalog page (slice 4b) ──
+  "noa::labels.title": "Метки",
+  "noa::labels.subtitle": "Каталог меток, общий для всех запросов на слияние.",
+  "noa::labels.col.color": "Цвет",
+  "noa::labels.col.name": "Метка",
+  "noa::labels.col.description": "Описание",
+  "noa::labels.col.actions": "Действия",
+  "noa::labels.empty.title": "Меток пока нет",
+  "noa::labels.empty.description": "Создайте метку ниже, чтобы упорядочить запросы на слияние.",
+  "noa::labels.delete": "Удалить",
+  "noa::labels.delete.title": "Удалить метку",
+  "noa::labels.delete.confirm": "Удалить метку «{name}»? Она будет убрана из всех запросов на слияние. Это действие необратимо.",
+  "noa::labels.delete.deleting": "Удаление…",
+  "noa::labels.create.title": "Создать метку",
 
   // ── change sets and the file viewer ──────────────────────────────
   "noa::mr.changes.summary": "Изменено файлов: {count}",

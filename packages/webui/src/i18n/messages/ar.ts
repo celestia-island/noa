@@ -37,6 +37,7 @@ const messages: Record<string, string> = {
   "noa::nav.githubBridge": "جسر GitHub",
   "noa::nav.users": "المستخدمون",
   "noa::nav.roles": "الأدوار",
+  "noa::nav.labels": "التسميات",
 
   // ── header ────────────────────────────────────────────────────────
   "noa::header.project": "المشروع",
@@ -170,6 +171,7 @@ const messages: Record<string, string> = {
   "noa::mr.col.number": "الرقم",
   "noa::mr.col.title": "العنوان",
   "noa::mr.col.state": "الحالة",
+  "noa::mr.col.labels": "التسميات",
   "noa::mr.col.source": "المصدر",
   "noa::mr.col.target": "الهدف",
   "noa::mr.col.author": "المؤلف",
@@ -232,6 +234,21 @@ const messages: Record<string, string> = {
   "noa::mr.labels.create.submit": "إنشاء تسمية",
   "noa::mr.labels.create.creating": "جارٍ الإنشاء…",
   "noa::mr.labels.loadError": "تعذر تحميل التسميات.",
+
+  // ── label catalog page (slice 4b) ──
+  "noa::labels.title": "التسميات",
+  "noa::labels.subtitle": "دليل التسميات المشترك بين جميع طلبات الدمج.",
+  "noa::labels.col.color": "اللون",
+  "noa::labels.col.name": "التسمية",
+  "noa::labels.col.description": "الوصف",
+  "noa::labels.col.actions": "الإجراءات",
+  "noa::labels.empty.title": "لا توجد تسميات بعد",
+  "noa::labels.empty.description": "أنشئ تسمية أدناه لتنظيم طلبات الدمج.",
+  "noa::labels.delete": "حذف",
+  "noa::labels.delete.title": "حذف التسمية",
+  "noa::labels.delete.confirm": "هل تريد حذف التسمية “{name}”؟ ستُزال من كل طلبات الدمج ولا يمكن التراجع عن ذلك.",
+  "noa::labels.delete.deleting": "جارٍ الحذف…",
+  "noa::labels.create.title": "إنشاء تسمية",
 
   // ── change sets and the file viewer ──────────────────────────────
   "noa::mr.changes.summary": "{count} من الملفات المتغيرة",

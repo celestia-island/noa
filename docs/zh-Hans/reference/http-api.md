@@ -97,7 +97,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 只读派生（`repos.refs.list` / `repos.commits`，无 REST 对等端点）与七个只读的浏览/比较端点
 （其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余五个没有）直接读存储，见下文解析规则；
 随后五个是 PR 评审模型（评论、审批与合并闸摘要），同样没有 REST 对等端点，其写方法以**连接身份**为作者；
-再后面五个是标签（目录与 PR 归属），同样只在 RPC 车道。
+再后面六个是标签（目录、PR 归属与列表批量读），同样只在 RPC 车道。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
 （浏览器 WebSocket 唯一可用的承载）。bootstrap token 与用户 token 走同一条判定（常量时间），
@@ -144,10 +144,11 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `labels.create` | — | write |
 | `labels.delete` | — | write |
 | `prs.labels.list` | — | read |
+| `prs.labels.bulk` | — | read |
 | `prs.labels.set` | — | write |
 
 参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那十六个方法的结果就是对应 REST 响应的 JSON 体
-（例如 `repos.list` 返回 `{"repos": [...]}`）；其余十九个方法（仓库引用两个、浏览/比较七个、评审五个、标签五个）的形状见下。
+（例如 `repos.list` 返回 `{"repos": [...]}`）；其余二十个方法（仓库引用两个、浏览/比较七个、评审五个、标签六个）的形状见下。
 
 浏览/比较七个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`、`diff.file`
 在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
@@ -243,7 +244,7 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   "head has moved: N approval(s) are for an older head"，以及 base 策略读不出来时的 "base policy is unreadable: …"），
   空 = 该闸放行。**base 策略读不出来时 `required` 为 `null`、`can_merge` 为 `false`**（与合并的 422
   同源、fail closed）；base 或 head 工作区/快照缺失 → 404（summary 与 submit 都读当前 head）。
-标签五个同样只在 RPC 车道，直接读写标签存储（两张 redb 表：`labels` 目录，键为小写名称；
+标签六个同样只在 RPC 车道，直接读写标签存储（两张 redb 表：`labels` 目录，键为小写名称；
 `pr_labels` 归属，键 `(pr, name)`、值为空）。目录是全局的：`LabelRecord = { name, color, description? }`，
 名称先 trim 再转小写并校验 `^[a-z0-9][a-z0-9-]{0,31}$`（1–32 字符），所以唯一性**大小写不敏感**
 （`Bug` 与 `bug` 是同一个标签）；`color` 必须是 `#rrggbb`（按小写十六进制存储），`description` 可选
@@ -257,6 +258,10 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   （目录里没有该名称 → 404；名称按大小写不敏感匹配）。
 - `prs.labels.list { number }`：返回 `{ labels: LabelRecord[] }`，按名称升序；目录行已不在的归属行被
   **跳过**，不凭空造记录。
+- `prs.labels.bulk { numbers: number[] }`（read）：合并请求列表页用的批量读。输入数字先**去重**，超过 200 个
+  即 `-32602`（消息给出上限）；每个数字在 PR 存储里查一次，**不存在的号码被跳过**而不是整批失败；其余每个
+  请求各一条，返回 `{ entries: [{ number, labels: LabelRecord[] }] }`，条目按 `number` 升序（没有标签的请求
+  为 `labels: []`），每条 `labels` 按名称升序。
 - `prs.labels.set { number, labels: string[] }`（write）：**整体替换**该 PR 的标签集合（一个写事务内先删旧行
   再插新行）；输入去重并按名称排序；每个名称都必须存在于目录，否则 `-32602` 并点名未知名称（一个都不写，
   原集合保持不动）；返回 `{ labels: LabelRecord[] }`（存储后的集合，按名称排序）。

@@ -32,6 +32,7 @@ const routes: RouteRecordRaw[] = [
   { path: "/mirror", name: "mirror", component: () => import("@/views/mirror/MirrorView") },
   { path: "/github", name: "github", component: () => import("@/views/mirror/GitHubView") },
   { path: "/search", name: "search", component: () => import("@/views/SearchView") },
+  { path: "/labels", name: "labels", component: () => import("@/views/LabelsView") },
   { path: "/settings", name: "settings", component: () => import("@/views/SettingsView") },
 
   // The previous console's routes: a bookmark or a link in an old PR body

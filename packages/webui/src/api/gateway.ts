@@ -34,6 +34,9 @@ import type {
   ListPrsParams,
   MeResult,
   MergePrParams,
+  PrLabelEntry,
+  PrLabelsBulkParams,
+  PrLabelsBulkResult,
   PrLabelsSetParams,
   PrLabelsSetResult,
   PrComment,
@@ -138,6 +141,11 @@ export interface NoaGateway {
   deleteLabel(name: string): Promise<boolean>;
   /** The labels attached to one request (`prs.labels.list`), sorted by name. */
   listPrLabels(number: number): Promise<LabelRecord[]>;
+  /** Many requests' labels in one read (`prs.labels.bulk`), for the merge
+   *  request list: duplicates collapse and unknown numbers are skipped by
+   *  the server; entries sort by number, with empty labels for a request
+   *  that carries none. */
+  listPrLabelsBulk(numbers: number[]): Promise<PrLabelEntry[]>;
   /** Replace the request's whole label set (`prs.labels.set`); every name
    *  must exist in the catalog. Resolves with the stored, sorted labels. */
   setPrLabels(number: number, labels: string[]): Promise<LabelRecord[]>;
@@ -548,6 +556,12 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
         number,
       } satisfies PrNumberParams);
       return result?.labels ?? [];
+    },
+    listPrLabelsBulk: async (numbers) => {
+      const result = await invoke<PrLabelsBulkResult>("prs.labels.bulk", {
+        numbers,
+      } satisfies PrLabelsBulkParams);
+      return result?.entries ?? [];
     },
     setPrLabels: async (number, labels) => {
       const result = await invoke<PrLabelsSetResult>("prs.labels.set", {
