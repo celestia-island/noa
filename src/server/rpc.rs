@@ -90,8 +90,8 @@
 //!
 //! Two further read rows have no REST twin either: `repos.refs.list` derives
 //! a repo's branches and tags from the shared RefStore -- branches are
-//! `mirror/<repo>/<rest>` where `<rest>` does not start with `tags/`, tags are
-//! `mirror/<repo>/tags/<tag>`; branches sort default branch first then
+//! `mirror/<repo>/<rest>` where `<rest>` starts with neither `tags/` nor `pr/`,
+//! tags are `mirror/<repo>/tags/<tag>`; branches sort default branch first then
 //! alphabetical, tags alphabetically, and a dangling branch tip answers
 //! `head_commit: null` without dropping the row. `repos.commits` resolves the
 //! request's `ref` (default: the repo entry's default branch) as a branch
@@ -2398,7 +2398,8 @@ async fn repo_entry(state: &AppState, repo: &str) -> Result<RepoEntry, JsonRpcEr
 /// `repos.refs.list`: the repo's branches and tags derived from the shared
 /// RefStore (no schema change, no new naming law -- the `mirror/<repo>/`
 /// namespace IS the mapping): branches are `mirror/<repo>/<rest>` where
-/// `<rest>` does not start with `tags/`, tags are `mirror/<repo>/tags/<tag>`.
+/// `<rest>` starts with neither `tags/` nor `pr/` (a PR head is not a
+/// branch), tags are `mirror/<repo>/tags/<tag>`.
 /// Branches sort default-branch-first then alphabetical; tags alphabetically.
 /// A branch whose tip snapshot record is missing stays in the list with
 /// `head_commit: null` (the row is real even when its target is dangling).
@@ -2429,7 +2430,10 @@ async fn repo_refs_list(state: &AppState, params: RepoRefsParams) -> Result<Valu
         } else if let Some(branch) = name.strip_prefix(&prefix) {
             // A branch exists even when its snapshot record does not: the
             // list keeps the row and reports the missing tip as null.
-            if branch.is_empty() {
+            // `mirror/<repo>/pr/<N>` is a mirrored pull-request head
+            // snapshot, not a branch of the repository: a separate namespace
+            // exactly like `tags/`.
+            if branch.is_empty() || branch.starts_with("pr/") {
                 continue;
             }
             let head_commit = match snapshot_store.get(&snapshot).await {
@@ -5891,6 +5895,8 @@ mod tests {
         put_ref(&state, "mirror/demo/feature/x", &feature).await;
         put_ref(&state, "mirror/demo/tags/v1", &main).await;
         put_ref(&state, "mirror/demo/tags/beta", &feature).await;
+        // The mirror's PR-head namespace is not a branch either.
+        put_ref(&state, "mirror/demo/pr/7", &feature).await;
         put_ref(
             &state,
             "mirror/demo/stale",
