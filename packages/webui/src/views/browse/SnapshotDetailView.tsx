@@ -71,6 +71,7 @@ export default defineComponent({
       snapshot.data.value = null;
       tree.data.value = null;
       path.value = "";
+      viewer.reset();
       void snapshot.reload();
     });
 
@@ -179,11 +180,7 @@ export default defineComponent({
                                     },
                                     "cell-kind": ({ row }: { row: Record<string, unknown> }) => {
                                       const entry = row as unknown as TreeRow;
-                                      const label = entry.dir
-                                        ? t("snapshots.kind.dir")
-                                        : entry.file
-                                          ? t("snapshots.kind.file")
-                                          : entry.kind;
+                                      const label = entry.kindKey ? t(entry.kindKey) : entry.kind;
                                       return <span class="noa-muted">{label}</span>;
                                     },
                                   }}

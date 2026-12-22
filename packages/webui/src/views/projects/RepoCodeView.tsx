@@ -154,6 +154,14 @@ export default defineComponent({
       void refs.reload();
     });
 
+    const viewer = useFileViewer();
+
+    // A project switch or a new ref is a new file context: the dialog of the
+    // previous context must not stay open over the new tree.
+    watch([projectName, selectedRef], () => {
+      viewer.reset();
+    });
+
     const rows = computed<TreeRow[]>(() => treeRows(tree.data.value?.entries ?? []));
     const columns = computed(() => [
       { key: "name", title: t("files.col.name") },
@@ -162,7 +170,14 @@ export default defineComponent({
     const crumbs = computed(() => treeCrumbs(queryPath.value, t("snapshots.browse.root")));
 
     const defaultHref = computed(() => `/projects/${encodeURIComponent(projectName.value)}/code`);
+    // The ref a `?ref=` names is only a link target when the repo actually
+    // has it: an unknown or dangling name links back to the default instead
+    // of back to the same 404.
+    const selectedKnown = computed(
+      () => !!refTargetOf(projectRefs.value, selectedRef.value),
+    );
     const rootHref = computed(() => {
+      if (!selectedKnown.value) return defaultHref.value;
       const base = `/projects/${encodeURIComponent(projectName.value)}/code`;
       return queryRef.value ? `${base}?ref=${encodeURIComponent(queryRef.value)}` : base;
     });
@@ -215,7 +230,7 @@ export default defineComponent({
       return [
         <HkAdaptiveTabs
           key="repo-code-ref"
-          modelValue={selectedRef.value}
+          modelValue={selectedKnown.value ? selectedRef.value : ""}
           tabs={refTabs.value}
           ariaLabel={t("project.code.ref")}
           placement="top-center"
@@ -224,8 +239,7 @@ export default defineComponent({
       ];
     });
 
-    // ── the file viewer (one per page; a file row opens it) ──────────
-    const viewer = useFileViewer();
+    // ── the file viewer (declared above, reset with the project/ref) ──
 
     function renderRecovery() {
       const error = tree.error.value;
@@ -328,11 +342,7 @@ export default defineComponent({
                                     },
                                     "cell-kind": ({ row }: { row: Record<string, unknown> }) => {
                                       const entry = row as unknown as TreeRow;
-                                      const label = entry.dir
-                                        ? t("snapshots.kind.dir")
-                                        : entry.file
-                                          ? t("snapshots.kind.file")
-                                          : entry.kind;
+                                      const label = entry.kindKey ? t(entry.kindKey) : entry.kind;
                                       return <span class="noa-muted">{label}</span>;
                                     },
                                   }}

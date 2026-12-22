@@ -278,6 +278,8 @@ const messages: Record<string, string> = {
   "noa::snapshots.kind.dir": "디렉터리",
   "noa::snapshots.kind.file": "파일",
 
+  "noa::snapshots.kind.gitlink": "서브모듈",
+
   // ── users / access ───────────────────────────────────────────────
   "noa::users.title": "사용자",
   "noa::users.subtitle": "이 서버에 접근할 수 있는 계정.",

@@ -278,6 +278,8 @@ const messages: Record<string, string> = {
   "noa::snapshots.kind.dir": "目录",
   "noa::snapshots.kind.file": "文件",
 
+  "noa::snapshots.kind.gitlink": "子模块",
+
   // ── users / access ───────────────────────────────────────────────
   "noa::users.title": "用户",
   "noa::users.subtitle": "允许访问此服务器的账户。",

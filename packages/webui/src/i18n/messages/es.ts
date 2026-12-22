@@ -278,6 +278,8 @@ const messages: Record<string, string> = {
   "noa::snapshots.kind.dir": "Directorio",
   "noa::snapshots.kind.file": "Archivo",
 
+  "noa::snapshots.kind.gitlink": "submódulo",
+
   // ── users / access ───────────────────────────────────────────────
   "noa::users.title": "Usuarios",
   "noa::users.subtitle": "Cuentas autorizadas a comunicarse con este servidor.",

@@ -1,7 +1,9 @@
 // The repository refs model two project pages share: the overview's Code
 // block and the code browser. One host answer (`repos.refs.list`) narrows
-// to one shape here, and both surfaces order branches/tags and pick the
-// ref a repository opens on the same way.
+// to one shape here; both surfaces sort branches the same way and share the
+// branch fallback (default when listed, else the first branch with a head
+// commit). Only the code browser falls back to a tag: the overview's inline
+// commit list has no tag rendering, so it keeps its branch-only fallback.
 //
 // Default-ref fallback exists because a mirror job auto-registers as
 // `master` while tracking `main` (or the repo only has tags): the page
@@ -53,16 +55,21 @@ export function fallbackBranch(data: RepoRefsResult | null | undefined): string 
   return (ordered.find((branch) => branch.head_commit) ?? ordered[0])?.name ?? "";
 }
 
-/** The ref a repository opens on: the default branch when listed, else the
- *  fallback branch, else the alphabetically first tag. */
+/** The ref the code browser opens on: the default branch when listed, else
+ *  a branch that has a head commit, else a tag (a tag-only repo opens its
+ *  tag's snapshot), else the alphabetically first branch -- a repo whose only
+ *  branches are dangling opens on one of them so the error is shown instead
+ *  of an empty verdict. */
 export function defaultRef(data: RepoRefsResult | null | undefined): string {
   if (!data) return "";
   if (data.branches.some((branch) => branch.name === data.default_branch)) {
     return data.default_branch;
   }
-  const branch = fallbackBranch(data);
-  if (branch) return branch;
-  return sortedTags(data)[0]?.name ?? "";
+  const live = [...data.branches].sort(byName).find((branch) => branch.head_commit);
+  if (live) return live.name;
+  const tag = sortedTags(data)[0];
+  if (tag) return tag.name;
+  return fallbackBranch(data);
 }
 
 /** One ref named by its bare name, resolved the way the server resolves

@@ -54,5 +54,14 @@ export function useFileViewer() {
     if (current) void openBlob(current);
   }
 
-  return { open, path, state, openBlob, retry };
+  /** Close the dialog and drop whatever read is in flight: a project or
+   *  snapshot switch leaves no file open, and a late blob lands nowhere. */
+  function reset(): void {
+    seq += 1;
+    current = null;
+    open.value = false;
+    state.value = { kind: "loading" };
+  }
+
+  return { open, path, state, openBlob, retry, reset };
 }

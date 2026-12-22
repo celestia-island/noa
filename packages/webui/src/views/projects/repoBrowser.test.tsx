@@ -75,6 +75,8 @@ const TREES: Record<string, Record<string, TreeEntryWire[]>> = {
     "": [
       { name: "src", kind: "tree", id: "tree-src", path: "src" },
       { name: "README.md", kind: "blob", id: "blob-readme", path: "README.md" },
+      { name: "link.ts", kind: "symlink", id: "blob-link", path: "link.ts" },
+      { name: "sub", kind: "gitlink", id: "commit-abc", path: "sub" },
     ],
     src: [
       { name: "lib", kind: "tree", id: "tree-lib", path: "src/lib" },
@@ -108,6 +110,7 @@ function treeFor(call: RecordedCall): TreeListResult {
 
 const BLOBS: Record<string, string> = {
   "blob-readme": "# hello\n",
+  "blob-link": "target.ts\n",
   "blob-main": "const main = 1;\n",
   "blob-feature": "feature\n",
   "blob-tag": "tagged\n",
@@ -553,4 +556,74 @@ describe("repository code browser", () => {
       wrapper.unmount();
     }
   });
+  it("walks a nested path with its ancestor crumbs", async () => {
+    const { wrapper, router } = await mountCode("/projects/demo/code?ref=main&path=src/lib");
+    try {
+      expect(wrapper.text()).toContain("mod.ts");
+      const crumb = wrapper
+        .findAll(".noa-tree-crumbs button")
+        .find((node) => node.text() === "src");
+      expect(crumb, "an ancestor crumb for src").toBeTruthy();
+      await crumb!.trigger("click");
+      await settle();
+      expect(router.currentRoute.value.query["path"]).toBe("src");
+      const reads = hub.calls("tree.list").map((call) => (call.params as { path?: string }).path ?? "");
+      expect(reads).toContain("src");
+      expect(wrapper.text()).toContain("main.ts");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("opens a symlink row in the viewer and labels a gitlink as a submodule", async () => {
+    const { wrapper } = await mountCode("/projects/demo/code?ref=main");
+    try {
+      const link = wrapper.findAll("button").find((node) => node.text() === "link.ts");
+      expect(link, "a symlink row opens the viewer").toBeTruthy();
+      await link!.trigger("click");
+      await settle();
+      expect(document.querySelector(".noa-file-view")?.textContent).toBe("target.ts\n");
+      // The gitlink entry is a commit id: no door to a blob that cannot exist.
+      expect(wrapper.findAll("button").find((node) => node.text() === "sub")).toBeUndefined();
+      expect(wrapper.text()).toContain("submodule");
+      expect(wrapper.text()).not.toContain("gitlink");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("opens a tag when every branch is dangling instead of a 404 branch", async () => {
+    refs = {
+      repo: "demo",
+      default_branch: "main",
+      branches: [{ name: "dangling", snapshot: "noa_gone", head_commit: null }],
+      tags: [{ name: "v1.0", snapshot: "noa_tag" }],
+    };
+    const { wrapper, router } = await mountCode("/projects/demo/code");
+    try {
+      expect(router.currentRoute.value.query["ref"]).toBeUndefined();
+      expect(wrapper.text()).toContain("tag.txt");
+      expect(wrapper.text()).not.toContain("not found");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("closes the file viewer and drops the old entries when the project switches", async () => {
+    const { wrapper, router } = await mountCode("/projects/demo/code?ref=main");
+    try {
+      const readme = wrapper.findAll("button").find((node) => node.text() === "README.md");
+      await readme!.trigger("click");
+      await settle();
+      expect(document.querySelector(".noa-file-view")?.textContent).toBe("# hello\n");
+      await router.push("/projects/other/code");
+      await settle();
+      expect(document.querySelector(".noa-file-view")).toBeNull();
+      expect(wrapper.text()).toContain("other.txt");
+      expect(wrapper.text()).not.toContain("README.md");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
 });

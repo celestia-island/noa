@@ -18,6 +18,9 @@ export interface TreeRow {
   dir: boolean;
   /** A file-like entry: the row opens the viewer. */
   file: boolean;
+  /** The i18n key naming this entry's kind, or null for a wire kind the
+   *  table prints verbatim. Mapped here so both tree browsers label alike. */
+  kindKey: string | null;
 }
 
 export interface TreeCrumb {
@@ -41,7 +44,18 @@ export function treeRowOf(entry: TreeEntryWire): TreeRow {
     id: entry.id,
     path: entry.path,
     dir: entry.kind === "tree",
-    file: entry.kind === "blob" || entry.kind === "executable",
+    // A symlink's entry id is a blob whose bytes are the link target, so the
+    // viewer can show it like any file; a gitlink's id is a commit oid, which
+    // `blob.get` can only 404 on -- it stays non-fetchable.
+    file: entry.kind === "blob" || entry.kind === "executable" || entry.kind === "symlink",
+    kindKey:
+      entry.kind === "tree"
+        ? "snapshots.kind.dir"
+        : entry.kind === "gitlink"
+          ? "snapshots.kind.gitlink"
+          : entry.kind === "blob" || entry.kind === "executable" || entry.kind === "symlink"
+            ? "snapshots.kind.file"
+            : null,
   };
 }
 
