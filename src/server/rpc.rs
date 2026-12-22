@@ -61,6 +61,14 @@
 //! | prs.reviewers.set | -- | write |
 //! | prs.assignee.bulk | -- | read |
 //! | prs.reviewers.bulk | -- | read |
+//! | issues.list | -- | read |
+//! | issues.get | -- | read |
+//! | issues.create | -- | write |
+//! | issues.update | -- | write |
+//! | issues.close | -- | write |
+//! | issues.reopen | -- | write |
+//! | issues.comments.create | -- | write |
+//! | issues.labels.set | -- | write |
 //!
 //! Deliberately NOT exposed: github.token (it mints a live GitHub
 //! credential; that blast radius stays on the HTTP lane) and admin.export
@@ -170,6 +178,34 @@
 //! and drops them from its reviewers in the same transaction as the
 //! registry delete, so the RPC surface can never read a dangling name.
 //!
+//! Eight issue rows complete the noa console (slice 4e): the issue tracker,
+//! redb-backed like the review and label stores (tables `issues` keyed by
+//! auto-increment number, `issue_comments` keyed `(issue, seq)`, and
+//! `issue_labels` keyed `(issue, name)`). `issues.list` and `issues.get`
+//! are reads; `issues.create`, `issues.update`, `issues.close`,
+//! `issues.reopen`, `issues.comments.create` and `issues.labels.set` are
+//! writes (operator or admin). The list filters on `project` and `state`
+//! (`open` | `closed`, absent or empty = all; any other state is
+//! INVALID_PARAMS), answers the issues sorted by number ascending, caps the
+//! answer at [MAX_ISSUE_LIST] rows and reports `truncated`; there is no
+//! pagination. An issue's project is trimmed 1..=64 characters; its title is
+//! trimmed 1..=200 characters and its body at most [issue_store::MAX_ISSUE_BODY_BYTES]
+//! bytes; the author is always the CONNECTION identity's name (`me`'s
+//! source), never a client-sent one. `issues.update` changes ONLY the fields
+//! it is given (absent or `null` = keep; a real change bumps `updated_us`),
+//! and `issues.close` / `issues.reopen` set the state: closing a closed
+//! issue (or reopening an open one) returns the same record unchanged, a
+//! real transition bumps `updated_us`. Comments post as the connection
+//! identity under the PR comment body rules (trimmed, non-empty, at most
+//! [MAX_COMMENT_BYTES] bytes); the per-issue `seq` is assigned by the store.
+//! `issues.labels.set` replaces the issue's WHOLE label set in one write
+//! transaction and refuses any name the label catalog does not hold
+//! (INVALID_PARAMS naming the unknown ones, nothing written), exactly like
+//! `prs.labels.set`; deleting the catalog label (`labels.delete`) cascades
+//! to `issue_labels` in the same transaction as well. `issues.get` answers
+//! `{ issue, labels, comments }`; an unknown issue is the typed 404 on every
+//! single-issue method.
+//!
 //! Two further read rows have no REST twin either: `repos.refs.list` derives
 //! a repo's branches and tags from the shared RefStore -- branches are
 //! `mirror/<repo>/<rest>` where `<rest>` starts with neither `tags/` nor `pr/`,
@@ -221,6 +257,7 @@ use super::{
     constant_time_eq, github_broker,
     handlers::{self, AppState, PaginationParams},
     health,
+    issue_store::{self, IssueComment, IssueRecord},
     label_store::{self, LabelRecord},
     milestone_store::{self, MilestonePatch, MilestoneRecord, MilestoneState},
     mirror,
@@ -298,7 +335,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 46] = [
+pub const METHOD_TABLE: [(&str, Capability); 54] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -362,6 +399,18 @@ pub const METHOD_TABLE: [(&str, Capability); 46] = [
     ("prs.reviewers.set", Capability::Write),
     ("prs.assignee.bulk", Capability::Read),
     ("prs.reviewers.bulk", Capability::Read),
+    // The issue group (slice 4e): the issue tracker, its comments and label
+    // attachments. Listing and reading an issue are read; creating,
+    // updating, changing state, commenting and replacing the label set are
+    // writes.
+    ("issues.list", Capability::Read),
+    ("issues.get", Capability::Read),
+    ("issues.create", Capability::Write),
+    ("issues.update", Capability::Write),
+    ("issues.close", Capability::Write),
+    ("issues.reopen", Capability::Write),
+    ("issues.comments.create", Capability::Write),
+    ("issues.labels.set", Capability::Write),
 ];
 
 /// The capability a method requires. TOTAL by construction: an unknown name
@@ -977,6 +1026,89 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                 async move {
                     let params: PrPeopleBulkParams = parse_params(ctx.params)?;
                     pr_reviewers_bulk(&state, params).await
+                }
+            }
+        })
+        // --- issues: the issue tracker, comments and label attachments ---
+        .method_ctx("issues.list", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: IssuesListParams = parse_params(ctx.params)?;
+                    issues_list(&state, params).await
+                }
+            }
+        })
+        .method_ctx("issues.get", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: IssueNumberParams = parse_params(ctx.params)?;
+                    issues_get(&state, params).await
+                }
+            }
+        })
+        .method_ctx("issues.create", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let author = connection_name(&ctx)?;
+                    let params: IssueCreateParams = parse_params(ctx.params)?;
+                    issue_create(&state, params, &author).await
+                }
+            }
+        })
+        .method_ctx("issues.update", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: IssueUpdateParams = parse_params(ctx.params)?;
+                    issue_update(&state, params).await
+                }
+            }
+        })
+        .method_ctx("issues.close", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: IssueNumberParams = parse_params(ctx.params)?;
+                    issue_set_state(&state, params, "closed", "issues.close").await
+                }
+            }
+        })
+        .method_ctx("issues.reopen", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: IssueNumberParams = parse_params(ctx.params)?;
+                    issue_set_state(&state, params, "open", "issues.reopen").await
+                }
+            }
+        })
+        .method_ctx("issues.comments.create", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let author = connection_name(&ctx)?;
+                    let params: IssueCommentCreateParams = parse_params(ctx.params)?;
+                    issue_comment_create(&state, params, &author).await
+                }
+            }
+        })
+        .method_ctx("issues.labels.set", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: IssueLabelsSetParams = parse_params(ctx.params)?;
+                    issue_labels_set(&state, params).await
                 }
             }
         })
@@ -1743,6 +1875,144 @@ pub struct PrReviewersEntry {
 pub struct PrReviewersBulkResult {
     /// One entry per stored request, sorted by number.
     pub entries: Vec<PrReviewersEntry>,
+}
+
+// --- issues: the issue tracker, comments and label attachments ------------
+
+/// issues.list params: optional project and state filters, applied before the
+/// answer is capped.
+#[derive(Debug, Default, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/issues_list_params.ts"
+)]
+pub struct IssuesListParams {
+    /// Exact match on the stored project; absent or blank = no filter.
+    #[ts(optional = nullable)]
+    pub project: Option<String>,
+    /// `open` | `closed`; absent or blank = all. Any other spelling is
+    /// INVALID_PARAMS.
+    #[ts(optional = nullable)]
+    pub state: Option<String>,
+}
+
+/// issues.list result: issues sorted by number ascending, capped at
+/// [MAX_ISSUE_LIST] rows.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/issues_list_result.ts"
+)]
+pub struct IssuesListResult {
+    /// The matching issues, sorted by number ascending.
+    pub issues: Vec<IssueRecord>,
+    /// Whether more issues matched than the cap returned.
+    pub truncated: bool,
+}
+
+/// An issue number in params: issues.get, issues.close, issues.reopen,
+/// issues.comments.create and issues.labels.set.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/issue_number_params.ts"
+)]
+pub struct IssueNumberParams {
+    /// Issue number.
+    #[ts(type = "number")]
+    pub number: u64,
+}
+
+/// issues.get result: the record, its labels and its comments.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/issue_detail_result.ts"
+)]
+pub struct IssueDetailResult {
+    /// The stored issue.
+    pub issue: IssueRecord,
+    /// Its labels, sorted by name.
+    pub labels: Vec<LabelRecord>,
+    /// Its comments, oldest first.
+    pub comments: Vec<IssueComment>,
+}
+
+/// issues.create params: the new issue; the author is the connection identity.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/issue_create_params.ts"
+)]
+pub struct IssueCreateParams {
+    /// Project namespace, trimmed 1..=64 characters.
+    pub project: String,
+    /// Title, trimmed 1..=200 characters.
+    pub title: String,
+    /// Body, trimmed; at most 64 KiB (may be empty).
+    pub body: String,
+}
+
+/// issues.update params: the issue plus ONLY the fields to change. Absent or
+/// `null` = keep; a given field is validated (title 1..=200 characters, body
+/// at most 64 KiB) and a real change bumps `updated_us`.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/issue_update_params.ts"
+)]
+pub struct IssueUpdateParams {
+    /// Issue number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// New title; absent or `null` = keep.
+    #[ts(optional = nullable)]
+    pub title: Option<String>,
+    /// New body; absent or `null` = keep.
+    #[ts(optional = nullable)]
+    pub body: Option<String>,
+}
+
+/// issues.comments.create params: the issue plus the comment body. The author
+/// is always the connection identity.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/issue_comment_create_params.ts"
+)]
+pub struct IssueCommentCreateParams {
+    /// Issue number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// The comment: trimmed, non-empty, at most [MAX_COMMENT_BYTES].
+    pub body: String,
+}
+
+/// issues.labels.set params: the issue plus its new complete label set.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/issue_labels_set_params.ts"
+)]
+pub struct IssueLabelsSetParams {
+    /// Issue number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// The new complete set of label names; every one must exist in the
+    /// catalog.
+    pub labels: Vec<String>,
+}
+
+/// issues.labels.set result: the issue's labels after the replacement, sorted
+/// by name.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/issue_labels_set_result.ts"
+)]
+pub struct IssueLabelsSetResult {
+    /// The stored labels, sorted by name.
+    pub labels: Vec<LabelRecord>,
 }
 
 /// One entry of `tree.list`, with its full path from the tree root.
@@ -3895,6 +4165,214 @@ async fn pr_reviewers_bulk(
     wire_result(&PrReviewersBulkResult { entries }, "prs.reviewers.bulk")
 }
 
+// --- issues: the issue tracker, comments and label attachments ------------
+//
+// The same conventions as the label / milestone groups: ONE named params
+// object in, a [wire_result]-typed struct out, a typed 404 for an unknown
+// issue, and a refusal the store states itself (a bad project / title / body
+// / comment / state, an unknown label in a set) as INVALID_PARAMS carrying
+// the store's message.
+
+/// The most issues `issues.list` answers: no pagination, one hard cap, and
+/// `truncated` says more matched.
+pub const MAX_ISSUE_LIST: usize = 500;
+
+/// Map an issue-store failure: a stated refusal is the caller's
+/// INVALID_PARAMS with the store's message; anything else is the server's
+/// internal error.
+fn issue_store_error(context: &str, error: anyhow::Error) -> JsonRpcError {
+    match issue_store::refusal_message(&error) {
+        Some(message) => JsonRpcError::invalid_params(&message),
+        None => internal_error(context, error),
+    }
+}
+
+/// The typed 404 every single-issue method answers for an unknown number.
+fn issue_not_found(number: u64) -> JsonRpcError {
+    not_found_error(format!("issue #{number} not found"))
+}
+
+/// `issues.list`: every matching issue, sorted by number ascending, capped
+/// at [MAX_ISSUE_LIST] rows + `truncated`. `state` must be `open` |
+/// `closed`; absent or blank = all, any other spelling is INVALID_PARAMS.
+/// `project` is an exact match on the stored value; absent or blank = all.
+async fn issues_list(state: &AppState, params: IssuesListParams) -> Result<Value, JsonRpcError> {
+    let project = params
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let state_filter = params
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|raw| {
+            let canonical = raw.to_ascii_lowercase();
+            if canonical == "open" || canonical == "closed" {
+                Ok(canonical)
+            } else {
+                Err(JsonRpcError::invalid_params(
+                    "state must be one of: open, closed",
+                ))
+            }
+        })
+        .transpose()?;
+    let issues = state
+        .issue_store
+        .list(project, state_filter.as_deref())
+        .await
+        .map_err(|error| internal_error("issues.list read", error))?;
+    let truncated = issues.len() > MAX_ISSUE_LIST;
+    let issues: Vec<IssueRecord> = issues.into_iter().take(MAX_ISSUE_LIST).collect();
+    wire_result(&IssuesListResult { issues, truncated }, "issues.list")
+}
+
+/// `issues.get`: the stored issue with its labels (sorted by name) and its
+/// comments (oldest first). An unknown number is the typed 404.
+async fn issues_get(state: &AppState, params: IssueNumberParams) -> Result<Value, JsonRpcError> {
+    let Some(issue) = state
+        .issue_store
+        .get(params.number)
+        .await
+        .map_err(|error| internal_error("issues.get read", error))?
+    else {
+        return Err(issue_not_found(params.number));
+    };
+    let labels = state
+        .issue_store
+        .labels_of(params.number)
+        .await
+        .map_err(|error| internal_error("issues.get read", error))?;
+    let comments = state
+        .issue_store
+        .list_comments(params.number)
+        .await
+        .map_err(|error| internal_error("issues.get read", error))?;
+    wire_result(
+        &IssueDetailResult {
+            issue,
+            labels,
+            comments,
+        },
+        "issues.get",
+    )
+}
+
+/// `issues.create`: open one issue as the connection identity (the author is
+/// never client-sent). A refused project / title / body is INVALID_PARAMS
+/// carrying the store's message and writes nothing.
+async fn issue_create(
+    state: &AppState,
+    params: IssueCreateParams,
+    author: &str,
+) -> Result<Value, JsonRpcError> {
+    let issue = state
+        .issue_store
+        .create(
+            &params.project,
+            &params.title,
+            &params.body,
+            author,
+            jiff::Timestamp::now().as_microsecond(),
+        )
+        .await
+        .map_err(|error| issue_store_error("issues.create write", error))?;
+    wire_result(&issue, "issues.create")
+}
+
+/// `issues.update`: change ONLY the fields the params carry (absent / null =
+/// keep); a real change bumps `updated_us`. A refused field is INVALID_PARAMS
+/// and changes nothing; an unknown issue is the typed 404.
+async fn issue_update(state: &AppState, params: IssueUpdateParams) -> Result<Value, JsonRpcError> {
+    let updated = state
+        .issue_store
+        .update(
+            params.number,
+            params.title.as_deref(),
+            params.body.as_deref(),
+            jiff::Timestamp::now().as_microsecond(),
+        )
+        .await
+        .map_err(|error| issue_store_error("issues.update write", error))?;
+    match updated {
+        Some(issue) => wire_result(&issue, "issues.update"),
+        None => Err(issue_not_found(params.number)),
+    }
+}
+
+/// `issues.close` / `issues.reopen`: set the issue's state. Closing a closed
+/// issue (or reopening an open one) returns the same record unchanged; a real
+/// transition bumps `updated_us`. An unknown issue is the typed 404.
+async fn issue_set_state(
+    state: &AppState,
+    params: IssueNumberParams,
+    target: &str,
+    method: &str,
+) -> Result<Value, JsonRpcError> {
+    let updated = state
+        .issue_store
+        .set_state(
+            params.number,
+            target,
+            jiff::Timestamp::now().as_microsecond(),
+        )
+        .await
+        .map_err(|error| issue_store_error(&format!("{method} write"), error))?;
+    match updated {
+        Some(issue) => wire_result(&issue, method),
+        None => Err(issue_not_found(params.number)),
+    }
+}
+
+/// `issues.comments.create`: append a comment as the connection identity. The
+/// body is trimmed, non-empty and at most [MAX_COMMENT_BYTES]; a refused body
+/// is INVALID_PARAMS, an unknown issue the typed 404.
+async fn issue_comment_create(
+    state: &AppState,
+    params: IssueCommentCreateParams,
+    author: &str,
+) -> Result<Value, JsonRpcError> {
+    let comment = state
+        .issue_store
+        .add_comment(
+            params.number,
+            author,
+            &params.body,
+            jiff::Timestamp::now().as_microsecond(),
+        )
+        .await
+        .map_err(|error| issue_store_error("issues.comments.create write", error))?;
+    match comment {
+        Some(comment) => wire_result(&comment, "issues.comments.create"),
+        None => Err(issue_not_found(params.number)),
+    }
+}
+
+/// `issues.labels.set`: replace the issue's WHOLE label set in one write
+/// transaction. An unknown issue is the typed 404; an unknown label name is
+/// INVALID_PARAMS naming it and the previous set stands.
+async fn issue_labels_set(
+    state: &AppState,
+    params: IssueLabelsSetParams,
+) -> Result<Value, JsonRpcError> {
+    if state
+        .issue_store
+        .get(params.number)
+        .await
+        .map_err(|error| internal_error("issues.labels.set read", error))?
+        .is_none()
+    {
+        return Err(issue_not_found(params.number));
+    }
+    let labels = state
+        .issue_store
+        .set_labels(params.number, &params.labels)
+        .await
+        .map_err(|error| issue_store_error("issues.labels.set write", error))?;
+    wire_result(&IssueLabelsSetResult { labels }, "issues.labels.set")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5808,6 +6286,8 @@ mod tests {
             "prs.milestone.bulk",
             "prs.assignee.bulk",
             "prs.reviewers.bulk",
+            "issues.list",
+            "issues.get",
             "repos.refs.list",
             "repos.commits",
         ] {
@@ -5827,6 +6307,12 @@ mod tests {
             "prs.milestone.set",
             "prs.assignee.set",
             "prs.reviewers.set",
+            "issues.create",
+            "issues.update",
+            "issues.close",
+            "issues.reopen",
+            "issues.comments.create",
+            "issues.labels.set",
         ] {
             assert_eq!(required_capability(method), Capability::Write, "{method}");
         }
@@ -5958,6 +6444,14 @@ mod tests {
             "prs.reviewers.set",
             "prs.assignee.bulk",
             "prs.reviewers.bulk",
+            "issues.list",
+            "issues.get",
+            "issues.create",
+            "issues.update",
+            "issues.close",
+            "issues.reopen",
+            "issues.comments.create",
+            "issues.labels.set",
             "repos.refs.list",
             "repos.commits",
         ];
@@ -9073,6 +9567,549 @@ mod tests {
         let dana = state.user_registry.delete("dana").await.unwrap().unwrap();
         assert_eq!(dana.verdicts, 1, "one verdict cleared");
         assert_eq!(dana.comments, 1, "one comment cleared");
+    }
+
+    // --- issues: the issue tracker, comments and label attachments ---
+
+    /// POST one call with an explicit bearer; the status must be 200.
+    async fn issue_call(app: &Router, token: &str, method: &str, params: JsonValue) -> JsonValue {
+        let (status, body) = post(app, RPC_PATH, call(method, params), Some(token)).await;
+        assert_eq!(status, StatusCode::OK, "{method}: {body}");
+        body
+    }
+
+    /// A reader can read the issue surface (list and detail, the unknown
+    /// number being the typed 404) and every issue write is refused by the
+    /// guard with the auth error before the handler is reached. Nothing a
+    /// refused call asked to write landed.
+    #[tokio::test]
+    async fn issues_reader_reads_and_every_write_is_refused_by_the_guard() {
+        let (_tmp, app, reader, _operator, state) = fixture_with_operator().await;
+        let issue = state
+            .issue_store
+            .create("demo", "First issue", "the body", "ada", 1)
+            .await
+            .unwrap();
+
+        let body = issue_call(&app, &reader, "issues.list", json!({})).await;
+        let listed = body["result"]["issues"].as_array().unwrap();
+        assert_eq!(listed.len(), 1, "{body}");
+        assert_eq!(listed[0]["number"], issue.number, "{body}");
+        assert_eq!(listed[0]["project"], "demo", "{body}");
+        assert_eq!(listed[0]["state"], "open", "{body}");
+        assert_eq!(body["result"]["truncated"], false, "{body}");
+
+        let body = issue_call(
+            &app,
+            &reader,
+            "issues.get",
+            json!({ "number": issue.number }),
+        )
+        .await;
+        assert_eq!(body["result"]["issue"]["title"], "First issue", "{body}");
+        assert_eq!(body["result"]["issue"]["author"], "ada", "{body}");
+        assert_eq!(body["result"]["labels"], json!([]), "{body}");
+        assert_eq!(body["result"]["comments"], json!([]), "{body}");
+
+        // An unknown number is the typed 404 (not the guard's AUTH_ERROR).
+        let body = issue_call(&app, &reader, "issues.get", json!({ "number": 999 })).await;
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 404, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("issue #999"),
+            "{body}"
+        );
+
+        // All six writes are refused by the guard: -32005 naming the
+        // capability, before the handler is reached.
+        for (method, params) in [
+            (
+                "issues.create",
+                json!({ "project": "demo", "title": "x", "body": "" }),
+            ),
+            (
+                "issues.update",
+                json!({ "number": issue.number, "title": "changed" }),
+            ),
+            ("issues.close", json!({ "number": issue.number })),
+            ("issues.reopen", json!({ "number": issue.number })),
+            (
+                "issues.comments.create",
+                json!({ "number": issue.number, "body": "hello" }),
+            ),
+            (
+                "issues.labels.set",
+                json!({ "number": issue.number, "labels": [] }),
+            ),
+        ] {
+            let body = issue_call(&app, &reader, method, params).await;
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::AUTH_ERROR,
+                "{method}: {body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("lacks 'write'"),
+                "{method}: {body}"
+            );
+        }
+
+        // Nothing changed: the issue stands, no comments and no labels.
+        assert_eq!(
+            state.issue_store.get(issue.number).await.unwrap().unwrap(),
+            issue
+        );
+        assert!(state
+            .issue_store
+            .list_comments(issue.number)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(state
+            .issue_store
+            .labels_of(issue.number)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// An operator drives the whole issue lifecycle over RPC: create (author
+    /// stamped from the connection), update, comment, close / reopen and label
+    /// set. Unknown issues are the typed 404 on every single-issue method.
+    #[tokio::test]
+    async fn issue_writes_round_trip_for_an_operator_and_unknown_issues_are_404() {
+        let (_tmp, app, _reader, operator, _state) = fixture_with_operator().await;
+        for (name, color) in [("bug", "#dc2626"), ("docs", "#059669")] {
+            let body = issue_call(
+                &app,
+                &operator,
+                "labels.create",
+                json!({ "name": name, "color": color }),
+            )
+            .await;
+            assert!(body.get("error").is_none(), "{body}");
+        }
+
+        // Create: the author is the connection identity ("op"), never a
+        // client-sent one; project / title / body are trimmed.
+        let body = issue_call(
+            &app,
+            &operator,
+            "issues.create",
+            json!({
+                "project": " demo ",
+                "title": "  First issue  ",
+                "body": "  the body  ",
+                "author": "mallory",
+            }),
+        )
+        .await;
+        let created = &body["result"];
+        assert_eq!(created["number"], 1, "{body}");
+        assert_eq!(created["project"], "demo", "{body}");
+        assert_eq!(created["title"], "First issue", "{body}");
+        assert_eq!(created["body"], "the body", "{body}");
+        assert_eq!(created["author"], "op", "{body}");
+        assert_eq!(created["state"], "open", "{body}");
+        assert!(created["created_us"].is_number(), "{body}");
+        assert_eq!(created["updated_us"], created["created_us"], "{body}");
+        let created_us = created["created_us"].as_i64().unwrap();
+
+        // Update is partial: title only, then body only; each real change
+        // moves updated_us forward.
+        let body = issue_call(
+            &app,
+            &operator,
+            "issues.update",
+            json!({ "number": 1, "title": "New title" }),
+        )
+        .await;
+        assert_eq!(body["result"]["title"], "New title", "{body}");
+        assert_eq!(body["result"]["body"], "the body", "{body}");
+        assert!(
+            body["result"]["updated_us"].as_i64().unwrap() >= created_us,
+            "{body}"
+        );
+        let body = issue_call(
+            &app,
+            &operator,
+            "issues.update",
+            json!({ "number": 1, "body": "New body" }),
+        )
+        .await;
+        assert_eq!(body["result"]["title"], "New title", "{body}");
+        assert_eq!(body["result"]["body"], "New body", "{body}");
+
+        // Comments: author from the connection, seq per issue.
+        let body = issue_call(
+            &app,
+            &operator,
+            "issues.comments.create",
+            json!({ "number": 1, "body": "  first comment  ", "author": "mallory" }),
+        )
+        .await;
+        assert_eq!(body["result"]["seq"], 1, "{body}");
+        assert_eq!(body["result"]["author"], "op", "{body}");
+        assert_eq!(body["result"]["body"], "first comment", "{body}");
+        let body = issue_call(
+            &app,
+            TOKEN,
+            "issues.comments.create",
+            json!({ "number": 1, "body": "second" }),
+        )
+        .await;
+        assert_eq!(body["result"]["seq"], 2, "{body}");
+        assert_eq!(body["result"]["author"], "bootstrap", "{body}");
+        let body = issue_call(&app, &operator, "issues.get", json!({ "number": 1 })).await;
+        let comments = body["result"]["comments"].as_array().unwrap();
+        assert_eq!(comments.len(), 2, "{body}");
+        assert_eq!(comments[0]["seq"], 1, "{body}");
+        assert_eq!(comments[1]["seq"], 2, "{body}");
+
+        // Close is idempotent: the first close flips state and bumps
+        // updated_us; closing an already-closed issue returns the same record.
+        let body = issue_call(&app, &operator, "issues.close", json!({ "number": 1 })).await;
+        assert_eq!(body["result"]["state"], "closed", "{body}");
+        let closed = body["result"].clone();
+        let body = issue_call(&app, &operator, "issues.close", json!({ "number": 1 })).await;
+        assert_eq!(body["result"], closed, "the second close is a no-op");
+        let body = issue_call(&app, &operator, "issues.reopen", json!({ "number": 1 })).await;
+        assert_eq!(body["result"]["state"], "open", "{body}");
+        assert!(
+            body["result"]["updated_us"].as_i64().unwrap()
+                >= closed["updated_us"].as_i64().unwrap(),
+            "{body}"
+        );
+
+        // Labels: whole-set replace, deduped and sorted; unknown names refuse
+        // the write and leave the previous set standing.
+        let body = issue_call(
+            &app,
+            &operator,
+            "issues.labels.set",
+            json!({ "number": 1, "labels": ["docs", "bug", "bug"] }),
+        )
+        .await;
+        let names: Vec<&str> = body["result"]["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|label| label["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["bug", "docs"], "{body}");
+        let body = issue_call(
+            &app,
+            &operator,
+            "issues.labels.set",
+            json!({ "number": 1, "labels": ["bug", "nope"] }),
+        )
+        .await;
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("'nope'"),
+            "{body}"
+        );
+        let body = issue_call(&app, &operator, "issues.get", json!({ "number": 1 })).await;
+        let names: Vec<&str> = body["result"]["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|label| label["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["bug", "docs"], "the previous set stands: {body}");
+
+        // Every single-issue method answers the typed 404 for an unknown id.
+        for (method, params) in [
+            ("issues.get", json!({ "number": 999 })),
+            ("issues.update", json!({ "number": 999, "title": "x" })),
+            ("issues.close", json!({ "number": 999 })),
+            ("issues.reopen", json!({ "number": 999 })),
+            (
+                "issues.comments.create",
+                json!({ "number": 999, "body": "hello" }),
+            ),
+            ("issues.labels.set", json!({ "number": 999, "labels": [] })),
+        ] {
+            let body = issue_call(&app, &operator, method, params).await;
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{method}: {body}"
+            );
+            assert_eq!(
+                body["error"]["data"]["http_status"], 404,
+                "{method}: {body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("issue #999"),
+                "{method}: {body}"
+            );
+        }
+    }
+
+    /// `issues.list` filters by project and state (exact match, absent / empty
+    /// = all), answers issues sorted by number ascending, refuses an unknown
+    /// state spelling, and caps the answer at [MAX_ISSUE_LIST] with
+    /// `truncated` true when more matched.
+    #[tokio::test]
+    async fn issues_list_filters_and_caps_the_answer() {
+        let (_tmp, app, reader, _operator, state) = fixture_with_operator().await;
+        let a = state
+            .issue_store
+            .create("demo", "a", "", "ada", 1)
+            .await
+            .unwrap();
+        let b = state
+            .issue_store
+            .create("other", "b", "", "ada", 2)
+            .await
+            .unwrap();
+        let c = state
+            .issue_store
+            .create("demo", "c", "", "ada", 3)
+            .await
+            .unwrap();
+        state
+            .issue_store
+            .set_state(b.number, "closed", 4)
+            .await
+            .unwrap();
+        state
+            .issue_store
+            .set_state(c.number, "closed", 5)
+            .await
+            .unwrap();
+
+        let numbers = |body: &JsonValue| -> Vec<u64> {
+            body["result"]["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|issue| issue["number"].as_u64().unwrap())
+                .collect()
+        };
+
+        let body = issue_call(&app, &reader, "issues.list", json!({})).await;
+        assert_eq!(numbers(&body), [a.number, b.number, c.number], "{body}");
+        assert_eq!(body["result"]["truncated"], false, "{body}");
+
+        let body = issue_call(&app, &reader, "issues.list", json!({ "project": "demo" })).await;
+        assert_eq!(numbers(&body), [a.number, c.number], "{body}");
+
+        let body = issue_call(&app, &reader, "issues.list", json!({ "state": "open" })).await;
+        assert_eq!(numbers(&body), [a.number], "{body}");
+
+        let body = issue_call(&app, &reader, "issues.list", json!({ "state": "closed" })).await;
+        assert_eq!(numbers(&body), [b.number, c.number], "{body}");
+
+        let body = issue_call(
+            &app,
+            &reader,
+            "issues.list",
+            json!({ "project": "demo", "state": "closed" }),
+        )
+        .await;
+        assert_eq!(numbers(&body), [c.number], "{body}");
+
+        // Empty filters are no filter at all.
+        let body = issue_call(
+            &app,
+            &reader,
+            "issues.list",
+            json!({ "project": "  ", "state": "  " }),
+        )
+        .await;
+        assert_eq!(numbers(&body), [a.number, b.number, c.number], "{body}");
+        assert_eq!(body.get("error"), None, "{body}");
+
+        // An unknown state spelling is INVALID_PARAMS, never silently "all".
+        let body = issue_call(&app, &reader, "issues.list", json!({ "state": "merged" })).await;
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("state"),
+            "{body}"
+        );
+
+        // Cap: seed past the limit, the answer holds the first MAX_ISSUE_LIST
+        // by number and says it was truncated.
+        for index in 0..MAX_ISSUE_LIST + 1 {
+            state
+                .issue_store
+                .create(
+                    "bulk",
+                    &format!("issue {index}"),
+                    "",
+                    "ada",
+                    10 + index as i64,
+                )
+                .await
+                .unwrap();
+        }
+        let body = issue_call(&app, &reader, "issues.list", json!({ "project": "bulk" })).await;
+        let listed = body["result"]["issues"].as_array().unwrap();
+        assert_eq!(listed.len(), MAX_ISSUE_LIST, "{body}");
+        assert_eq!(listed[0]["number"], 4, "{body}");
+        assert_eq!(
+            listed[MAX_ISSUE_LIST - 1]["number"],
+            4 + MAX_ISSUE_LIST as u64 - 1,
+            "{body}"
+        );
+        assert_eq!(body["result"]["truncated"], true, "{body}");
+    }
+
+    /// The issue lane's validation caps: blank / over-long project, title and
+    /// body on create; blank / over-long fields on update; empty / over-long
+    /// comments. Every refusal is INVALID_PARAMS carrying the store's message
+    /// and writes nothing.
+    #[tokio::test]
+    async fn issue_writes_validate_their_caps_and_write_nothing_on_refusal() {
+        let (_tmp, app, _reader, operator, state) = fixture_with_operator().await;
+
+        for (params, needle) in [
+            (
+                json!({ "project": "   ", "title": "ok", "body": "" }),
+                "project",
+            ),
+            (
+                json!({ "project": "demo", "title": "   ", "body": "" }),
+                "title",
+            ),
+            (
+                json!({
+                    "project": "demo",
+                    "title": "a".repeat(issue_store::MAX_ISSUE_TITLE_CHARS + 1),
+                    "body": "",
+                }),
+                "at most 200",
+            ),
+            (
+                json!({
+                    "project": "demo",
+                    "title": "ok",
+                    "body": "x".repeat(issue_store::MAX_ISSUE_BODY_BYTES + 1),
+                }),
+                "at most",
+            ),
+        ] {
+            let body = issue_call(&app, &operator, "issues.create", params).await;
+            assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(needle),
+                "{body}"
+            );
+            assert!(body.get("result").is_none(), "{body}");
+        }
+        assert!(
+            state.issue_store.list(None, None).await.unwrap().is_empty(),
+            "no refused create wrote an issue"
+        );
+
+        // The caps themselves are accepted.
+        let at_title = "a".repeat(issue_store::MAX_ISSUE_TITLE_CHARS);
+        let at_body = "b".repeat(issue_store::MAX_ISSUE_BODY_BYTES);
+        let body = issue_call(
+            &app,
+            &operator,
+            "issues.create",
+            json!({ "project": "demo", "title": at_title, "body": at_body }),
+        )
+        .await;
+        assert!(body.get("error").is_none(), "{body}");
+        let number = body["result"]["number"].as_u64().unwrap();
+
+        // Update refusals change nothing.
+        let before = state.issue_store.get(number).await.unwrap().unwrap();
+        for (params, needle) in [
+            (json!({ "number": number, "title": "   " }), "title"),
+            (
+                json!({
+                    "number": number,
+                    "body": "x".repeat(issue_store::MAX_ISSUE_BODY_BYTES + 1),
+                }),
+                "at most",
+            ),
+        ] {
+            let body = issue_call(&app, &operator, "issues.update", params).await;
+            assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(needle),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            state.issue_store.get(number).await.unwrap().unwrap(),
+            before
+        );
+
+        // Comment refusals.
+        for (body_text, needle) in [
+            (String::new(), "must not be empty".to_string()),
+            ("   ".to_string(), "must not be empty".to_string()),
+            (
+                "x".repeat(MAX_COMMENT_BYTES + 1),
+                format!("at most {MAX_COMMENT_BYTES}"),
+            ),
+        ] {
+            let body = issue_call(
+                &app,
+                &operator,
+                "issues.comments.create",
+                json!({ "number": number, "body": body_text }),
+            )
+            .await;
+            assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(&needle),
+                "{body}"
+            );
+        }
+        assert!(
+            state
+                .issue_store
+                .list_comments(number)
+                .await
+                .unwrap()
+                .is_empty(),
+            "no refused comment was stored"
+        );
+        // Exactly at the comment cap is accepted.
+        let at_cap = "y".repeat(MAX_COMMENT_BYTES);
+        let body = issue_call(
+            &app,
+            &operator,
+            "issues.comments.create",
+            json!({ "number": number, "body": at_cap }),
+        )
+        .await;
+        assert!(body.get("error").is_none(), "{body}");
+        assert_eq!(
+            body["result"]["body"].as_str().unwrap().len(),
+            MAX_COMMENT_BYTES
+        );
     }
 
     /// Binding files the `ts(export_to = ...)` attribute declares into the

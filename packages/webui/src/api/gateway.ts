@@ -26,6 +26,17 @@ import type {
   DiffFileResult,
   DiffPrParams,
   DiffPrResult,
+  IssueComment,
+  IssueCommentCreateParams,
+  IssueCreateParams,
+  IssueDetailResult,
+  IssueLabelsSetParams,
+  IssueLabelsSetResult,
+  IssueNumberParams,
+  IssueRecord,
+  IssuesListParams,
+  IssuesListResult,
+  IssueUpdateParams,
   LabelCreateParams,
   LabelDeleteParams,
   LabelDeleteResult,
@@ -226,6 +237,24 @@ export interface NoaGateway {
   /** Many requests' reviewers in one read (`prs.reviewers.bulk`), under the
    *  labels.bulk rules; the stored list verbatim, empty = none. */
   listPrReviewersBulk(numbers: number[]): Promise<PrReviewersEntry[]>;
+  /** Issues matching the filters (`issues.list`), sorted by number ascending;
+   *  the server caps the answer and reports `truncated`. */
+  listIssues(params?: { project?: string; state?: string }): Promise<IssuesListResult>;
+  /** One issue with its labels and comments (`issues.get`). */
+  getIssue(number: number): Promise<IssueDetailResult>;
+  /** Open an issue as the signed-in identity (`issues.create`). */
+  createIssue(input: { project: string; title: string; body: string }): Promise<IssueRecord>;
+  /** Change only the given fields of one issue (`issues.update`). */
+  updateIssue(number: number, patch: { title?: string; body?: string }): Promise<IssueRecord>;
+  /** Close one issue (`issues.close`); closing a closed issue is a no-op. */
+  closeIssue(number: number): Promise<IssueRecord>;
+  /** Reopen one issue (`issues.reopen`); reopening an open issue is a no-op. */
+  reopenIssue(number: number): Promise<IssueRecord>;
+  /** Post a comment as the signed-in identity (`issues.comments.create`). */
+  createIssueComment(number: number, body: string): Promise<IssueComment>;
+  /** Replace the issue's whole label set (`issues.labels.set`); every name
+   *  must exist in the catalog. Resolves with the stored, sorted labels. */
+  setIssueLabels(number: number, labels: string[]): Promise<LabelRecord[]>;
   /** One snapshot record by id (`snapshots.get`) -- the typed lookup the
    *  browse tree needs to resolve a snapshot's tree hash. */
   getSnapshot(params: SnapshotGetParams): Promise<SnapshotRecord>;
@@ -710,6 +739,41 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
         numbers,
       } satisfies PrPeopleBulkParams);
       return result?.entries ?? [];
+    },
+    listIssues: (params = {}) => {
+      const request: IssuesListParams = {};
+      if (params.project !== undefined && params.project.trim() !== "") {
+        request.project = params.project;
+      }
+      if (params.state !== undefined && params.state !== "" && params.state !== "all") {
+        request.state = params.state;
+      }
+      return invoke<IssuesListResult>("issues.list", request);
+    },
+    getIssue: (number) =>
+      invoke<IssueDetailResult>("issues.get", { number } satisfies IssueNumberParams),
+    createIssue: (input) => invoke<IssueRecord>("issues.create", input satisfies IssueCreateParams),
+    updateIssue: (number, patch) => {
+      const request: IssueUpdateParams = { number };
+      if (patch.title !== undefined) request.title = patch.title;
+      if (patch.body !== undefined) request.body = patch.body;
+      return invoke<IssueRecord>("issues.update", request);
+    },
+    closeIssue: (number) =>
+      invoke<IssueRecord>("issues.close", { number } satisfies IssueNumberParams),
+    reopenIssue: (number) =>
+      invoke<IssueRecord>("issues.reopen", { number } satisfies IssueNumberParams),
+    createIssueComment: (number, body) =>
+      invoke<IssueComment>("issues.comments.create", {
+        number,
+        body,
+      } satisfies IssueCommentCreateParams),
+    setIssueLabels: async (number, labels) => {
+      const result = await invoke<IssueLabelsSetResult>("issues.labels.set", {
+        number,
+        labels,
+      } satisfies IssueLabelsSetParams);
+      return result?.labels ?? [];
     },
     getSnapshot: (params) => invoke<SnapshotRecord>("snapshots.get", params satisfies SnapshotGetParams),
     // An absent or empty path lists the root: the server reads a missing
