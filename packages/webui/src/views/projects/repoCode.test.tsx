@@ -370,4 +370,39 @@ describe("project code block", () => {
     }
   });
 
+  it("says loading, not the empty verdict, while a switched project's refs reload", async () => {
+    // After a project switch the previous repo's answer still sits in the
+    // lane until the new one's refs land; that window must read as loading,
+    // never as "this repository has no branches".
+    let releaseRefsB!: () => void;
+    const heldRefsB = new Promise<void>((resolve) => { releaseRefsB = resolve; });
+    hub.respond = async (call: RecordedCall) => {
+      if (call.method === "repos.refs.list") {
+        if ((call.params as { repo: string }).repo !== "other") return refsFixture();
+        await heldRefsB;
+        return { repo: "other", default_branch: "trunk", branches: [], tags: [] };
+      }
+      if (call.method === "repos.get") {
+        return (call.params as { name: string }).name === "other"
+          ? { ...PROJECT, name: "other", default_branch: "trunk" }
+          : PROJECT;
+      }
+      return [];
+    };
+    const { wrapper, router } = await mountPage("/projects/demo");
+    try {
+      await router.push("/projects/other");
+      await settle();
+      const text = wrapper.text();
+      expect(text).not.toContain("This repository has no branches or tags yet.");
+      expect(text).toContain("Loading");
+      expect(wrapper.findAll("button.noa-code-branch-button")).toHaveLength(0);
+      releaseRefsB();
+      await settle(3);
+      expect(wrapper.text()).toContain("This repository has no branches or tags yet.");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
 });
