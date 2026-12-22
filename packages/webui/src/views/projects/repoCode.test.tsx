@@ -405,4 +405,24 @@ describe("project code block", () => {
     }
   });
 
+  it("shows the empty commits verdict for a tag-only repository", async () => {
+    // A tag-only repo (branches empty, tags non-empty) has no ref to walk:
+    // the lane resolves null without a read, so a `loading` gate would stay
+    // up forever. The page must say there are no commits, at once.
+    refs = {
+      repo: "demo",
+      default_branch: "main",
+      branches: [],
+      tags: [{ name: "v1.0", snapshot: "noa_tag" }],
+    };
+    const { wrapper } = await mountPage("/projects/demo");
+    try {
+      expect(wrapper.text()).toContain("No commits on this ref yet.");
+      expect(wrapper.text()).not.toContain("Loading");
+      expect(hub.calls("repos.commits")).toHaveLength(0);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
 });
