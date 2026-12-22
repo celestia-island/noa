@@ -39,7 +39,8 @@ labels: Array<LabelRecord>,
 milestones: Array<MilestoneRecord>, 
 /**
  * Runs matching repo, kind, actor or `#number`, or whose head sha
- * STARTS WITH the query; highest number first within each repo.
+ * STARTS WITH the query; the 50 NEWEST by `started_us` across every
+ * repo, newest first (ties: repo then number descending).
  */
 runs: Array<RunRecord>, 
 /**

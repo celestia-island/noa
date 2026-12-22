@@ -2104,7 +2104,8 @@ pub struct SearchResult {
     /// Milestones whose title, name or description contains the query, by name.
     pub milestones: Vec<MilestoneRecord>,
     /// Runs matching repo, kind, actor or `#number`, or whose head sha
-    /// STARTS WITH the query; highest number first within each repo.
+    /// STARTS WITH the query; the 50 NEWEST by `started_us` across every
+    /// repo, newest first (ties: repo then number descending).
     pub runs: Vec<RunRecord>,
     /// Accounts whose name contains the query, by name -- EMPTY unless the
     /// caller may list users (see `users_searchable`).
@@ -10913,6 +10914,10 @@ mod tests {
             100 + (MAX_SEARCH_HITS + 1) as u64,
             "{result}"
         );
+
+        // limit 0 answers nothing (the scan returns before reading a row).
+        let none = state.run_registry.filter(0, |_| true).await.unwrap();
+        assert!(none.is_empty(), "limit 0 answers no runs: {none:?}");
     }
 
     /// `kinds` narrows the corpora (absent or empty = all, the lane's filter

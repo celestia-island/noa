@@ -243,14 +243,18 @@ impl RunRegistry {
                     out.push(run);
                     continue;
                 }
-                // Replace the oldest kept match when this one is newer.
+                // Replace the OLDEST kept match when this one is newer; the
+                // tie-break mirrors the answer order (repo then number
+                // descending), so equal instants keep the same winners a
+                // sort-then-truncate would.
+                let key = |kept: &RunRecord| (kept.started_us, kept.repo.clone(), kept.number);
                 let (oldest_index, oldest) = out
                     .iter()
                     .enumerate()
-                    .min_by_key(|(_, kept)| kept.started_us)
-                    .map(|(index, kept)| (index, kept.started_us))
+                    .min_by_key(|(_, kept)| key(kept))
+                    .map(|(index, kept)| (index, kept))
                     .expect("out is non-empty after limit > 0");
-                if run.started_us > oldest {
+                if key(&run) > key(oldest) {
                     out[oldest_index] = run;
                 }
             }

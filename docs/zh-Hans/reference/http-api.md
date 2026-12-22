@@ -366,7 +366,7 @@ issue 八个同样只在 RPC 车道，直接读写 issue 存储（三张 redb �
 issue 的 `title` + `body` + `project` + `author` + `#number`；标签的 `name` + `description`；里程碑的 `title` + `name` + `description`；
 运行的 `repo` + `kind` + `actor` + `#number`，以及 `head_sha` 的**前缀**（粘贴开头的几位十六进制即可，中段不算）；用户的 `name`。
 每个语料在**一个读事务**里读完、七个语料并行、各封顶 **50 条**——上限约束的是**答案**而不是扫描，所以较旧的运行仍能被更窄的查询命中。
-运行没有全服务端列表，这里直接扫 `runs` 表（同一仓库内最高号优先）。`kinds` 可选地收窄语料
+运行没有全服务端列表，这里直接扫 `runs` 表，取**所有仓库合计最新启动（`started_us`）的 50 条**、按新到旧返回（同一微秒内按仓库名、号码降序）。`kinds` 可选地收窄语料
 （`projects` | `merge_requests` | `issues` | `labels` | `milestones` | `runs` | `users`；缺省或空数组 = 全部；未知拼写 → `-32602` 并点名）。
 **用户语料跟随 `users.list` 自己的能力**：方法本身是 read，但只有能调 `users.list` 的身份（admin）会搜账号表；其他身份得到空的 `users` 数组
 且 `users_searchable: false`——不是拒绝，其余六个语料照常应答。用户命中是存储行的公开投影 `{ name, role }`，token 哈希从不离开注册表。
