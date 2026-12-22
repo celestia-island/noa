@@ -67,6 +67,17 @@ function refsResultOf(data: RepoRefsResult | null): RepoRefsResult | null {
   return data;
 }
 
+/** The branch a repo opens on when its registered default is not among its
+ *  branches (a mirror job auto-registers as "master" while tracking "main"):
+ *  the alphabetically first branch that has a head commit, so a dangling-only
+ *  repo still opens on its one branch and nothing opens on a ref that is not
+ *  there. */
+function fallbackBranch(data: RepoRefsResult | null | undefined): string {
+  const byName = [...(data?.branches ?? [])].sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+  );
+  return (byName.find((branch) => branch.head_commit) ?? byName[0])?.name ?? "";
+}
 /**
  * A project's landing page: what this repository is, how to clone it, its
  * branches/tags and the selected ref's commit history (the Code block), and
@@ -80,17 +91,6 @@ function refsResultOf(data: RepoRefsResult | null): RepoRefsResult | null {
  * project read never leaves the page anonymous; a read that answers 404
  * paints the honest not-found state through `PageState`.
  */
-/** The branch a repo opens on when its registered default is not among its
- *  branches (a mirror job auto-registers as "master" while tracking "main"):
- *  the alphabetically first branch that has a head commit, so a dangling-only
- *  repo still opens on its one branch and nothing opens on a ref that is not
- *  there. */
-function fallbackBranch(data: RepoRefsResult | null | undefined): string {
-  const byName = [...(data?.branches ?? [])].sort((a, b) =>
-    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
-  );
-  return (byName.find((branch) => branch.head_commit) ?? byName[0])?.name ?? "";
-}
 export default defineComponent({
   name: "ProjectOverviewView",
   setup() {
@@ -484,6 +484,10 @@ export default defineComponent({
                         title={commitsError.value.title}
                         message={commitsError.value.description}
                       />
+                    ) : !selectedRef.value ? (
+                      // A tag-only repo (or an empty one) has no ref to walk: that is
+                      // the empty verdict, not a load that never comes.
+                      <p class="noa-muted">{t("project.code.commitsEmpty")}</p>
                     ) : commits.loading.value || !commitsMatchSelection.value ? (
                       // Loading, or holding an answer for ANOTHER repo/ref:
                       // the one on screen is not on the table yet, so say so
