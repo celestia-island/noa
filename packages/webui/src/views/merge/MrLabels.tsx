@@ -3,9 +3,8 @@
 //
 // The catalog (`labels.list`) is loaded ONLY when the editor opens, so the
 // Overview pays no catalog read while it sits there. The request's own labels
-// (`prs.labels.list`) are one read per DETAIL page: the merge-request LIST
-// deliberately shows no badges, because a per-row read would be N+1 and the
-// server has no bulk label method.
+// (`prs.labels.list`) are one read per DETAIL page; the merge-request LIST
+// paints its badges from ONE `prs.labels.bulk` read per page instead.
 //
 // Badges are the shared LabelBadge (colour and contrast rules in
 // components/labels), so the overview, the list column and the catalog page

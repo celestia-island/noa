@@ -119,6 +119,9 @@ describe("label catalog page", () => {
       const modal = wrapper.find(".hk-modal-content");
       expect(modal.exists()).toBe(true);
       expect(modal.text()).toContain("Delete label");
+      // Opening the confirm must NOT have deleted anything yet: the cascade
+      // fires only on the explicit confirm below.
+      expect(hub.count("labels.delete")).toBe(0);
       expect(modal.text()).toContain("bug");
       const confirm = wrapper
         .findAll(".hk-modal-footer button")

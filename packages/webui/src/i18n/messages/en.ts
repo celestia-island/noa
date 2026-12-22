@@ -246,6 +246,8 @@ const messages: Record<string, string> = {
   "noa::labels.col.actions": "Actions",
   "noa::labels.empty.title": "No labels yet",
   "noa::labels.empty.description": "Create a label below to organize merge requests.",
+
+ "noa::labels.empty.reader": "No labels exist yet; an operator can create the first one.",
   "noa::labels.delete": "Delete",
   "noa::labels.delete.title": "Delete label",
   "noa::labels.delete.confirm": "Delete label “{name}”? It will be removed from every merge request. This cannot be undone.",

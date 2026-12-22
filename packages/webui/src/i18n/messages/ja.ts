@@ -244,6 +244,8 @@ const messages: Record<string, string> = {
   "noa::labels.col.actions": "操作",
   "noa::labels.empty.title": "ラベルはまだありません",
   "noa::labels.empty.description": "下のフォームからラベルを作成してマージリクエストを整理できます。",
+
+ "noa::labels.empty.reader": "ラベルはまだありません。オペレーターが最初のものを作成できます。",
   "noa::labels.delete": "削除",
   "noa::labels.delete.title": "ラベルを削除",
   "noa::labels.delete.confirm": "ラベル「{name}」を削除しますか？すべてのマージリクエストから取り除かれ、元に戻せません。",

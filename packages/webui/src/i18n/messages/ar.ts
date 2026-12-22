@@ -244,6 +244,8 @@ const messages: Record<string, string> = {
   "noa::labels.col.actions": "الإجراءات",
   "noa::labels.empty.title": "لا توجد تسميات بعد",
   "noa::labels.empty.description": "أنشئ تسمية أدناه لتنظيم طلبات الدمج.",
+
+ "noa::labels.empty.reader": "لا توجد تسميات بعد؛ يمكن للمشغّل إنشاء أول تسمية.",
   "noa::labels.delete": "حذف",
   "noa::labels.delete.title": "حذف التسمية",
   "noa::labels.delete.confirm": "هل تريد حذف التسمية “{name}”؟ ستُزال من كل طلبات الدمج ولا يمكن التراجع عن ذلك.",

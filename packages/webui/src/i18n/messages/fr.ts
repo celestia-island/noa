@@ -244,6 +244,8 @@ const messages: Record<string, string> = {
   "noa::labels.col.actions": "Actions",
   "noa::labels.empty.title": "Aucune étiquette",
   "noa::labels.empty.description": "Créez une étiquette ci-dessous pour organiser les demandes de fusion.",
+
+ "noa::labels.empty.reader": "Aucune étiquette pour l'instant ; un opérateur peut créer la première.",
   "noa::labels.delete": "Supprimer",
   "noa::labels.delete.title": "Supprimer l’étiquette",
   "noa::labels.delete.confirm": "Supprimer l’étiquette « {name} » ? Elle sera retirée de toutes les demandes de fusion. Cette action est irréversible.",

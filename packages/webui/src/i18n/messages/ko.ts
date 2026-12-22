@@ -237,16 +237,18 @@ const messages: Record<string, string> = {
 
   // ── label catalog page (slice 4b) ──
   "noa::labels.title": "라벨",
-  "noa::labels.subtitle": "모든 머지 리퀵스트가 공유하는 라벨 카탈로그입니다.",
+  "noa::labels.subtitle": "모든 병합 요청가 공유하는 라벨 카탈로그입니다.",
   "noa::labels.col.color": "색상",
   "noa::labels.col.name": "라벨",
   "noa::labels.col.description": "설명",
   "noa::labels.col.actions": "작업",
   "noa::labels.empty.title": "아직 라벨이 없습니다",
-  "noa::labels.empty.description": "아래에서 라벨을 만들어 머지 리퀵스트를 정리하세요.",
+  "noa::labels.empty.description": "아래에서 라벨을 만들어 병합 요청를 정리하세요.",
+
+ "noa::labels.empty.reader": "아직 라벨이 없습니다. 운영자가 첫 라벨을 만들 수 있습니다.",
   "noa::labels.delete": "삭제",
   "noa::labels.delete.title": "라벨 삭제",
-  "noa::labels.delete.confirm": "라벨 “{name}”을(를) 삭제할까요? 모든 머지 리퀵스트에서 제거되며 되돌릴 수 없습니다.",
+  "noa::labels.delete.confirm": "라벨 “{name}”을(를) 삭제할까요? 모든 병합 요청에서 제거되며 되돌릴 수 없습니다.",
   "noa::labels.delete.deleting": "삭제 중…",
   "noa::labels.create.title": "라벨 만들기",
 

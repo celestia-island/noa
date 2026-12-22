@@ -244,6 +244,8 @@ const messages: Record<string, string> = {
   "noa::labels.col.actions": "Действия",
   "noa::labels.empty.title": "Меток пока нет",
   "noa::labels.empty.description": "Создайте метку ниже, чтобы упорядочить запросы на слияние.",
+
+ "noa::labels.empty.reader": "Меток пока нет; оператор может создать первую.",
   "noa::labels.delete": "Удалить",
   "noa::labels.delete.title": "Удалить метку",
   "noa::labels.delete.confirm": "Удалить метку «{name}»? Она будет убрана из всех запросов на слияние. Это действие необратимо.",

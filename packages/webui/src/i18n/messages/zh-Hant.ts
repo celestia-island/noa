@@ -244,6 +244,8 @@ const messages: Record<string, string> = {
   "noa::labels.col.actions": "操作",
   "noa::labels.empty.title": "還沒有標籤",
   "noa::labels.empty.description": "在下方新增一個標籤來整理合併請求。",
+
+ "noa::labels.empty.reader": "還沒有標籤；操作員可以建立第一個。",
   "noa::labels.delete": "刪除",
   "noa::labels.delete.title": "刪除標籤",
   "noa::labels.delete.confirm": "要刪除標籤「{name}」嗎？它會從每個合併請求上移除，且無法復原。",

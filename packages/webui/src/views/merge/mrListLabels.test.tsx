@@ -18,6 +18,7 @@ import MergeRequestsView from "./MergeRequestsView";
 // read leaves the list rendered with quiet empty cells, and a list reload
 // (state filter change) re-reads the labels for the new numbers.
 
+const UI: LabelRecord = { name: "ui", color: "#7c3aed" };
 const MR7 = {
   number: 7,
   repo: "demo",
@@ -31,6 +32,7 @@ const MR7 = {
   created_at: 1_700_000_000,
 };
 const MR8 = { ...MR7, number: 8, title: "Fix typo", state: "merged" };
+const MR3 = { ...MR7, number: 3, title: "Older fix", state: "open" };
 
 const BUG: LabelRecord = { name: "bug", color: "#dc2626", description: "Something is broken" };
 const DOCS: LabelRecord = { name: "docs", color: "#059669" };
@@ -119,28 +121,34 @@ describe("merge request list labels", () => {
   }
 
   it("paints the listed requests' badges from one bulk read with exactly their numbers", async () => {
+    // The list arrives OUT of order and carries a row the page filters out
+    // (`?state=open` drops the merged one): the bulk read must carry the
+    // DISPLAYED numbers, sorted ascending -- [7, 8], not the raw list.
     hub.respond = responder({
-      records: [MR7, MR8],
-      labels: { 7: [BUG, DOCS], 8: [] },
+      records: [MR8, MR7, MR3],
+      labels: { 3: [UI], 7: [BUG, DOCS], 8: [] },
     });
-    const { wrapper } = await mountList();
+    const { wrapper } = await mountList("/merge-requests?state=open");
     try {
       expect(wrapper.text()).toContain("Add feature");
-      expect(wrapper.text()).toContain("Fix typo");
-      // One bulk call for both rows, never a per-row read.
+      // One bulk call for the two DISPLAYED rows, ascending -- not the raw
+      // list order and not the filtered-out merged row.
       expect(hub.calls("prs.labels.bulk").map((call) => call.params)).toEqual([
-        { numbers: [7, 8] },
+        { numbers: [3, 7] },
       ]);
       expect(hub.count("prs.labels.list")).toBe(0);
-      expect(badgeTexts(wrapper)).toEqual(["bug", "docs"]);
+      // Rows render in list order (MR7 first, then MR3): each row's badges
+      // follow its own entry.
+      expect(badgeTexts(wrapper)).toEqual(["bug", "docs", "ui"]);
       const badge = wrapper.find(".noa-mr-labels .hk-badge");
       expect(badge.attributes("data-size")).toBe("sm");
       const style = badge.attributes("style") ?? "";
       expect(style).toContain("#dc2626");
       expect(style).toContain("#ffffff");
-      // Both rows own a Labels cell; the unlabelled row's is quiet/empty.
-      const cells = wrapper.findAll(".noa-mr-labels");
-      expect(cells).toHaveLength(2);
+      // Only the displayed (open) row owns a Labels cell; the merged one was
+      // filtered out of the list and never read.
+      expect(wrapper.findAll(".noa-mr-labels")).toHaveLength(2);
+      expect(wrapper.text()).not.toContain("Fix typo");
     } finally {
       wrapper.unmount();
     }

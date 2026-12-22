@@ -6984,6 +6984,19 @@ mod tests {
         );
         assert!(body.get("result").is_none(), "{body}");
 
+        // The cap counts the RAW input, before any dedupe: 201 numbers that
+        // collapse to one are still refused (the cap bounds the request the
+        // client sent, not what the server would keep).
+        let repeated = vec![7u64; MAX_BULK_LABEL_PRS + 1];
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.labels.bulk", json!({ "numbers": repeated })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+
         let at_cap: Vec<u64> = (1000..1000 + MAX_BULK_LABEL_PRS as u64).collect();
         let (_, body) = post(
             &app,

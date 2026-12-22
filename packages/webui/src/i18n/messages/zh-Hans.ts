@@ -244,6 +244,8 @@ const messages: Record<string, string> = {
   "noa::labels.col.actions": "操作",
   "noa::labels.empty.title": "还没有标签",
   "noa::labels.empty.description": "在下方新建一个标签来整理合并请求。",
+
+ "noa::labels.empty.reader": "还没有标签；操作员可以创建第一个。",
   "noa::labels.delete": "删除",
   "noa::labels.delete.title": "删除标签",
   "noa::labels.delete.confirm": "要删除标签“{name}”吗？它会被从每个合并请求上移除，且无法撤销。",

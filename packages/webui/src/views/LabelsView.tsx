@@ -65,7 +65,11 @@ export default defineComponent({
       { key: "color", title: t("labels.col.color"), width: "9rem", copyable: false },
       { key: "name", title: t("labels.col.name"), width: "12rem", copyable: false },
       { key: "description", title: t("labels.col.description"), minWidth: "12rem" },
-      { key: "actions", title: t("labels.col.actions"), width: "7rem", copyable: false },
+      // A reader deletes nothing, so the column of delete buttons is not
+      // there to be empty.
+      ...(readOnly.value
+        ? []
+        : [{ key: "actions", title: t("labels.col.actions"), width: "7rem", copyable: false }]),
     ]);
 
     // Delete flow: a row button opens a confirm modal naming the label;
@@ -169,7 +173,7 @@ export default defineComponent({
           error={catalog.error.value}
           empty={catalog.data.value !== null && catalog.data.value.length === 0}
           emptyTitle={t("labels.empty.title")}
-          emptyDescription={t("labels.empty.description")}
+          emptyDescription={t(readOnly.value ? "labels.empty.reader" : "labels.empty.description")}
           onRetry={() => void catalog.reload()}
         >
           {{

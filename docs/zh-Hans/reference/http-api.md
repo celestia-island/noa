@@ -258,7 +258,7 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   （目录里没有该名称 → 404；名称按大小写不敏感匹配）。
 - `prs.labels.list { number }`：返回 `{ labels: LabelRecord[] }`，按名称升序；目录行已不在的归属行被
   **跳过**，不凭空造记录。
-- `prs.labels.bulk { numbers: number[] }`（read）：合并请求列表页用的批量读。输入数字先**去重**，超过 200 个
+- `prs.labels.bulk { numbers: number[] }`（read）：合并请求列表页用的批量读。原始输入超过 200 个（去重**之前**计数）
   即 `-32602`（消息给出上限）；每个数字在 PR 存储里查一次，**不存在的号码被跳过**而不是整批失败；其余每个
   请求各一条，返回 `{ entries: [{ number, labels: LabelRecord[] }] }`，条目按 `number` 升序（没有标签的请求
   为 `labels: []`），每条 `labels` 按名称升序。
