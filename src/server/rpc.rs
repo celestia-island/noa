@@ -116,7 +116,6 @@ use plana_rpc_server::{
     AuthContext, BroadcastHub, DeferredOps, PendingOps, Principal, RpcRequestCtx, RpcServer,
     RpcServerConfig, WireMetrics,
 };
-use similar::DiffableStr;
 
 use super::{
     constant_time_eq, github_broker,
@@ -1207,11 +1206,14 @@ pub struct DiffHunk {
 ///
 /// `binary` and `truncated` each preclude hunks: a file that is not text
 /// (or a gitlink on either side) answers `binary: true` and no hunks; a
-/// file past [MAX_RPC_BLOB_BYTES] on either side, a side past
-/// [MAX_DIFF_FILE_INPUT_LINES], or a diff past [MAX_DIFF_FILE_HUNKS] /
-/// [MAX_DIFF_FILE_LINES], answers `truncated: true` and no hunks -- a cap
-/// is a verdict, never partial content. A file whose two sides are equal
-/// answers `hunks: []` with both flags false.
+/// file past [MAX_RPC_BLOB_BYTES] on either side, a line diff that does not
+/// finish within [DIFF_FILE_DEADLINE] (or that cannot take one of the
+/// process's [DIFF_FILE_SLOTS] lane permits within [DIFF_FILE_SLOT_WAIT]),
+/// or a diff past [MAX_DIFF_FILE_HUNKS] / [MAX_DIFF_FILE_LINES], answers
+/// `truncated: true` and no hunks -- a bound is a verdict, never partial
+/// content. There is no line-count bound: two equal sides (within the blob
+/// bound) answer `hunks: []` with both flags false however long they are,
+/// and a long file with one changed line is one small hunk.
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[ts(
     export,
@@ -1221,10 +1223,12 @@ pub struct DiffFileResult {
     /// The requested path.
     pub path: String,
     /// The file is not text (invalid UTF-8 or a NUL byte on either side), or
-    /// a gitlink on either side.
+    /// a gitlink on either side. Checked after the blob bound (a gitlink
+    /// past it is `truncated`) and before any text comparison.
     pub binary: bool,
-    /// The diff was refused as too large (see the type docs); no hunks come
-    /// with it.
+    /// The diff was refused -- the blob bound, a line diff that missed the
+    /// deadline or the lane, or an answer past the hunk / line caps (see the
+    /// type docs) -- never partially served; no hunks come with it.
     pub truncated: bool,
     /// The hunks, in file order.
     pub hunks: Vec<DiffHunk>,
@@ -1505,7 +1509,10 @@ async fn snapshot_get(state: &AppState, params: SnapshotGetParams) -> Result<Val
 /// `tree.list`: one level of the tree named by `hash`, optionally after
 /// walking `path` segment by segment. Every segment must resolve to a
 /// `Tree` entry; a missing segment (or a file-like entry where the path
-/// expects a directory) is a typed 404, never a partial listing.
+/// expects a directory) is a typed 404, never a partial listing. Empty
+/// segments are skipped (`/src` and `src` name the same directory), the
+/// walker's long-standing leniency; the `diff.file`-only refusal of such a
+/// path is that method's own precondition, not this one's.
 async fn tree_list(state: &AppState, params: TreeListParams) -> Result<Value, JsonRpcError> {
     let store = state
         .object_store()
@@ -1567,21 +1574,21 @@ impl DirectoryWalk {
 
 /// Walk the directory `path` names under the tree `root`, segment by
 /// segment: the ONE walker behind `tree.list` (which lists what it finds)
-/// and `diff.file` (which looks a file's last segment up in it). Every
-/// segment must resolve to a `Tree` entry; a path that is not a path from
-/// the root, a missing segment, or a file-like entry where the path expects
-/// a directory, ends the walk as [DirectoryWalk::NoEntry] and a dangling
-/// tree as [DirectoryWalk::Dangling] -- never a partial walk. `context`
-/// names the method in the log line an internal failure writes.
+/// and `diff.file` (which looks a file's last segment up in it). Segments
+/// are read leniently -- an empty segment is skipped, so `/x` resolves
+/// like `x` (the pre-delta `tree.list` contract, kept) -- and `diff.file`
+/// refuses such a path itself before walking it. Every non-empty segment
+/// must resolve to a `Tree` entry; a missing segment, or a file-like entry
+/// where the path expects a directory, ends the walk as
+/// [DirectoryWalk::NoEntry] and a dangling tree as
+/// [DirectoryWalk::Dangling] -- never a partial walk. `context` names the
+/// method in the log line an internal failure writes.
 async fn directory_entries<O: ObjectStore>(
     store: &O,
     root: &str,
     path: &str,
     context: &str,
 ) -> Result<DirectoryWalk, JsonRpcError> {
-    if let Some(reason) = malformed_path(path) {
-        return Ok(DirectoryWalk::NoEntry(reason));
-    }
     let mut entries = match store.get_tree(&TreeId(root.to_owned())).await {
         Ok(tree) => tree.0,
         Err(error) if is_object_not_found(&error) => {
@@ -1617,7 +1624,9 @@ async fn directory_entries<O: ObjectStore>(
             Ok(tree) => tree.0,
             Err(error) if is_object_not_found(&error) => {
                 return Ok(DirectoryWalk::Dangling(format!(
-                    "tree '{tree_id}' referenced by path '{prefix}' not found"
+                    "tree '{}' referenced by path '{}' not found",
+                    echo_path(&tree_id),
+                    echo_path(&prefix)
                 )));
             }
             Err(error) => return Err(internal_error(&format!("{context} nested tree"), error)),
@@ -1630,7 +1639,8 @@ async fn directory_entries<O: ObjectStore>(
 const MAX_ECHOED_PATH_CHARS: usize = 256;
 
 /// A path as a 404 message names it: at most [MAX_ECHOED_PATH_CHARS]
-/// characters, so an oversized request never echoes its megabyte back.
+/// characters plus an ellipsis when it was cut, so an oversized request
+/// never echoes its megabyte back.
 fn echo_path(path: &str) -> String {
     let mut chars = path.chars();
     let head: String = chars.by_ref().take(MAX_ECHOED_PATH_CHARS).collect();
@@ -1641,11 +1651,12 @@ fn echo_path(path: &str) -> String {
     }
 }
 
-/// Why a path cannot name anything in a tree: it starts with `/` or holds
-/// an empty segment (`//`). The segments would otherwise be read
-/// leniently (an empty one is skipped, so `/mod.txt` resolves to the
-/// root's `mod.txt`); the contract is a path from the tree root, so the
-/// answer is the typed 404, never a root fallback.
+/// The `diff.file` precondition: why a path is not a tree path -- it starts
+/// with `/` or holds an empty segment (`//`). The shared walker reads such
+/// a path leniently (an empty segment is skipped, so `/mod.txt` resolves
+/// to the root's `mod.txt`), which is `tree.list`'s kept contract; a diff
+/// names ONE file, and there the answer is the typed 404, never a root
+/// fallback.
 fn malformed_path(path: &str) -> Option<String> {
     (path.starts_with('/') || path.contains("//")).then(|| {
         format!(
@@ -1881,19 +1892,32 @@ pub const MAX_DIFF_FILE_HUNKS: usize = 400;
 /// `truncated: true` with no hunks.
 pub const MAX_DIFF_FILE_LINES: usize = 20_000;
 
-/// The most lines a side may have to be diffed at all. Myers' algorithm is
+/// The longest a `diff.file` line diff may run. Myers' algorithm is
 /// quadratic in the number of lines when the two sides share few of them (a
-/// regenerated or minified file), so a side past this bound is refused
-/// before any diffing, whatever the change: `truncated: true`, no hunks.
-pub const MAX_DIFF_FILE_INPUT_LINES: usize = 50_000;
-
-/// The longest a `diff.file` line diff may run before `similar` gives up
-/// on the optimal edit script and falls back to a coarse replacement: a
-/// result that then overflows [MAX_DIFF_FILE_HUNKS] / [MAX_DIFF_FILE_LINES]
-/// is refused whole by the caps, a smaller one is served as a coarser but
-/// complete diff. With the pre-check above this is the second line that
-/// keeps a read from pinning a worker on two files that share few lines.
+/// regenerated or minified file), so the diff is given this budget on the
+/// blocking pool; a diff that is not done when the deadline passes answers
+/// `truncated: true` with NO hunks -- the coarse replacement `similar`
+/// falls back to on timeout is not a completed line diff, and serving it
+/// would let the same pair diff differently under load. The budget, not a
+/// line count, is what bounds the work: a long file that shares most lines
+/// is a cheap diff and stays diffable.
 pub const DIFF_FILE_DEADLINE: Duration = Duration::from_millis(500);
+
+/// The line-diff lane: the most `diff.file` line diffs one server process
+/// runs at once. Each may burn [DIFF_FILE_DEADLINE] on the blocking pool,
+/// which every redb read shares; without a lane, an authenticated reader
+/// with many connections could still hold one core per connection. The
+/// server owns ONE [crate::server::AppState], so this pool is process-wide
+/// in production (tests build their own, which keeps them isolated).
+pub const DIFF_FILE_SLOTS: usize = 4;
+
+/// How long a `diff.file` call waits for one of the [DIFF_FILE_SLOTS]
+/// slots before answering. A full lane answers the EXISTING `truncated`
+/// verdict (no hunks) rather than a new `SERVICE_BUSY` error class: the
+/// console already degrades to its "too large" copy, so the UI stays quiet
+/// and no retry storm starts on a busy server. The wait is long enough that
+/// a slow diff ahead of a caller does not normally consume it.
+pub const DIFF_FILE_SLOT_WAIT: Duration = Duration::from_secs(2);
 
 /// One side of a `diff.file` read.
 enum SideBlob {
@@ -1923,7 +1947,8 @@ impl SideBlob {
 
 /// Split a tree path into its parent directory and its last segment; a
 /// bare name has the root (`""`) as its parent. A path with a leading or
-/// empty segment never reaches a lookup: the walker refuses it first.
+/// empty segment never reaches a `diff.file` lookup: that method refuses it
+/// first (the shared walker itself is lenient).
 fn split_path(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
 }
@@ -1983,35 +2008,43 @@ fn range_start(range: &std::ops::Range<usize>) -> usize {
     }
 }
 
-/// The lines `similar` tokenizes a text into (`\n`, `\r\n` or a lone
-/// `\r` each end a line; a final unterminated line is one too).
-fn line_count(text: &str) -> usize {
-    text.tokenize_lines().len()
-}
-
-/// The unified hunks between two texts, and whether a cap refused the diff.
-/// The texts are diffed line by line with `similar` (the same line
+/// The unified hunks between two texts, and whether a bound refused the
+/// diff. The texts are diffed line by line with `similar` (the same line
 /// tokenization the three-way merge uses) and grouped with
 /// [DIFF_FILE_CONTEXT_LINES] of context on each side -- the library's own
 /// unified-diff grouping -- so every hunk carries a `@@`-style header plus
 /// its lines in file order, terminators dropped.
 ///
-/// Three bounds, in the order they bite: a side with more than
-/// [MAX_DIFF_FILE_INPUT_LINES] lines is not diffed at all; the diff itself
-/// runs under [DIFF_FILE_DEADLINE], past which `similar` falls back to a
-/// coarse replacement instead of the quadratic search for an optimal edit
-/// script; and an answer that would pass [MAX_DIFF_FILE_HUNKS] or
-/// [MAX_DIFF_FILE_LINES] is refused as a verdict -- no hunks at all, not the
-/// ones that fit -- which is what the second element says.
+/// Two bounds, in the order they bite: the diff itself runs under
+/// [DIFF_FILE_DEADLINE] (see [line_hunks_with_deadline]), and an answer that
+/// would pass [MAX_DIFF_FILE_HUNKS] or [MAX_DIFF_FILE_LINES] is refused as a
+/// verdict -- no hunks at all, not the ones that fit -- which is what the
+/// second element says. The line COUNT is not a bound: a long file that
+/// shares most lines is a cheap diff, so it stays diffable.
 fn line_hunks(old_text: &str, new_text: &str) -> (Vec<DiffHunk>, bool) {
-    if line_count(old_text) > MAX_DIFF_FILE_INPUT_LINES
-        || line_count(new_text) > MAX_DIFF_FILE_INPUT_LINES
-    {
+    line_hunks_with_deadline(old_text, new_text, Instant::now() + DIFF_FILE_DEADLINE)
+}
+
+/// [line_hunks] with the deadline explicit, so a test can hand it one that
+/// has already passed and prove the verdict without waiting out the clock.
+///
+/// The deadline is checked on the clock immediately after `similar`
+/// returns: `similar` has no public "I timed out" flag, but it checks the
+/// same `Instant` the same way (`deadline_exceeded` is `now > deadline`),
+/// so its fallback always lands past the deadline this check sees. A diff
+/// that made it is then grouped under the content caps; a diff that did not
+/// is the verdict, never the coarse replacement.
+fn line_hunks_with_deadline(
+    old_text: &str,
+    new_text: &str,
+    deadline: Instant,
+) -> (Vec<DiffHunk>, bool) {
+    let diff = similar::TextDiff::configure()
+        .deadline(deadline)
+        .diff_lines(old_text, new_text);
+    if Instant::now() > deadline {
         return (Vec::new(), true);
     }
-    let diff = similar::TextDiff::configure()
-        .deadline(Instant::now() + DIFF_FILE_DEADLINE)
-        .diff_lines(old_text, new_text);
     let mut hunks = Vec::new();
     let mut lines_so_far = 0usize;
     for group in diff.grouped_ops(DIFF_FILE_CONTEXT_LINES) {
@@ -2095,7 +2128,8 @@ fn diff_file_result(path: &str, old: &[u8], new: &[u8]) -> DiffFileResult {
 /// a non-text file (or a gitlink) is `binary`; an oversize blob or an
 /// oversize diff is `truncated` -- partial content is never diffed. The
 /// diff itself is synchronous CPU that runs to its deadline whatever the
-/// runtime does, so it runs on the blocking pool, never on an async worker.
+/// runtime does, so it runs on the blocking pool, never on an async worker,
+/// behind the process-wide [DIFF_FILE_SLOTS] lane.
 async fn diff_file(state: &AppState, params: DiffFileParams) -> Result<Value, JsonRpcError> {
     let snapshot_store = state
         .snapshot_store()
@@ -2138,11 +2172,42 @@ async fn diff_file(state: &AppState, params: DiffFileParams) -> Result<Value, Js
             binary_diff(&path)
         } else {
             let (old, new) = (base_blob.bytes_or_empty(), head_blob.bytes_or_empty());
-            tokio::task::spawn_blocking(move || diff_file_result(&path, &old, &new))
-                .await
-                .map_err(|error| internal_error("diff.file line diff", error))?
+            line_diff(&state.diff_file_slots, DIFF_FILE_SLOT_WAIT, path, old, new).await?
         };
     wire_result(&result, "diff.file")
+}
+
+/// Take one line-diff slot within `wait`; `None` means the lane stayed full
+/// for the whole wait. An `acquire` error means the semaphore was CLOSED --
+/// this process never closes it, so treat it as a full lane rather than
+/// inventing a new failure for a call that can answer its verdict.
+async fn diff_lane_slot(
+    slots: &tokio::sync::Semaphore,
+    wait: Duration,
+) -> Option<tokio::sync::SemaphorePermit<'_>> {
+    match tokio::time::timeout(wait, slots.acquire()).await {
+        Ok(Ok(permit)) => Some(permit),
+        Ok(Err(_)) | Err(_) => None,
+    }
+}
+
+/// Run one line diff on the blocking pool, holding a lane permit for the
+/// whole CPU burst. A call that cannot take a slot within `wait` answers
+/// the `truncated` verdict (no hunks) -- the same verdict as an oversize
+/// diff, so the console degrades quietly (see [DIFF_FILE_SLOT_WAIT]).
+async fn line_diff(
+    slots: &tokio::sync::Semaphore,
+    wait: Duration,
+    path: String,
+    old: Vec<u8>,
+    new: Vec<u8>,
+) -> Result<DiffFileResult, JsonRpcError> {
+    let Some(_slot) = diff_lane_slot(slots, wait).await else {
+        return Ok(truncated_diff(&path));
+    };
+    tokio::task::spawn_blocking(move || diff_file_result(&path, &old, &new))
+        .await
+        .map_err(|error| internal_error("diff.file line diff", error))
 }
 
 // --- review: comments and verdicts -----------------------------------------
@@ -2770,6 +2835,9 @@ mod tests {
 
     /// `tree.list` lists one sorted level, walks `path` segment by segment,
     /// and 404s on a missing segment or a file in the middle of the path.
+    /// Empty segments stay LENIENT (the pre-delta contract): `/src` and
+    /// `src//` name `src`, and `//` names the root -- the `diff.file`
+    /// refusal of such a path is that lane's own rule, never this one's.
     #[tokio::test]
     async fn tree_list_lists_one_level_sorted_and_404s_on_bad_paths() {
         let (_tmp, app, _reader, state) = fixture().await;
@@ -2819,6 +2887,25 @@ mod tests {
         assert_eq!(nested.len(), 1);
         assert_eq!(nested[0]["name"], "inner.txt");
         assert_eq!(nested[0]["path"], "src/inner.txt");
+
+        // Leading / doubled slashes are skipped, not refused: the walker's
+        // long-standing leniency, kept for `tree.list`.
+        for (path, expected) in [
+            ("/src", "src"),
+            ("//src", "src"),
+            ("src//", "src"),
+            ("//", ""),
+        ] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call("tree.list", json!({ "hash": root.clone(), "path": path })),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            assert_eq!(body["result"]["path"], expected, "{path}: {body}");
+        }
 
         // A file where the path expects a directory is a 404, never an
         // empty listing.
@@ -3537,7 +3624,8 @@ mod tests {
     /// on both sides -- and an unknown snapshot is named like `diff.pr`
     /// names it. A path with a leading or empty segment is the 404 too
     /// (never a lenient read of the root's file), and a 1 MiB path does
-    /// not come back: the 404 echoes 256 characters of it.
+    /// not come back: the 404 echoes at most 256 characters of it, plus a
+    /// trailing ellipsis.
     #[tokio::test]
     async fn diff_file_404s_when_neither_side_has_the_file() {
         let (_tmp, app, _reader, state) = fixture().await;
@@ -3624,16 +3712,16 @@ mod tests {
 
     /// Two texts that share almost no lines -- a regenerated or minified
     /// file -- answer in bounded time with the verdict, never a partial
-    /// diff: the line diff runs under its deadline (50 000 distinct lines
-    /// per side; a 1 MiB pair would trip the line pre-check first), past
-    /// which `similar` falls back to a coarse replacement that the line cap
-    /// then refuses whole. The optimal edit script at this size takes tens
-    /// of seconds in a debug build, so answering well under that bound is
-    /// what shows the deadline is what stopped it.
+    /// diff: 50 000 distinct lines per side run under the 500 ms deadline,
+    /// and the coarse replacement `similar` falls back to on timeout is
+    /// itself refused whole by the line cap. The optimal edit script at this
+    /// size takes tens of seconds in a debug build, so answering in about
+    /// the deadline plus scheduling (well under 2 s) is what shows the
+    /// deadline is what stopped it.
     #[tokio::test]
     async fn diff_file_answers_a_whole_file_rewrite_in_bounded_time() {
         let (_tmp, app, _reader, state) = fixture().await;
-        let lines = MAX_DIFF_FILE_INPUT_LINES;
+        let lines = 50_000;
         let old_text = (0..lines).map(|n| format!("old-{n}\n")).collect::<String>();
         let new_text = (0..lines).map(|n| format!("new-{n}\n")).collect::<String>();
         assert!(old_text.len() < MAX_RPC_BLOB_BYTES && new_text.len() < MAX_RPC_BLOB_BYTES);
@@ -3652,8 +3740,72 @@ mod tests {
         assert_eq!(result["truncated"], true, "{body}");
         assert_eq!(result["hunks"].as_array().unwrap().len(), 0, "{body}");
         assert!(
-            elapsed < Duration::from_secs(10),
+            elapsed < Duration::from_secs(2),
             "the line diff must stop at its deadline, took {elapsed:?}"
+        );
+    }
+
+    /// A line count is not a bound: a 60 000-line, 120 KB file with ONE
+    /// changed line answers that one small hunk -- the cheap case the
+    /// deadline-only bound protects -- and two equal sides, however long,
+    /// answer `hunks: []` with both flags false.
+    #[tokio::test]
+    async fn diff_file_diffs_a_long_file_with_one_change_and_equal_sides_stay_empty() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let lines = 60_000;
+        let old_text = "x\n".repeat(lines);
+        let mut new_text = old_text.clone();
+        // Change line 30 001 (each line is the two bytes `x\n`).
+        new_text.replace_range(60_000..60_002, "y\n");
+        assert_eq!(old_text.len(), 120_000);
+        assert_eq!(new_text.len(), 120_000);
+        let old = put_blob(&state, old_text.clone().into_bytes()).await;
+        let new = put_blob(&state, new_text.into_bytes()).await;
+        let base_tree = put_tree(&state, vec![blob_entry("long.txt", &old)]).await;
+        let head_tree = put_tree(&state, vec![blob_entry("long.txt", &new)]).await;
+        let base = put_snapshot(&state, &base_tree, "master", 1000).await;
+        let head = put_snapshot(&state, &head_tree, "feat", 2000).await;
+
+        let body = diff_file_call(&app, TOKEN, &base, &head, "long.txt").await;
+        let result = &body["result"];
+        assert_eq!(result["binary"], false, "{body}");
+        assert_eq!(result["truncated"], false, "{body}");
+        let hunks = result["hunks"].as_array().unwrap();
+        assert_eq!(hunks.len(), 1, "{body}");
+        assert_eq!(
+            result["hunks"][0]["old_start"].as_u64(),
+            Some(29_998),
+            "the hunk's first context line is 3 above the change: {body}"
+        );
+        let kinds: Vec<&str> = hunks[0]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "context", "context", "context", "deletion", "addition", "context", "context",
+                "context"
+            ],
+            "{body}"
+        );
+        assert_eq!(hunks[0]["lines"][3]["text"], "x", "{body}");
+        assert_eq!(hunks[0]["lines"][4]["text"], "y", "{body}");
+
+        // The SAME blob on both sides: equal, whatever the line count.
+        let equal_base_tree = put_tree(&state, vec![blob_entry("same-long.txt", &old)]).await;
+        let equal_head_tree = put_tree(&state, vec![blob_entry("same-long.txt", &old)]).await;
+        let equal_base = put_snapshot(&state, &equal_base_tree, "master", 3000).await;
+        let equal_head = put_snapshot(&state, &equal_head_tree, "feat", 4000).await;
+        let body = diff_file_call(&app, TOKEN, &equal_base, &equal_head, "same-long.txt").await;
+        assert_eq!(body["result"]["binary"], false, "{body}");
+        assert_eq!(body["result"]["truncated"], false, "{body}");
+        assert_eq!(
+            body["result"]["hunks"].as_array().unwrap().len(),
+            0,
+            "{body}"
         );
     }
 
@@ -3756,6 +3908,32 @@ mod tests {
                 "{label}: {body}"
             );
         }
+
+        // The dangling-nested message echoes the walked PREFIX, and that is
+        // caller-derived: a directory name past the cap must come back
+        // capped (256 chars plus an ellipsis), never in full.
+        let long_dir = format!("d{}", "p".repeat(MAX_ECHOED_PATH_CHARS * 4));
+        let long_base_tree = put_tree(
+            &state,
+            vec![
+                blob_entry("mod.txt", &old),
+                tree_entry(&long_dir, "noa_tree_ghost"),
+            ],
+        )
+        .await;
+        let long_base = put_snapshot(&state, &long_base_tree, "master", 5000).await;
+        let long_path = format!("{long_dir}/nested.txt");
+        let body = diff_file_call(&app, TOKEN, &long_base, &head, &long_path).await;
+        assert_eq!(
+            body["error"]["data"]["http_status"], 404,
+            "dangling long prefix: {body}"
+        );
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(&format!("d{}…", "p".repeat(MAX_ECHOED_PATH_CHARS - 1))),
+            "the prefix must be echoed capped: {message}"
+        );
+        assert!(message.chars().count() < 512, "{message}");
     }
 
     /// A reader may read a diff: the guard passes it, so the answer is the
@@ -3824,19 +4002,15 @@ mod tests {
         assert!(hunks.is_empty());
         assert!(truncated);
 
-        // One 15 000-line replacement is one hunk of 30 000 lines.
-        let old = "a\n".repeat(15_000);
-        let new = "b\n".repeat(15_000);
-        let (hunks, truncated) = line_hunks(&old, &new);
-        assert!(hunks.is_empty());
-        assert!(truncated);
-
-        // Exactly at the line budget fits (10 000 deletions + 10 000
-        // additions = 20 000 lines), one over does not.
-        let (hunks, truncated) = line_hunks(&"a\n".repeat(10_000), &"b\n".repeat(10_000));
+        // Exactly at the line budget fits (20 000 insertions = 20 000 lines),
+        // one over does not. Insert-all is a cheap O(lines) answer -- no
+        // Myers search, no deadline in play -- so this boundary measures the
+        // cap itself rather than a timeout's coarse output.
+        let (hunks, truncated) = line_hunks("", &"x\n".repeat(MAX_DIFF_FILE_LINES));
         assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].lines.len(), MAX_DIFF_FILE_LINES);
         assert!(!truncated);
-        let (hunks, truncated) = line_hunks(&"a\n".repeat(10_001), &"b\n".repeat(10_000));
+        let (hunks, truncated) = line_hunks("", &"x\n".repeat(MAX_DIFF_FILE_LINES + 1));
         assert!(hunks.is_empty());
         assert!(truncated);
 
@@ -3884,17 +4058,18 @@ mod tests {
         assert!(!truncated);
     }
 
-    /// A side past [MAX_DIFF_FILE_INPUT_LINES] is refused before any
-    /// diffing, whatever the change: the pair shares all but one line, and
-    /// the answer is still the verdict -- in well under the deadline, which
-    /// is what says no diff ran. A side at the bound is diffed as usual.
+    /// The line count is not a bound: a 60 000-line side with one changed
+    /// line is one small hunk (the deadline, not the line count, bounds the
+    /// work), and two equal long sides are empty and NOT truncated.
     #[test]
-    fn line_hunks_refuses_a_side_with_too_many_lines_before_diffing() {
-        let at_bound = "a\n".repeat(MAX_DIFF_FILE_INPUT_LINES - 1);
-        let (hunks, truncated) =
-            line_hunks(&format!("{at_bound}old\n"), &format!("{at_bound}new\n"));
+    fn line_hunks_answers_a_long_file_and_equal_sides_without_a_line_cap() {
+        let text = "x\n".repeat(60_000);
+        let mut changed = text.clone();
+        changed.replace_range(60_000..60_002, "y\n");
+        let (hunks, truncated) = line_hunks(&text, &changed);
         assert!(!truncated);
         assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].old_start, 29_998);
         assert_eq!(
             hunks[0]
                 .lines
@@ -3902,35 +4077,81 @@ mod tests {
                 .map(|line| (line.kind, line.text.as_str()))
                 .collect::<Vec<_>>(),
             [
-                (DiffLineKind::Context, "a"),
-                (DiffLineKind::Context, "a"),
-                (DiffLineKind::Context, "a"),
-                (DiffLineKind::Deletion, "old"),
-                (DiffLineKind::Addition, "new"),
+                (DiffLineKind::Context, "x"),
+                (DiffLineKind::Context, "x"),
+                (DiffLineKind::Context, "x"),
+                (DiffLineKind::Deletion, "x"),
+                (DiffLineKind::Addition, "y"),
+                (DiffLineKind::Context, "x"),
+                (DiffLineKind::Context, "x"),
+                (DiffLineKind::Context, "x"),
             ]
         );
 
-        let over = "a\n".repeat(MAX_DIFF_FILE_INPUT_LINES);
+        let (hunks, truncated) = line_hunks(&text, &text);
+        assert!(hunks.is_empty());
+        assert!(!truncated, "two equal sides never truncate on line count");
+    }
+
+    /// A line diff that does not finish before its deadline is the verdict,
+    /// never the coarse replacement `similar` falls back to: an already
+    /// expired deadline answers no hunks even for a rewrite whose coarse
+    /// form (2 000 deletions + 2 000 additions, one hunk) would FIT both
+    /// caps -- so only the deadline check can be what refused it.
+    #[test]
+    fn line_hunks_reports_a_missed_deadline_as_the_verdict() {
+        let old = "a\n".repeat(2_000);
+        let new = "b\n".repeat(2_000);
         let started = Instant::now();
-        let (hunks, truncated) = line_hunks(&format!("{over}old\n"), &format!("{over}new\n"));
-        let elapsed = started.elapsed();
+        let (hunks, truncated) =
+            line_hunks_with_deadline(&old, &new, Instant::now() - Duration::from_secs(1));
         assert!(hunks.is_empty());
         assert!(truncated);
         assert!(
-            elapsed < DIFF_FILE_DEADLINE,
-            "an oversize side must be refused without diffing, took {elapsed:?}"
+            started.elapsed() < Duration::from_secs(1),
+            "an expired deadline must not wait it out, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A full lane is a verdict, not a hang and not a panic: with no permit
+    /// available for the whole wait, the call still answers `truncated`
+    /// with no hunks -- the same answer an oversize diff gives, so the
+    /// console degrades quietly.
+    #[tokio::test]
+    async fn line_diff_answers_the_verdict_when_the_lane_stays_full() {
+        let slots = tokio::sync::Semaphore::new(0);
+        let started = Instant::now();
+        let result = line_diff(
+            &slots,
+            Duration::from_millis(20),
+            "src/a.txt".to_owned(),
+            b"one\n".to_vec(),
+            b"two\n".to_vec(),
+        )
+        .await
+        .expect("a full lane is not an error");
+        assert!(result.truncated);
+        assert!(!result.binary);
+        assert!(result.hunks.is_empty());
+        assert!(
+            started.elapsed() < DIFF_FILE_SLOT_WAIT,
+            "the wait is bounded by the given timeout, took {:?}",
+            started.elapsed()
         );
     }
 
     /// A 404 echoes at most [MAX_ECHOED_PATH_CHARS] characters of a path,
-    /// cut on a character boundary.
+    /// cut on a character boundary, plus an ellipsis when it was cut.
     #[test]
-    fn echo_path_caps_a_path_at_256_characters() {
+    fn echo_path_caps_a_path_at_256_characters_plus_an_ellipsis() {
         assert_eq!(echo_path("src/a.ts"), "src/a.ts");
         let exact: String = "é".repeat(MAX_ECHOED_PATH_CHARS);
         assert_eq!(echo_path(&exact), exact);
         let over = format!("{exact}x");
-        assert_eq!(echo_path(&over), format!("{exact}…"));
+        let echoed = echo_path(&over);
+        assert_eq!(echoed, format!("{exact}…"));
+        assert_eq!(echoed.chars().count(), MAX_ECHOED_PATH_CHARS + 1);
     }
 
     #[test]

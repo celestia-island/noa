@@ -15,15 +15,19 @@
 // open one is `?file=`, so a link lands on the change it names. A deleted
 // path expands into the server's deletion hunks (all deletions, because the
 // head has no such file) -- what was removed, inline, not a verdict about
-// it. An ADDED file expands the same way (its whole body reads as additions)
-// AND keeps the viewer affordance, since the head file whole is what a
-// reader of a new file wants; a BINARY file keeps it too, because the
-// panel's copy points at the HEAD snapshot. The diff's `source` is shown
-// beside the file count: a merged request compares its merge snapshot
-// against its first parent, and a view that hid that would be claiming a
-// pair it did not use. When the compared pair itself changes under an open
-// panel (a merge, a re-read), the panel re-reads its hunks: a panel showing
-// the old pair under a summary naming the new one is a lie.
+// it, and never offers the HEAD-file viewer: HEAD has no such file. An ADDED
+// file expands the same way (its whole body reads as additions) AND keeps
+// the viewer affordance, since the head file whole is what a reader of a new
+// file wants. A MODIFIED file offers it only once its own panel answered
+// WITHOUT `binary`: that answer is either real binary content or a gitlink
+// pair (a commit id, not file contents), and the viewer -- which renders
+// text -- could show neither. A gitlink pair's panel copy names it. The
+// diff's `source` is shown beside the file count: a merged request compares
+// its merge snapshot against its first parent, and a view that hid that
+// would be claiming a pair it did not use. When the compared pair itself
+// changes under an open panel (a merge, a re-read), the panel re-reads its
+// hunks: a panel showing the old pair under a summary naming the new one is
+// a lie.
 
 import { computed, defineComponent, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
@@ -88,7 +92,7 @@ type PanelState =
   | { kind: "loading" }
   | { kind: "error"; error: GatewayError }
   | { kind: "deleted" }
-  | { kind: "ready"; result: DiffFileResult };
+  | { kind: "ready"; result: DiffFileResult; headKind: string | null };
 
 /** The directory a full tree path lives in; "" is the root (the server
  *  reads an absent path as the root). */
@@ -162,6 +166,25 @@ export const MrChanges = defineComponent({
      *  lands. */
     let panelSeq = 0;
 
+    /** The kind of `path`'s entry in the HEAD tree, or null when it cannot be
+     *  read. Only a diagnostic for the panel's copy -- a gitlink pair is what
+     *  "submodule pointer" names -- so a failed lookup never fails the diff
+     *  read and falls back to the generic binary copy. */
+    async function readHeadKind(path: string): Promise<string | null> {
+      const head = diff.data.value?.head;
+      if (!head) return null;
+      try {
+        const snapshot = await gateway.getSnapshot({ id: head });
+        const tree = await gateway.listTree({
+          hash: snapshot.tree_hash,
+          path: directoryOf(path),
+        });
+        return tree.entries.find((entry) => entry.path === path)?.kind ?? null;
+      } catch {
+        return null;
+      }
+    }
+
     /** Open (or close) the panel for a path the list names: load its hunks
      *  for the pair `diff.pr` named -- a deleted path included, whose answer
      *  is all deletions. A path this list does not name has no diff, and a
@@ -184,8 +207,13 @@ export const MrChanges = defineComponent({
           throw new GatewayError("the diff reported no snapshot pair", "notFound", 404);
         }
         const result = await gateway.diffFile({ base, head, path });
+        // `binary` does not say WHY: real binary content and a gitlink pair
+        // (whose id is a commit, not file contents) answer the same. The
+        // HEAD entry's type is the discriminator the copy needs.
+        const headKind =
+          result.binary && file.kind !== "deleted" ? await readHeadKind(file.path) : null;
         if (seq !== panelSeq) return;
-        panel.value = { kind: "ready", result };
+        panel.value = { kind: "ready", result, headKind };
       } catch (error) {
         if (seq !== panelSeq) return;
         panel.value = { kind: "error", error: toGatewayError(error) };
@@ -289,7 +317,11 @@ export const MrChanges = defineComponent({
           return <p class="noa-muted">{t("files.removed")}</p>;
         case "ready": {
           const result = state.result;
-          if (result.binary) return <p class="noa-muted">{t("mr.changes.diff.binary")}</p>;
+          if (result.binary) {
+            const copy =
+              state.headKind === "gitlink" ? "mr.changes.diff.gitlink" : "mr.changes.diff.binary";
+            return <p class="noa-muted">{t(copy)}</p>;
+          }
           if (result.truncated) return <p class="noa-muted">{t("mr.changes.diff.tooLarge")}</p>;
           if (result.hunks.length === 0) {
             return <p class="noa-muted">{t("mr.changes.diff.unchanged")}</p>;
@@ -299,20 +331,23 @@ export const MrChanges = defineComponent({
       }
     }
 
-    /** Whether a row offers the HEAD-file viewer. An ADDED file's whole body
-     *  is new, and a BINARY file's panel copy points at the HEAD snapshot --
-     *  the two cases where the head file whole is what the reader wants. */
+    /** Whether a row offers the HEAD-file viewer: only when the HEAD side is a
+     *  regular file the viewer can show. An ADDED row's whole body is new, so
+     *  it offers it; a MODIFIED row offers it only once its panel answered
+     *  WITHOUT `binary` (real binary content and a gitlink pair are both not
+     *  text, so the door would always fail); a DELETED row never does --
+     *  HEAD has no such file. */
     function offersHeadFile(file: ChangesRow): boolean {
-      if (file.kind === "added") return true;
+      if (file.kind === "deleted") return false;
+      const open = openPath.value === file.path;
       const state = panel.value;
-      return (
-        openPath.value === file.path &&
-        state.kind === "ready" &&
-        state.result.binary
-      );
+      if (open && state.kind === "ready" && state.result.binary) return false;
+      if (file.kind === "added") return true;
+      return open && state.kind === "ready";
     }
 
-    // ── the file viewer (an ADDED row keeps it, and a BINARY one) ──────
+    // ── the file viewer (an ADDED row keeps it; a MODIFIED row once its
+    //    panel answered with text) ──────────────────────────────────────
     const viewerOpen = ref(false);
     const viewerPath = ref("");
     const viewerState = ref<FileViewerState>({ kind: "loading" });
@@ -338,6 +373,15 @@ export const MrChanges = defineComponent({
         const entry = tree.entries.find((candidate) => candidate.path === file.path);
         if (!entry) {
           throw new GatewayError("the changed path is absent from the head tree", "notFound", 404);
+        }
+        if (entry.kind === "gitlink") {
+          // A submodule's entry id is a commit, not a blob, so `blob.get`
+          // could only answer 404. offersHeadFile does not offer the door for
+          // such a row; this guard keeps a stale in-flight click from
+          // turning into an error page.
+          if (seq !== viewerSeq) return;
+          viewerState.value = { kind: "unavailable" };
+          return;
         }
         const blob = await gateway.getBlob({ hash: entry.id });
         if (seq !== viewerSeq) return;

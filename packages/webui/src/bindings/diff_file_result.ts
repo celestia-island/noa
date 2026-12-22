@@ -7,11 +7,14 @@ import type { DiffHunk } from "./diff_hunk";
  *
  * `binary` and `truncated` each preclude hunks: a file that is not text
  * (or a gitlink on either side) answers `binary: true` and no hunks; a
- * file past [MAX_RPC_BLOB_BYTES] on either side, a side past
- * [MAX_DIFF_FILE_INPUT_LINES], or a diff past [MAX_DIFF_FILE_HUNKS] /
- * [MAX_DIFF_FILE_LINES], answers `truncated: true` and no hunks -- a cap
- * is a verdict, never partial content. A file whose two sides are equal
- * answers `hunks: []` with both flags false.
+ * file past [MAX_RPC_BLOB_BYTES] on either side, a line diff that does not
+ * finish within [DIFF_FILE_DEADLINE] (or that cannot take one of the
+ * process's [DIFF_FILE_SLOTS] lane permits within [DIFF_FILE_SLOT_WAIT]),
+ * or a diff past [MAX_DIFF_FILE_HUNKS] / [MAX_DIFF_FILE_LINES], answers
+ * `truncated: true` and no hunks -- a bound is a verdict, never partial
+ * content. There is no line-count bound: two equal sides (within the blob
+ * bound) answer `hunks: []` with both flags false however long they are,
+ * and a long file with one changed line is one small hunk.
  */
 export type DiffFileResult = { 
 /**
@@ -20,12 +23,14 @@ export type DiffFileResult = {
 path: string, 
 /**
  * The file is not text (invalid UTF-8 or a NUL byte on either side), or
- * a gitlink on either side.
+ * a gitlink on either side. Checked after the blob bound (a gitlink
+ * past it is `truncated`) and before any text comparison.
  */
 binary: boolean, 
 /**
- * The diff was refused as too large (see the type docs); no hunks come
- * with it.
+ * The diff was refused -- the blob bound, a line diff that missed the
+ * deadline or the lane, or an answer past the hunk / line caps (see the
+ * type docs) -- never partially served; no hunks come with it.
  */
 truncated: boolean, 
 /**

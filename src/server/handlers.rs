@@ -57,6 +57,11 @@ pub struct AppState {
     /// reason as `pr_store`: construction takes the writer lock once at
     /// startup instead of per request.
     pub review_store: crate::server::review_store::ReviewStore,
+    /// `diff.file`'s line-diff lane: the permit pool that bounds how many
+    /// line diffs run at once (see `rpc::DIFF_FILE_SLOTS`). The server
+    /// binary owns ONE `AppState`, so one pool per process; tests get one
+    /// per fixture, which keeps them from starving each other.
+    pub diff_file_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -73,6 +78,9 @@ impl AppState {
             run_registry: crate::server::run_registry::RunRegistry::new(Arc::clone(&db)),
             review_store: crate::server::review_store::ReviewStore::new(Arc::clone(&db))
                 .expect("review store init is startup-critical"),
+            diff_file_slots: Arc::new(tokio::sync::Semaphore::new(
+                crate::server::rpc::DIFF_FILE_SLOTS,
+            )),
             db,
             api_token: String::new(),
             rate_limiter: RateLimiter::new(1000, 60),

@@ -149,7 +149,8 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
 - `snapshots.get { id }`：返回快照记录（形状同 `snapshots.list` 的元素）；未知 id
   （含 `noa_empty` 哨兵）→ 带 `data.http_status = 404` 的 `-32602`。
 - `tree.list { hash, path? }`：`hash` 是**树**哈希；`path` 逐段下钻，每段必须解析到
-  `Tree` 条目（缺失、或路径中段是文件 → 404）。返回一层 `{ path, entries }`，
+  `Tree` 条目（缺失、或路径中段是文件 → 404）；空的段被跳过，`/src`、`src//` 与 `src` 同等
+  （walker 的长期宽松读法，`diff.file` 对这类写法的 404 是那条车道自己的前置规则，见下）。返回一层 `{ path, entries }`，
   `entries[]` 为 `{ name, kind, id, path }`；`path` 是自根的完整路径，按 name 排序；
   `kind` ∈ `blob|tree|executable|symlink|gitlink`。
 - `blob.get { hash }`：返回 `{ hash, encoding: "base64", content, size }`；原始字节超过
@@ -171,18 +172,25 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   要的 hash（快照 id 不是 tree / blob hash）。
 - `diff.snapshots { base, head }`：同样的 `files[]`，没有 PR 包装（供分支 / 提交对比）。
 - `diff.file { base, head, path }`：**一个文件的逐行 hunk**，供控制台在 Changes 页内联展开。`path` 是**从树根起的完整路径**：
-  以 `/` 起头或含空段（`//`）的写法不是树路径 → 404（绝不回退成根下同名文件）；404 消息里回显的路径最多 256 个字符。
+  以 `/` 起头或含空段（`//`）的写法不是树路径 → 404（绝不回退成根下同名文件；这条前置规则只属于这条车道，
+  `tree.list` 仍按 walker 的宽松读法处理，见上）；404 消息里回显的路径最多 256 个字符，更长时截断并加一个省略号
+  `…`（共 257 个字符）。
   两侧各自把自己的树按 `path` 逐段走到文件所在目录再取 blob（与 `tree.list` 共用同一个 walker）；某一侧没有这个文件 =
   该侧空文本——新增文件全是 `addition`（`old_start` 为 0），删除文件全是 `deletion`（所以删除的文件也能在页内展开看到
   删掉了什么）；两侧都没有（含路径在两侧都是目录）→ 404。hunk 按 3 行上下文分组，编号同 unified diff 的 `@@` 头（1 起；
   空区间取前一行，即 git 的 `@@ -0,0 +1,N @@` 规则），`text` 不含换行符。返回
   `{ path, binary, truncated, hunks: [{ old_start, old_lines, new_start, new_lines, lines: [{ kind, text }] }] }`，
   `kind` ∈ `context|addition|deletion`。**二进制**：任一侧不是合法 UTF-8 或含 NUL，**或任一侧是 gitlink**（子模块条目的 id
-  是提交而不是 blob，没有文本可比）→ `binary: true`、`hunks: []`。**上限是判决，不是半截内容**：任一侧 blob 超过
-  `MAX_RPC_BLOB_BYTES`（1 MiB，按存储长度在读取前判定、不读）、任一侧超过 50 000 行（`MAX_DIFF_FILE_INPUT_LINES`，
-  diff 之前就判定）、hunk 数超过 400、或全部 hunk 行数合计超过 20 000 → `truncated: true` 且 `hunks: []`（不返回装得下的那部分）。
-  行 diff 本身有 500 ms 期限（`similar` 的 deadline 机制，跑在线程池里）：到期后退化成一次整块替换——装不进上面任何
-  上限就整块判成 `truncated`，装得下就是一份更粗但完整的 diff。两侧内容相同 → `hunks: []` 且两个标志皆为 false。
+  是提交而不是 blob，没有文本可比）→ `binary: true`、`hunks: []`；判定次序是"blob 超限 → gitlink → 文本"，所以
+  子模块 + 超限答 `truncated` 而不是 `binary`。**上限是判决，不是半截内容**：任一侧 blob 超过 `MAX_RPC_BLOB_BYTES`
+  （1 MiB，按存储长度在读取前判定、不读）、hunk 数超过 400、或全部 hunk 行数合计超过 20 000 → `truncated: true` 且
+  `hunks: []`（不返回装得下的那部分）。**没有行数预检**：行数本身不是上限——60 000 行、120 KB、只改一行的文件照常给出
+  那一条 hunk；行数只通过 hunk / 行上限起作用。行 diff 本身有 500 ms 期限（`similar` 的 deadline 机制，跑在线程池里）：
+  **到期即判 `truncated: true` 且 `hunks: []`**——不服务 `similar` 到期后退化的那份整块替换（那不是完成的行 diff，
+  也会让同一对文件在负载不同时给出不同结果）；期限之内完成的行 diff 才套 hunk / 行上限。**车道**：同一进程内最多同时跑
+  4 个 `diff.file` 行 diff（`tokio::sync::Semaphore`）；一个调用等空闲名额超过 2 秒 → 同样 `truncated: true` 且
+  `hunks: []`（复用"差异过大"的灰字降级，不新增错误类、不触发重试风暴）。两侧内容相同（都在 blob 上限内）→
+  `hunks: []` 且两个标志皆为 false：相等的一对没有可超的期限，也没有可触发的上限。
 
 评审五个直接读写评审存储（两张 redb 表：`pr_comments` 键 `(pr, seq)`、`pr_reviews` 键 `(pr, author)`），
 未知 PR 一律 404（`-32602` 带 `data.http_status = 404`）：
