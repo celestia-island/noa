@@ -8,9 +8,13 @@
 //     carried in the route query (?state=open) so a filtered view is a
 //     shareable link (read back on mount, so back/forward and a pasted URL
 //     land on the same subset),
+//   * the MILESTONE filter is a compact select in the shell header's
+//     filter slot (useActionBar().setActions, PageActionSlot.Filter) over the
+//     milestone catalog, carried in the route query as ?milestone= the same
+//     way (?state= and ?milestone= compose),
 //   * the CREATE action is the shell header's solid, labelled button
 //     (usePageCreateAction); the dialog below is this page's own
-//     (HkAdaptiveDialog),
+//     (HkAdaptiveDialog) and offers the OPEN milestones as an optional pick,
 //   * the list POLLS on the family cadence (useAsyncData ->
 //     useAutoRefresh). There is no refresh button anywhere in the console,
 //     and a lane that falls behind paints the status band's freshness light.
@@ -29,8 +33,10 @@ import {
   HkAlert,
   HkButton,
   HkInput,
+  HkPopupSelect,
   HkSelect,
   HkStatusPill,
+  PageActionSlot,
   formatDateTime,
   useActionBar,
   usePageCreateAction,
@@ -41,7 +47,7 @@ import {
 
 import { gateway } from "@/api/gateway";
 import type { GatewayError, MergeRequestRecord } from "@/api/types";
-import type { LabelRecord } from "@/bindings";
+import type { LabelRecord, MilestoneRecord } from "@/bindings";
 import { LabelBadge } from "@/components/LabelBadge";
 import { toGatewayError, useAsyncData, useErrorCopy } from "@/composables/useAsyncData";
 import { tableColumns } from "@/components/table";
@@ -65,6 +71,13 @@ function normalizeFilter(value: unknown): MrFilter {
   const raw = Array.isArray(value) ? value[0] : value;
   if (typeof raw === "string" && (FILTERS as string[]).includes(raw)) return raw as MrFilter;
   return "all";
+}
+
+/** The route's ?milestone= spelling: a plain string, "" = no filter (an
+ *  absent, array-shaped or non-string query is no filter at all). */
+function normalizeMilestone(value: unknown): string {
+  const raw = Array.isArray(value) ? value[0] : value;
+  return typeof raw === "string" ? raw : "";
 }
 
 function statePill(state: string): PillState {
@@ -103,22 +116,30 @@ export default defineComponent({
     // The route query owns the filter (shareable links); this ref is the
     // local mirror the tab strip and the loader both read.
     const stateFilter = ref<MrFilter>(normalizeFilter(route.query["state"]));
+    // The route query owns the milestone filter the same way; "" = all.
+    const milestoneFilter = ref<string>(normalizeMilestone(route.query["milestone"]));
 
     const list = useAsyncData(
       () =>
         gateway.listMergeRequests({
           repo: scopeProject.value || undefined,
           state: stateFilter.value === "all" ? undefined : stateFilter.value,
+          milestone: milestoneFilter.value || undefined,
         }),
       { poll: true, label: () => t("mr.title") },
     );
 
-    // Client-side filtering repeats the server filter on purpose: the tab
-    // must never claim a subset it did not get.
+    // Client-side filtering repeats the server filters on purpose: the tab
+    // and the select must never claim a subset they did not get.
     const rows = computed<MergeRequestRow[]>(() => {
       const wanted = stateFilter.value;
+      const wantedMilestone = milestoneFilter.value;
       return [...(list.data.value ?? [])]
-        .filter((record) => wanted === "all" || record.state === wanted)
+        .filter(
+          (record) =>
+            (wanted === "all" || record.state === wanted) &&
+            (wantedMilestone === "" || record.milestone === wantedMilestone),
+        )
         .sort((a, b) => b.number - a.number)
         .map((record) => ({
           number: record.number,
@@ -160,22 +181,57 @@ export default defineComponent({
       return labelsByNumber.value[number] ?? [];
     }
 
-    // The list lane replaces `data` on every reload (state filter, poll,
-    // create/merge); the labels follow the numbers the fresh answer names.
-    // An empty list asks for nothing at all.
+    // The Milestone column follows the Labels column's shape: ONE bulk read
+    // per list answer, quiet on failure. The catalog is read once for the
+    // filter's options and to paint titles instead of raw names; a name the
+    // catalog lost is painted as the name (the record is the truth).
+    const catalog = useAsyncData<MilestoneRecord[]>(() => gateway.listMilestones(), {
+      poll: false,
+    });
+
+    function milestoneTitle(name: string): string {
+      return catalog.data.value?.find((milestone) => milestone.name === name)?.title ?? name;
+    }
+
+    const milestoneByNumber = ref<Record<number, string | null>>({});
+    let milestoneSeq = 0;
+
+    async function loadMilestones(numbers: number[]): Promise<void> {
+      const mine = ++milestoneSeq;
+      if (numbers.length === 0) {
+        milestoneByNumber.value = {};
+        return;
+      }
+      try {
+        const entries = await gateway.listPrMilestonesBulk(numbers);
+        if (mine !== milestoneSeq) return;
+        const next: Record<number, string | null> = {};
+        for (const entry of entries) next[entry.number] = entry.milestone;
+        milestoneByNumber.value = next;
+      } catch {
+        if (mine !== milestoneSeq) return;
+        milestoneByNumber.value = {};
+      }
+    }
+
+    function milestoneFor(number: number): string | null {
+      return milestoneByNumber.value[number] ?? null;
+    }
+
+    // The list lane replaces `data` on every reload (filters, poll,
+    // create/merge); the labels and milestones follow the numbers the fresh
+    // answer names. An empty list asks for nothing at all.
     watch(
       () => list.data.value,
       (records) => {
         if (!records || records.length === 0) {
           void loadLabels([]);
+          void loadMilestones([]);
           return;
         }
-        const wanted = stateFilter.value;
-        const numbers = records
-          .filter((record) => wanted === "all" || record.state === wanted)
-          .map((record) => record.number)
-          .sort((a, b) => a - b);
+        const numbers = rows.value.map((row) => row.number).sort((a, b) => a - b);
         void loadLabels(numbers);
+        void loadMilestones(numbers);
       },
       { immediate: true },
     );
@@ -189,6 +245,7 @@ export default defineComponent({
         { key: "title", title: t("mr.col.title"), singleLine: true, minWidth: "14rem" },
         { key: "state", title: t("mr.col.state"), width: "8.5rem", copyable: false },
         { key: "labels", title: t("mr.col.labels"), minWidth: "8rem", copyable: false },
+        { key: "milestone", title: t("mr.col.milestone"), width: "10rem", singleLine: true, minWidth: "6rem", copyable: false },
         { key: "head", title: t("mr.col.source"), width: "11rem", singleLine: true, minWidth: "6rem" },
         { key: "base", title: t("mr.col.target"), width: "9rem", singleLine: true, minWidth: "5rem" },
         { key: "author", title: t("mr.col.author"), width: "8rem", singleLine: true },
@@ -242,6 +299,42 @@ export default defineComponent({
       />,
     ]);
 
+    // ── the header's milestone filter (the filter slot: every milestone,
+    //    open and closed, plus "all") ───────────────────────────────────
+    const milestoneOptions = computed(() => [
+      { value: "", label: t("mr.milestone.filter.all") },
+      ...(catalog.data.value ?? []).map((milestone) => ({
+        value: milestone.name,
+        label: milestone.title,
+      })),
+    ]);
+
+    function applyMilestone(next: string): void {
+      if (next === milestoneFilter.value) return;
+      milestoneFilter.value = next;
+      const query = { ...route.query };
+      if (next === "") delete query["milestone"];
+      else query["milestone"] = next;
+      void router.replace({ query });
+      void list.reload();
+    }
+
+    bar.setActions(
+      () => [
+        <HkPopupSelect
+          key="mr-milestone-filter"
+          modelValue={milestoneFilter.value}
+          options={milestoneOptions.value}
+          placeholder={t("mr.milestone.filter.all")}
+          size="sm"
+          hideLabel
+          label={t("mr.col.milestone")}
+          onUpdate:modelValue={(value: string) => applyMilestone(value)}
+        />,
+      ],
+      PageActionSlot.Filter,
+    );
+
     // ── create flow (the dialog is this page's; the button is the shell
     //    header's create seat) ────────────────────────────────────────────
     const createOpen = ref(false);
@@ -249,6 +342,7 @@ export default defineComponent({
     const createBody = ref("");
     const createSource = ref("");
     const createTarget = ref("");
+    const createMilestone = ref("");
     const creating = ref(false);
     const createError = ref<GatewayError | null>(null);
 
@@ -260,6 +354,15 @@ export default defineComponent({
         label: workspace.name,
       })),
     );
+
+    // The dialog offers the OPEN milestones (a closed one collects no new
+    // request); "" sends no member at all.
+    const createMilestoneOptions = computed(() => [
+      { value: "", label: t("mr.milestone.none") },
+      ...(catalog.data.value ?? [])
+        .filter((milestone) => milestone.state === "open")
+        .map((milestone) => ({ value: milestone.name, label: milestone.title })),
+    ]);
 
     const canSubmit = computed(
       () =>
@@ -294,8 +397,10 @@ export default defineComponent({
       createOpen.value = true;
       // Workspace names change while the page sits open: re-read them so the
       // selects offer what the server actually has. A failure of this read
-      // surfaces inside the dialog, not as a page-level error.
+      // surfaces inside the dialog, not as a page-level error. The catalog
+      // is re-read for the same reason, quietly (the pick is optional).
       void workspaces.reload();
+      void catalog.reload();
     }
 
     function resetCreate(): void {
@@ -303,6 +408,7 @@ export default defineComponent({
       createBody.value = "";
       createSource.value = "";
       createTarget.value = "";
+      createMilestone.value = "";
       createError.value = null;
     }
 
@@ -319,6 +425,7 @@ export default defineComponent({
           head: createSource.value,
           author: CONSOLE_AUTHOR,
           repo: scopeProject.value || undefined,
+          milestone: createMilestone.value || undefined,
         });
       } catch (error) {
         createError.value = toGatewayError(error);
@@ -346,14 +453,24 @@ export default defineComponent({
       },
     );
 
-    // Back/forward (and a pasted ?state= link) moves the filter; the tab
-    // strip follows the URL rather than owning it.
+    // Back/forward (and a pasted ?state= / ?milestone= link) moves the
+    // filters; the tab strip and the select follow the URL rather than
+    // owning it.
     watch(
       () => route.query["state"],
       (value) => {
         const next = normalizeFilter(value);
         if (next === stateFilter.value) return;
         stateFilter.value = next;
+        void list.reload();
+      },
+    );
+    watch(
+      () => route.query["milestone"],
+      (value) => {
+        const next = normalizeMilestone(value);
+        if (next === milestoneFilter.value) return;
+        milestoneFilter.value = next;
         void list.reload();
       },
     );
@@ -405,6 +522,14 @@ export default defineComponent({
               ))}
             </div>
           ),
+          "cell-milestone": ({ row }: { row: Record<string, unknown> }) => {
+            const name = milestoneFor(Number(row["number"]));
+            return name === null ? null : (
+              <span class="noa-mr-milestone noa-truncate" title={name}>
+                {milestoneTitle(name)}
+              </span>
+            );
+          },
           "cell-head": ({ row }: { row: Record<string, unknown> }) => (
             <span class="noa-mono noa-truncate" title={String(row["head"] ?? "")}>
               {String(row["head"] ?? "")}
@@ -477,6 +602,15 @@ export default defineComponent({
                         options={workspaceOptions.value}
                       />
                     </div>
+                    <HkSelect
+                      modelValue={createMilestone.value}
+                      onUpdate:modelValue={(value: string) => {
+                        createMilestone.value = value;
+                      }}
+                      label={t("mr.new.field.milestone")}
+                      placeholder={t("mr.milestone.none")}
+                      options={createMilestoneOptions.value}
+                    />
                     {dialogError.value ? (
                       <HkAlert variant="error" message={dialogErrorText.value} />
                     ) : null}

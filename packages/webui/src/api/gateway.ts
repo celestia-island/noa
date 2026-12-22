@@ -32,9 +32,19 @@ import type {
   LabelRecord,
   LabelsListResult,
   ListPrsParams,
+  MilestoneCreateParams,
+  MilestoneDeleteParams,
   MeResult,
   MergePrParams,
+  MilestoneDeleteResult,
+  MilestoneRecord,
+  MilestoneUpdateParams,
+  MilestonesListResult,
   PrLabelEntry,
+  PrMilestoneBulkParams,
+  PrMilestoneBulkResult,
+  PrMilestoneEntry,
+  PrMilestoneSetParams,
   PrLabelsBulkParams,
   PrLabelsBulkResult,
   PrLabelsSetParams,
@@ -76,6 +86,8 @@ export interface CreateMergeRequestInput {
   head: string;
   author: string;
   repo?: string;
+  /** An optional catalog milestone (`prs.create` refuses an unknown one). */
+  milestone?: string;
 }
 
 export interface RegisterProjectInput {
@@ -112,7 +124,9 @@ export interface NoaGateway {
   listProjects(): Promise<ProjectRecord[]>;
   getProject(name: string): Promise<ProjectRecord>;
   registerProject(input: RegisterProjectInput): Promise<ProjectRecord>;
-  listMergeRequests(params?: { repo?: string; state?: string; base?: string }): Promise<MergeRequestRecord[]>;
+  /** The server-wide or scoped list; `milestone` is an exact match on the
+   *  request's milestone name (absent / empty = no filter). */
+  listMergeRequests(params?: { repo?: string; state?: string; base?: string; milestone?: string }): Promise<MergeRequestRecord[]>;
   getMergeRequest(number: number): Promise<MergeRequestRecord>;
   createMergeRequest(input: CreateMergeRequestInput): Promise<MergeRequestRecord>;
   mergeMergeRequest(number: number, squash: boolean): Promise<MergeRequestRecord>;
@@ -149,6 +163,34 @@ export interface NoaGateway {
   /** Replace the request's whole label set (`prs.labels.set`); every name
    *  must exist in the catalog. Resolves with the stored, sorted labels. */
   setPrLabels(number: number, labels: string[]): Promise<LabelRecord[]>;
+  /** The milestone catalog (`milestones.list`), sorted by name. */
+  listMilestones(): Promise<MilestoneRecord[]>;
+  /** Add one catalog milestone (`milestones.create`); the name is
+   *  canonicalised (lowercased) and the server refuses a duplicate or a bad
+   *  name / title as INVALID_PARAMS carrying its own message. */
+  createMilestone(input: {
+    name: string;
+    title: string;
+    description?: string;
+    due_us?: number | null;
+  }): Promise<MilestoneRecord>;
+  /** Change ONLY the given fields of one catalog milestone
+   *  (`milestones.update`); `description` / `due_us` handed as `null` are
+   *  cleared, absent members keep their stored value. An unknown milestone is
+   *  the typed 404. */
+  updateMilestone(name: string, patch: Omit<MilestoneUpdateParams, "name">): Promise<MilestoneRecord>;
+  /** Delete one catalog milestone (`milestones.delete`); the server clears
+   *  it on every request naming it in the same transaction and the answer
+   *  says how many. An unknown milestone is the typed 404. */
+  deleteMilestone(name: string): Promise<MilestoneDeleteResult>;
+  /** Point one request at a milestone, or clear it (`prs.milestone.set`);
+   *  the name must exist in the catalog. Resolves with the stored record,
+   *  so the page adopts it instead of re-reading. */
+  setPrMilestone(number: number, milestone: string | null): Promise<MergeRequestRecord>;
+  /** Many requests' milestones in one read (`prs.milestone.bulk`), under the
+   *  labels.bulk rules: duplicates collapse, unknown numbers are skipped by
+   *  the server; entries sort by number, `null` for a request with none. */
+  listPrMilestonesBulk(numbers: number[]): Promise<PrMilestoneEntry[]>;
   /** One snapshot record by id (`snapshots.get`) -- the typed lookup the
    *  browse tree needs to resolve a snapshot's tree hash. */
   getSnapshot(params: SnapshotGetParams): Promise<SnapshotRecord>;
@@ -513,7 +555,12 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
     listMergeRequests: (params = {}) =>
       invoke<MergeRequestRecord[]>(
         "prs.list",
-        prune({ repo: params.repo, base: params.base, state: params.state } satisfies Pick<ListPrsParams, "repo" | "base" | "state">),
+        prune({
+          repo: params.repo,
+          base: params.base,
+          state: params.state,
+          milestone: params.milestone,
+        } satisfies Pick<ListPrsParams, "repo" | "base" | "state" | "milestone">),
       ),
     getMergeRequest: (number) => invoke<MergeRequestRecord>("prs.get", { number } satisfies PrNumberParams),
     createMergeRequest: (input) => invoke<MergeRequestRecord>("prs.create", input satisfies CreatePrBody),
@@ -569,6 +616,40 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
         labels,
       } satisfies PrLabelsSetParams);
       return result?.labels ?? [];
+    },
+    listMilestones: async () => {
+      const result = await invoke<MilestonesListResult>("milestones.list", {});
+      return result?.milestones ?? [];
+    },
+    createMilestone: (input) => {
+      // Only the given members ride the request: an absent description or due
+      // date must read as "none", never as a null the server would have to
+      // tell apart.
+      const request: MilestoneCreateParams = { name: input.name, title: input.title };
+      if (input.description) request.description = input.description;
+      if (input.due_us !== undefined && input.due_us !== null) request.due_us = input.due_us;
+      return invoke<MilestoneRecord>("milestones.create", request);
+    },
+    updateMilestone: (name, patch) => {
+      // NOT pruned: here an explicit null is the "clear" signal and must
+      // reach the server; only undefined members (keep) stay off.
+      const request: MilestoneUpdateParams = { name };
+      if (patch.title !== undefined && patch.title !== null) request.title = patch.title;
+      if (patch.description !== undefined) request.description = patch.description;
+      if (patch.due_us !== undefined) request.due_us = patch.due_us;
+      if (patch.state !== undefined && patch.state !== null) request.state = patch.state;
+      return invoke<MilestoneRecord>("milestones.update", request);
+    },
+    deleteMilestone: (name) =>
+      invoke<MilestoneDeleteResult>("milestones.delete", { name } satisfies MilestoneDeleteParams),
+    setPrMilestone: (number, milestone) =>
+      // null is sent explicitly: the server reads null and absent alike.
+      invoke<MergeRequestRecord>("prs.milestone.set", { number, milestone } satisfies PrMilestoneSetParams),
+    listPrMilestonesBulk: async (numbers) => {
+      const result = await invoke<PrMilestoneBulkResult>("prs.milestone.bulk", {
+        numbers,
+      } satisfies PrMilestoneBulkParams);
+      return result?.entries ?? [];
     },
     getSnapshot: (params) => invoke<SnapshotRecord>("snapshots.get", params satisfies SnapshotGetParams),
     // An absent or empty path lists the root: the server reads a missing

@@ -730,7 +730,11 @@ pub async fn delete_repo(State(state): State<AppState>, Path(name): Path<String>
     // later re-registration of the same name silently adopt them. Refuse
     // while open PRs exist; settling them is the operator's call (close OR
     // merge every open PR, then delete — the allow path stays reachable).
-    match state.pr_store.list(Some(&name), None, Some("open")).await {
+    match state
+        .pr_store
+        .list(Some(&name), None, Some("open"), None)
+        .await
+    {
         Ok(open) if !open.is_empty() => {
             return json_err(
                 StatusCode::CONFLICT,
