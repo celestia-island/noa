@@ -448,7 +448,7 @@ impl MilestoneStore {
     /// Set or clear the milestone on ONE pull request in one write
     /// transaction: the catalog check and the record rewrite commit together,
     /// an unknown milestone is refused naming it, and an unknown request
-    answers None.
+    /// answers None.
     pub async fn set_on_pr(&self, pr: u64, milestone: Option<&str>) -> Result<Option<PrRecord>> {
         let wanted = milestone.map(lookup_name);
         let db = Arc::clone(&self.db);
