@@ -62,17 +62,30 @@ export function labelColor(color: string): string | null {
   return HEX_COLOR.test(color) ? color : null;
 }
 
-/** Readable text for a coloured background: the relative luminance of the
- *  `#rrggbb` (sRGB channels, WCAG weights) picks dark text on a light fill
- *  and white on a dark one. */
-export function contrastText(color: string): string {
+const INK = "#111827";
+
+function channelLuminance(color: string): number {
   const channels = [1, 3, 5].map((at) => {
     const channel = parseInt(color.slice(at, at + 2), 16) / 255;
     return channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
   });
-  const luminance =
-    0.2126 * (channels[0] ?? 0) + 0.7152 * (channels[1] ?? 0) + 0.0722 * (channels[2] ?? 0);
-  return luminance > 0.45 ? "#111827" : "#ffffff";
+  return 0.2126 * (channels[0] ?? 0) + 0.7152 * (channels[1] ?? 0) + 0.0722 * (channels[2] ?? 0);
+}
+
+function contrastRatio(a: number, b: number): number {
+  const lighter = Math.max(a, b);
+  const darker = Math.min(a, b);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+/** Readable text for a coloured background: pick whichever of white and the
+ *  dark ink actually has the HIGHER WCAG contrast ratio against the fill
+ *  (a fixed luminance threshold left mid-tone palette colours below 4.5:1). */
+export function contrastText(color: string): string {
+  const fill = channelLuminance(color);
+  const white = contrastRatio(1, fill);
+  const ink = contrastRatio(channelLuminance(INK), fill);
+  return ink > white ? INK : "#ffffff";
 }
 
 export const MrLabels = defineComponent({
@@ -111,16 +124,32 @@ export const MrLabels = defineComponent({
       editorOpen.value = false;
     }
 
-    function openEditor(): void {
+    const editorReady = ref(false);
+
+    async function openEditor(): Promise<void> {
       modalError.value = null;
-      selected.value = new Set((labels.data.value ?? []).map((label) => label.name));
+      editorReady.value = false;
+      selected.value = new Set();
       createName.value = "";
       createDescription.value = "";
       selectedColor.value = LABEL_PALETTE[0];
       editorOpen.value = true;
-      // The catalog changes while the page sits open: re-read it on open so
-      // the checkbox list is what the server actually holds.
-      void catalog.reload();
+      // Both the catalog AND the request's own labels can change while the
+      // page sits open (another tab, a label deleted). Re-read both on open
+      // and seed the checklist from FRESH answers, so a save never starts
+      // from a stale set and a label the catalog lost is not sent back.
+      try {
+        await Promise.all([catalog.reload(), labels.reload()]);
+      } catch {
+        // A failed read surfaces through the lanes; nothing to seed.
+      }
+      const known = new Set((catalog.data.value ?? []).map((label) => label.name));
+      selected.value = new Set(
+        (labels.data.value ?? [])
+          .map((label) => label.name)
+          .filter((name) => known.has(name)),
+      );
+      editorReady.value = true;
     }
 
     function toggle(name: string, checked: boolean): void {
@@ -131,7 +160,7 @@ export const MrLabels = defineComponent({
     }
 
     async function save(): Promise<void> {
-      if (saving.value) return;
+      if (saving.value || !editorReady.value) return;
       saving.value = true;
       modalError.value = null;
       try {
@@ -222,11 +251,14 @@ export const MrLabels = defineComponent({
                 ) : null}
                 {catalog.loading.value && items === null ? (
                   <p class="noa-muted">{t("common.loading")}</p>
+                ) : catalog.error.value && items === null ? (
+                  <p class="noa-muted">{t("mr.labels.loadError")}</p>
                 ) : items && items.length > 0 ? (
                   <div class="noa-label-options">
                     {items.map((label) => (
                       <div class="noa-label-option" data-label={label.name} key={label.name}>
                         <HkCheckbox
+                          aria-label={label.name}
                           modelValue={selected.value.has(label.name)}
                           onUpdate:modelValue={(checked: boolean) => {
                             toggle(label.name, checked);
@@ -321,7 +353,7 @@ export const MrLabels = defineComponent({
                   variant="primary"
                   size="sm"
                   loading={saving.value}
-                  disabled={saving.value || creating.value}
+                  disabled={saving.value || creating.value || !editorReady.value}
                   onClick={() => {
                     void save();
                   }}
@@ -346,7 +378,7 @@ export const MrLabels = defineComponent({
               <span class="noa-muted">{t("mr.labels.loadError")}</span>
             ) : null}
             {readOnly.value ? null : (
-              <HkButton variant="ghost" size="sm" onClick={openEditor}>
+              <HkButton variant="ghost" size="sm" onClick={() => void openEditor()}>
                 {t("mr.labels.edit")}
               </HkButton>
             )}

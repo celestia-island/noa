@@ -3034,9 +3034,10 @@ async fn label_delete(state: &AppState, params: LabelDeleteParams) -> Result<Val
         .await
         .map_err(|error| internal_error("labels.delete write", error))?;
     if !deleted {
+        // Bound the echo: a request may carry a very long name.
         return Err(not_found_error(format!(
             "label '{}' not found",
-            params.name
+            params.name.chars().take(64).collect::<String>()
         )));
     }
     wire_result(&LabelDeleteResult { deleted }, "labels.delete")

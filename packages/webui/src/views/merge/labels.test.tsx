@@ -10,6 +10,7 @@ import { setRpcClientFactory } from "@/api/gateway";
 import { installNoaI18n } from "@/i18n";
 import { useSessionStore } from "@/stores/session";
 import MergeRequestDetailView from "./MergeRequestDetailView";
+import { LABEL_PALETTE, contrastText } from "./MrLabels";
 import type { LabelRecord } from "@/bindings";
 import { FakeRpcHub, statusRefusal, type RecordedCall, type Responder } from "@/test/rpcFake";
 
@@ -291,4 +292,91 @@ describe("merge request labels", () => {
       wrapper.unmount();
     }
   });
+  it("hides the Edit affordance for a reader", async () => {
+    const shelf: Shelf = { catalog: [BUG], attached: [BUG] };
+    hub.respond = responder(shelf);
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    useSessionStore().identity = { name: "reader", role: "reader" };
+    const { wrapper } = await mountPage(pinia);
+    try {
+      expect(badges(wrapper)).toEqual(["bug"]);
+      expect(button(wrapper, "Edit")).toBeUndefined();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("seeds the editor from a fresh read, not the page's stale labels", async () => {
+    // The page loaded `bug` only; meanwhile someone else attached `docs` to
+    // the SAME request. Opening Edit must re-read the request's labels, not
+    // seed the checklist from the stale page answer: `docs` shows checked and
+    // survives the save.
+    const shelf: Shelf = { catalog: [BUG, DOCS], attached: [BUG] };
+    hub.respond = responder(shelf);
+    const { wrapper } = await mountAsOperator();
+    try {
+      expect(badges(wrapper)).toEqual(["bug"]);
+      shelf.attached = [BUG, DOCS];
+      await openEditor(wrapper);
+      const boxes = wrapper.findAll(".noa-label-option input[type=checkbox]");
+      expect(boxes.map((box) => (box.element as HTMLInputElement).checked)).toEqual([true, true]);
+      await button(wrapper, "Save labels")!.trigger("click");
+      await settle(4);
+      expect(hub.calls("prs.labels.set").map((call) => call.params)).toEqual([
+        { number: 7, labels: ["bug", "docs"] },
+      ]);
+      expect(badges(wrapper)).toEqual(["bug", "docs"]);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("drops a stale selection whose label left the catalog", async () => {
+    // The page loaded bug+docs; the catalog then lost `bug` (deleting a
+    // label cascades the attachment too). Opening Edit prunes the seed to the
+    // fresh catalog so the save never sends a name the catalog lacks.
+    const shelf: Shelf = { catalog: [BUG, DOCS], attached: [BUG, DOCS] };
+    hub.respond = responder(shelf);
+    const { wrapper } = await mountAsOperator();
+    try {
+      shelf.catalog = [DOCS];
+      shelf.attached = [DOCS];
+      await openEditor(wrapper);
+      const options = wrapper.findAll(".noa-label-option").map((o) => o.attributes("data-label"));
+      expect(options).toEqual(["docs"]);
+      await button(wrapper, "Save labels")!.trigger("click");
+      await settle(4);
+      expect(hub.calls("prs.labels.set").map((call) => call.params)).toEqual([
+        { number: 7, labels: ["docs"] },
+      ]);
+      expect(badges(wrapper)).toEqual(["docs"]);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("picks the higher-contrast text colour for every palette fill", async () => {
+    // Mid-tone fills must not get white text merely because they are darkish:
+    // the choice is whichever of white / ink has the greater WCAG ratio.
+    expect(contrastText("#059669")).toBe("#111827");
+    expect(contrastText("#d97706")).toBe("#111827");
+    expect(contrastText("#dc2626")).toBe("#ffffff");
+    const channel = (value: number) => {
+      const c = value / 255;
+      return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    };
+    const lum = (hex: string) =>
+      0.2126 * channel(parseInt(hex.slice(1, 3), 16)) +
+      0.7152 * channel(parseInt(hex.slice(3, 5), 16)) +
+      0.0722 * channel(parseInt(hex.slice(5, 7), 16));
+    for (const fill of LABEL_PALETTE) {
+      const text = contrastText(fill);
+      const a = lum(fill);
+      const b = lum(text);
+      const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      expect(ratio, `${fill} with ${text}`).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
 });

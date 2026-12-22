@@ -115,10 +115,18 @@ fn canonical_color(raw: &str) -> std::result::Result<String, LabelRefusal> {
 }
 
 /// Trim a description; blank means absent.
-fn canonical_description(raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_string)
+pub const MAX_LABEL_DESCRIPTION_BYTES: usize = 512;
+
+fn canonical_description(raw: Option<&str>) -> anyhow::Result<Option<String>> {
+    let text = raw.map(str::trim).filter(|text| !text.is_empty());
+    match text {
+        None => Ok(None),
+        Some(text) if text.len() > MAX_LABEL_DESCRIPTION_BYTES => Err(refuse(format!(
+            "label description is {} bytes; at most {MAX_LABEL_DESCRIPTION_BYTES} are allowed",
+            text.len()
+        ))),
+        Some(text) => Ok(Some(text.to_string())),
+    }
 }
 
 #[derive(Clone)]
@@ -168,7 +176,7 @@ impl LabelStore {
     ) -> Result<LabelRecord> {
         let name = canonical_name(name)?;
         let color = canonical_color(color)?;
-        let description = canonical_description(description);
+        let description = canonical_description(description)?;
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || {
             let txn = db.begin_write()?;
@@ -264,13 +272,13 @@ impl LabelStore {
     /// naming the unknown names, and the existing set is left untouched),
     /// duplicate input is collapsed, and the new set is sorted by name.
     pub async fn set_labels(&self, pr: u64, names: &[String]) -> Result<Vec<LabelRecord>> {
-        let mut wanted: Vec<String> = Vec::new();
+        // A HashSet for the dedupe (a big input must stay linear) and the
+        // distinct names sorted for the canonical set.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for raw in names {
-            let name = raw.trim().to_ascii_lowercase();
-            if !wanted.contains(&name) {
-                wanted.push(name);
-            }
+            seen.insert(raw.trim().to_ascii_lowercase());
         }
+        let mut wanted: Vec<String> = seen.into_iter().collect();
         wanted.sort();
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || {
@@ -287,8 +295,22 @@ impl LabelStore {
                 }
             }
             if !unknown.is_empty() {
-                let named: Vec<String> = unknown.iter().map(|name| format!("'{name}'")).collect();
-                return Err(refuse(format!("unknown label(s): {}", named.join(", "))));
+                // Bound what a refusal echoes: at most five names, each cut to
+                // 64 characters (the request itself can carry long strings).
+                let named: Vec<String> = unknown
+                    .iter()
+                    .take(5)
+                    .map(|name| format!("'{}'", name.chars().take(64).collect::<String>()))
+                    .collect();
+                let more = if unknown.len() > 5 {
+                    format!(" (+{} more)", unknown.len() - 5)
+                } else {
+                    String::new()
+                };
+                return Err(refuse(format!(
+                    "unknown label(s): {}{more}",
+                    named.join(", ")
+                )));
             }
             {
                 let mut rows = txn.open_table(PR_LABELS)?;
@@ -539,6 +561,47 @@ mod tests {
                 .map(|l| l.name.clone())
                 .collect::<Vec<_>>(),
             ["docs"]
+        );
+        // The ATTACHMENTS are gone, not merely hidden: a label re-created
+        // under the same name must not resurrect on a request that had it.
+        store.create("bug", "#dc2626", None).await.unwrap();
+        assert!(
+            store.labels_of(1).await.unwrap().is_empty(),
+            "re-creating a deleted label must not reattach it to PR 1"
+        );
+        let attached: Vec<String> = store
+            .labels_of(2)
+            .await
+            .unwrap()
+            .iter()
+            .map(|l| l.name.clone())
+            .collect();
+        assert_eq!(attached, ["docs"], "PR 2 never regains the deleted label");
+    }
+
+    /// A description is capped (512 bytes) like every other free-text field.
+    #[tokio::test]
+    async fn a_description_over_the_cap_is_refused_and_nothing_is_written() {
+        let (_tmp, store) = store().await;
+        let over = "x".repeat(MAX_LABEL_DESCRIPTION_BYTES + 1);
+        let error = store
+            .create("longdesc", "#dc2626", Some(&over))
+            .await
+            .expect_err("an oversize description is refused");
+        assert!(
+            error.to_string().contains("at most"),
+            "unexpected error: {error}"
+        );
+        assert!(store.list().await.unwrap().is_empty());
+        // Exactly at the cap is fine.
+        let at_cap = "x".repeat(MAX_LABEL_DESCRIPTION_BYTES);
+        let made = store
+            .create("capdesc", "#dc2626", Some(&at_cap))
+            .await
+            .unwrap();
+        assert_eq!(
+            made.description.as_deref().map(str::len),
+            Some(MAX_LABEL_DESCRIPTION_BYTES)
         );
     }
 }
