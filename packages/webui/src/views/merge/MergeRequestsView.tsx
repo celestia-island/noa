@@ -12,12 +12,22 @@
 //     filter slot (useActionBar().setActions, PageActionSlot.Filter) over the
 //     milestone catalog, carried in the route query as ?milestone= the same
 //     way (?state= and ?milestone= compose),
+//   * the ASSIGNEE and REVIEWER filters sit beside it in the same slot, over
+//     the user registry, carried as ?assignee= / ?reviewer=; they render only
+//     when `users.list` answered (it is ADMIN-only: an operator's read gets
+//     the guard's 403 and the slot simply omits them, the URL filters still
+//     apply),
 //   * the CREATE action is the shell header's solid, labelled button
 //     (usePageCreateAction); the dialog below is this page's own
-//     (HkAdaptiveDialog) and offers the OPEN milestones as an optional pick,
+//     (HkAdaptiveDialog) and offers the OPEN milestones, an optional assignee
+//     and an optional reviewer set as picks,
 //   * the list POLLS on the family cadence (useAsyncData ->
 //     useAutoRefresh). There is no refresh button anywhere in the console,
 //     and a lane that falls behind paints the status band's freshness light.
+//
+// Columns: the Assignee and Reviewers cells follow the Labels / Milestone
+// shape -- ONE bulk read per list answer (never a per-row read), quiet on
+// failure, the names painted as small badges that wrap inside the cell.
 //
 // States: HkAdminTablePage owns loading / empty / error / count + the table,
 // so this page never hand-writes a spinner or a raw exception. A failure
@@ -31,7 +41,9 @@ import {
   HkAdaptiveTabs,
   HkAdminTablePage,
   HkAlert,
+  HkBadge,
   HkButton,
+  HkCheckbox,
   HkInput,
   HkPopupSelect,
   HkSelect,
@@ -46,13 +58,15 @@ import {
 } from "@celestia-island/hikari";
 
 import { gateway } from "@/api/gateway";
-import type { GatewayError, MergeRequestRecord } from "@/api/types";
-import type { LabelRecord, MilestoneRecord } from "@/bindings";
+import { GatewayError, type MergeRequestRecord } from "@/api/types";
+import type { LabelRecord, MilestoneRecord, UserRecord } from "@/bindings";
 import { LabelBadge } from "@/components/LabelBadge";
+import { assignableIdentities, reviewerIdentities } from "@/components/people";
 import { toGatewayError, useAsyncData, useErrorCopy } from "@/composables/useAsyncData";
 import { tableColumns } from "@/components/table";
 import { useT } from "@/i18n";
 import { useProjectsStore } from "@/stores/projects";
+import { useSessionStore } from "@/stores/session";
 
 import "./merge.scss";
 
@@ -80,6 +94,10 @@ function normalizeMilestone(value: unknown): string {
   return typeof raw === "string" ? raw : "";
 }
 
+/** The route's ?assignee= / ?reviewer= spelling: the same rule as
+ *  ?milestone= ("" = no filter). */
+const normalizePerson = normalizeMilestone;
+
 function statePill(state: string): PillState {
   if (state === "merged") return "ok";
   if (state === "open") return "warn";
@@ -106,6 +124,7 @@ export default defineComponent({
     const { t } = useT();
     const bar = useActionBar();
     const projects = useProjectsStore();
+    const session = useSessionStore();
 
     // The route owns the scope: :project present => that project's MRs.
     const scopeProject = computed(() => {
@@ -118,6 +137,34 @@ export default defineComponent({
     const stateFilter = ref<MrFilter>(normalizeFilter(route.query["state"]));
     // The route query owns the milestone filter the same way; "" = all.
     const milestoneFilter = ref<string>(normalizeMilestone(route.query["milestone"]));
+    // ...and the two people filters exactly like it.
+    const assigneeFilter = ref<string>(normalizePerson(route.query["assignee"]));
+    const reviewerFilter = ref<string>(normalizePerson(route.query["reviewer"]));
+
+    // The user registry, read once on mount for every role that may see the
+    // filter selects (and again when the create dialog opens). `users.list`
+    // is ADMIN-only: an operator's read answers the guard's 403, which is a
+    // verdict about the role rather than a failure of the page -- it latches
+    // `usersForbidden` and pauses the lane, so no retry can re-ask a question
+    // the role already answered. A reader never asks at all.
+    const usersForbidden = ref(false);
+    const users = useAsyncData<UserRecord[]>(
+      async () => {
+        try {
+          return await gateway.listUsers();
+        } catch (caught) {
+          if (caught instanceof GatewayError && caught.kind === "forbidden") usersForbidden.value = true;
+          throw caught;
+        }
+      },
+      { poll: false, immediate: session.identity?.role !== "reader", pause: () => usersForbidden.value },
+    );
+    // The selects exist only over a registry the server let this role read.
+    const peopleFiltersVisible = computed(() => !usersForbidden.value && users.data.value !== null);
+    const identityOptions = (all: string) => [
+      { value: "", label: all },
+      ...assignableIdentities(users.data.value).map((name) => ({ value: name, label: name })),
+    ];
 
     const list = useAsyncData(
       () =>
@@ -125,20 +172,28 @@ export default defineComponent({
           repo: scopeProject.value || undefined,
           state: stateFilter.value === "all" ? undefined : stateFilter.value,
           milestone: milestoneFilter.value || undefined,
+          assignee: assigneeFilter.value || undefined,
+          reviewer: reviewerFilter.value || undefined,
         }),
       { poll: true, label: () => t("mr.title") },
     );
 
     // Client-side filtering repeats the server filters on purpose: the tab
-    // and the select must never claim a subset they did not get.
+    // and the selects must never claim a subset they did not get. The
+    // reviewer filter is a MEMBERSHIP, the assignee an exact match, exactly
+    // as the server matches them.
     const rows = computed<MergeRequestRow[]>(() => {
       const wanted = stateFilter.value;
       const wantedMilestone = milestoneFilter.value;
+      const wantedAssignee = assigneeFilter.value;
+      const wantedReviewer = reviewerFilter.value;
       return [...(list.data.value ?? [])]
         .filter(
           (record) =>
             (wanted === "all" || record.state === wanted) &&
-            (wantedMilestone === "" || record.milestone === wantedMilestone),
+            (wantedMilestone === "" || record.milestone === wantedMilestone) &&
+            (wantedAssignee === "" || (record.assignee ?? null) === wantedAssignee) &&
+            (wantedReviewer === "" || (record.reviewers ?? []).includes(wantedReviewer)),
         )
         .sort((a, b) => b.number - a.number)
         .map((record) => ({
@@ -218,20 +273,64 @@ export default defineComponent({
       return milestoneByNumber.value[number] ?? null;
     }
 
+    // The Assignee and Reviewers columns: TWO bulk reads per list answer, one
+    // of each, quiet on failure (the Labels / Milestone cells' rule): the
+    // list's own error state owns failures of the list, and a people read
+    // must not replace rows that already loaded.
+    const assigneeByNumber = ref<Record<number, string | null>>({});
+    const reviewersByNumber = ref<Record<number, string[]>>({});
+    let peopleSeq = 0;
+
+    async function loadPeople(numbers: number[]): Promise<void> {
+      const mine = ++peopleSeq;
+      if (numbers.length === 0) {
+        assigneeByNumber.value = {};
+        reviewersByNumber.value = {};
+        return;
+      }
+      try {
+        const [assignees, reviewers] = await Promise.all([
+          gateway.listPrAssigneesBulk(numbers),
+          gateway.listPrReviewersBulk(numbers),
+        ]);
+        if (mine !== peopleSeq) return;
+        const nextAssignees: Record<number, string | null> = {};
+        for (const entry of assignees) nextAssignees[entry.number] = entry.assignee;
+        const nextReviewers: Record<number, string[]> = {};
+        for (const entry of reviewers) nextReviewers[entry.number] = entry.reviewers ?? [];
+        assigneeByNumber.value = nextAssignees;
+        reviewersByNumber.value = nextReviewers;
+      } catch {
+        if (mine !== peopleSeq) return;
+        assigneeByNumber.value = {};
+        reviewersByNumber.value = {};
+      }
+    }
+
+    function assigneeFor(number: number): string | null {
+      return assigneeByNumber.value[number] ?? null;
+    }
+
+    function reviewersFor(number: number): string[] {
+      return reviewersByNumber.value[number] ?? [];
+    }
+
     // The list lane replaces `data` on every reload (filters, poll,
-    // create/merge); the labels and milestones follow the numbers the fresh
-    // answer names. An empty list asks for nothing at all.
+    // create/merge); the labels, milestones and people follow the numbers the
+    // fresh answer names. An empty list asks for nothing at all.
     watch(
       () => list.data.value,
       (records) => {
         if (!records || records.length === 0) {
           void loadLabels([]);
           void loadMilestones([]);
+          void loadPeople([]);
           return;
         }
         const numbers = rows.value.map((row) => row.number).sort((a, b) => a - b);
         void loadLabels(numbers);
         void loadMilestones(numbers);
+        void loadPeople(numbers);
       },
       { immediate: true },
     );
@@ -246,6 +345,8 @@ export default defineComponent({
         { key: "state", title: t("mr.col.state"), width: "8.5rem", copyable: false },
         { key: "labels", title: t("mr.col.labels"), minWidth: "8rem", copyable: false },
         { key: "milestone", title: t("mr.col.milestone"), width: "10rem", singleLine: true, minWidth: "6rem", copyable: false },
+        { key: "assignee", title: t("mr.col.assignee"), width: "8rem", singleLine: true, minWidth: "6rem", copyable: false },
+        { key: "reviewers", title: t("mr.col.reviewers"), minWidth: "8rem", copyable: false },
         { key: "head", title: t("mr.col.source"), width: "11rem", singleLine: true, minWidth: "6rem" },
         { key: "base", title: t("mr.col.target"), width: "9rem", singleLine: true, minWidth: "5rem" },
         { key: "author", title: t("mr.col.author"), width: "8rem", singleLine: true },
@@ -319,6 +420,27 @@ export default defineComponent({
       void list.reload();
     }
 
+    // The two people filters drive the route query and the reload the same
+    // way; the client-side filter above repeats them so the table never
+    // shows a row the selects exclude.
+    function applyPersonFilter(
+      kind: "assignee" | "reviewer",
+      current: string,
+      next: string,
+    ): void {
+      if (next === current) return;
+      if (kind === "assignee") assigneeFilter.value = next;
+      else reviewerFilter.value = next;
+      const query = { ...route.query };
+      if (next === "") delete query[kind];
+      else query[kind] = next;
+      void router.replace({ query });
+      void list.reload();
+    }
+
+    // The filter slot: the milestone select always; the two people selects
+    // only over a registry this role could read (a 403 hides them quietly --
+    // a ?assignee= link still filters, it just has no select to show it).
     bar.setActions(
       () => [
         <HkPopupSelect
@@ -331,6 +453,30 @@ export default defineComponent({
           label={t("mr.col.milestone")}
           onUpdate:modelValue={(value: string) => applyMilestone(value)}
         />,
+        ...(peopleFiltersVisible.value
+          ? [
+              <HkPopupSelect
+                key="mr-assignee-filter"
+                modelValue={assigneeFilter.value}
+                options={identityOptions(t("mr.assignee.filter.all"))}
+                placeholder={t("mr.assignee.filter.all")}
+                size="sm"
+                hideLabel
+                label={t("mr.col.assignee")}
+                onUpdate:modelValue={(value: string) => applyPersonFilter("assignee", assigneeFilter.value, value)}
+              />,
+              <HkPopupSelect
+                key="mr-reviewer-filter"
+                modelValue={reviewerFilter.value}
+                options={identityOptions(t("mr.reviewers.filter.all"))}
+                placeholder={t("mr.reviewers.filter.all")}
+                size="sm"
+                hideLabel
+                label={t("mr.col.reviewers")}
+                onUpdate:modelValue={(value: string) => applyPersonFilter("reviewer", reviewerFilter.value, value)}
+              />,
+            ]
+          : []),
       ],
       PageActionSlot.Filter,
     );
@@ -343,6 +489,8 @@ export default defineComponent({
     const createSource = ref("");
     const createTarget = ref("");
     const createMilestone = ref("");
+    const createAssignee = ref("");
+    const createReviewers = ref<Set<string>>(new Set());
     const creating = ref(false);
     const createError = ref<GatewayError | null>(null);
 
@@ -363,6 +511,31 @@ export default defineComponent({
         .filter((milestone) => milestone.state === "open")
         .map((milestone) => ({ value: milestone.name, label: milestone.title })),
     ]);
+
+    // The dialog offers the registry the server let this role read (plus the
+    // bootstrap identity). The signed-in identity is the request's CREATOR,
+    // so it is never a reviewer option here: the server would refuse it.
+    const createAssigneeOptions = computed(() => [
+      { value: "", label: t("mr.assignee.none") },
+      ...assignableIdentities(users.data.value).map((name) => ({ value: name, label: name })),
+    ]);
+    const createReviewerOptions = computed(() =>
+      reviewerIdentities(users.data.value, session.identity?.name ?? ""),
+    );
+    // The server's cap, enforced in the dialog so a save cannot be refused
+    // for it: once ten reviewers are picked, the unchecked boxes wait.
+    const reviewerCapReached = computed(() => createReviewers.value.size >= 10);
+
+    function toggleCreateReviewer(name: string, checked: boolean): void {
+      const next = new Set(createReviewers.value);
+      if (checked) {
+        if (next.size >= 10) return;
+        next.add(name);
+      } else {
+        next.delete(name);
+      }
+      createReviewers.value = next;
+    }
 
     const canSubmit = computed(
       () =>
@@ -398,9 +571,11 @@ export default defineComponent({
       // Workspace names change while the page sits open: re-read them so the
       // selects offer what the server actually has. A failure of this read
       // surfaces inside the dialog, not as a page-level error. The catalog
-      // is re-read for the same reason, quietly (the pick is optional).
+      // and the registry are re-read for the same reason, quietly (their
+      // picks are optional; a forbidden registry read stays paused).
       void workspaces.reload();
       void catalog.reload();
+      void users.reload();
     }
 
     function resetCreate(): void {
@@ -409,6 +584,8 @@ export default defineComponent({
       createSource.value = "";
       createTarget.value = "";
       createMilestone.value = "";
+      createAssignee.value = "";
+      createReviewers.value = new Set();
       createError.value = null;
     }
 
@@ -426,6 +603,10 @@ export default defineComponent({
           author: CONSOLE_AUTHOR,
           repo: scopeProject.value || undefined,
           milestone: createMilestone.value || undefined,
+          assignee: createAssignee.value || undefined,
+          // Absent (not an empty array) when nothing is picked: the server
+          // reads both as "no reviewers"; sorted is its canonical spelling.
+          reviewers: createReviewers.value.size > 0 ? [...createReviewers.value].sort() : undefined,
         });
       } catch (error) {
         createError.value = toGatewayError(error);
@@ -474,6 +655,20 @@ export default defineComponent({
         void list.reload();
       },
     );
+    for (const [kind, filter] of [
+      ["assignee", assigneeFilter],
+      ["reviewer", reviewerFilter],
+    ] as const) {
+      watch(
+        () => route.query[kind],
+        (value) => {
+          const next = normalizePerson(value);
+          if (next === filter.value) return;
+          filter.value = next;
+          void list.reload();
+        },
+      );
+    }
 
     // ── error copy: a hard failure replaces the table, a failed poll over
     //    rows already on screen is a banner ─────────────────────────────
@@ -528,6 +723,26 @@ export default defineComponent({
               <span class="noa-mr-milestone noa-truncate" title={name}>
                 {milestoneTitle(name)}
               </span>
+            );
+          },
+          "cell-assignee": ({ row }: { row: Record<string, unknown> }) => {
+            const name = assigneeFor(Number(row["number"]));
+            // No cell content for an unassigned request, like the Milestone
+            // column; the raw name rides the wrapper's title.
+            return name === null ? null : (
+              <span class="noa-mr-people noa-mr-assignee" title={name}>
+                <HkBadge size="sm">{name}</HkBadge>
+              </span>
+            );
+          },
+          "cell-reviewers": ({ row }: { row: Record<string, unknown> }) => {
+            const list = reviewersFor(Number(row["number"]));
+            return list.length === 0 ? null : (
+              <div class="noa-mr-people noa-mr-reviewers">
+                {list.map((name) => (
+                  <HkBadge key={name} size="sm">{name}</HkBadge>
+                ))}
+              </div>
             );
           },
           "cell-head": ({ row }: { row: Record<string, unknown> }) => (
@@ -611,6 +826,37 @@ export default defineComponent({
                       placeholder={t("mr.milestone.none")}
                       options={createMilestoneOptions.value}
                     />
+                    <HkSelect
+                      modelValue={createAssignee.value}
+                      onUpdate:modelValue={(value: string) => {
+                        createAssignee.value = value;
+                      }}
+                      label={t("mr.new.field.assignee")}
+                      placeholder={t("mr.assignee.none")}
+                      options={createAssigneeOptions.value}
+                      // Without a registry this role could read there is
+                      // nothing to pick from: the field stays off rather
+                      // than offering a list of one.
+                      disabled={!peopleFiltersVisible.value}
+                    />
+                    {peopleFiltersVisible.value && createReviewerOptions.value.length > 0 ? (
+                      <div class="noa-merge-form-row noa-people-options" role="group" aria-label={t("mr.new.field.reviewers")}>
+                        <span class="noa-fact-label">{t("mr.new.field.reviewers")}</span>
+                        <div class="noa-people-options">
+                          {createReviewerOptions.value.map((name) => (
+                            <div class="noa-people-option" data-identity={name} key={name}>
+                              <HkCheckbox
+                                modelValue={createReviewers.value.has(name)}
+                                onUpdate:modelValue={(checked: boolean) => toggleCreateReviewer(name, checked)}
+                                label={name}
+                                size="sm"
+                                disabled={creating.value || (reviewerCapReached.value && !createReviewers.value.has(name))}
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
                     {dialogError.value ? (
                       <HkAlert variant="error" message={dialogErrorText.value} />
                     ) : null}

@@ -732,7 +732,11 @@ pub async fn delete_repo(State(state): State<AppState>, Path(name): Path<String>
     // merge every open PR, then delete — the allow path stays reachable).
     match state
         .pr_store
-        .list(Some(&name), None, Some("open"), None)
+        .list(crate::server::pr_store::PrFilters {
+            repo: Some(&name),
+            state: Some("open"),
+            ..crate::server::pr_store::PrFilters::default()
+        })
         .await
     {
         Ok(open) if !open.is_empty() => {

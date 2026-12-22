@@ -434,6 +434,24 @@ const messages: Record<string, string> = {
   "noa::milestones.create.title": "마일스톤 만들기",
   "noa::milestones.create.submit": "마일스톤 만들기",
   "noa::milestones.create.creating": "만드는 중…",
+
+  // ── people (slice 4d): the assignee and the reviewers ──
+  "noa::mr.col.assignee": "담당자",
+  "noa::mr.col.reviewers": "검토자",
+  "noa::mr.assignee.title": "담당자",
+  "noa::mr.assignee.none": "담당자 없음",
+  "noa::mr.assignee.filter.all": "모든 담당자",
+  "noa::mr.reviewers.title": "검토자",
+  "noa::mr.reviewers.none": "검토자 없음",
+  "noa::mr.reviewers.filter.all": "모든 검토자",
+  "noa::mr.reviewers.editor.title": "검토자 편집",
+  "noa::mr.reviewers.editor.empty": "검토를 요청할 수 있는 다른 신원이 없습니다.",
+  "noa::mr.reviewers.editor.save": "검토자 저장",
+  "noa::mr.reviewers.editor.saving": "저장 중…",
+  "noa::mr.people.edit": "편집",
+  "noa::mr.people.loadError": "사용자 목록을 불러오지 못했습니다.",
+  "noa::mr.new.field.assignee": "담당자(선택)",
+  "noa::mr.new.field.reviewers": "검토자(선택)",
 };
 
 export default messages;

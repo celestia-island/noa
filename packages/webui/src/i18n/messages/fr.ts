@@ -434,6 +434,24 @@ const messages: Record<string, string> = {
   "noa::milestones.create.title": "Créer un jalon",
   "noa::milestones.create.submit": "Créer le jalon",
   "noa::milestones.create.creating": "Création…",
+
+  // ── people (slice 4d): the assignee and the reviewers ──
+  "noa::mr.col.assignee": "Assigné",
+  "noa::mr.col.reviewers": "Relecteurs",
+  "noa::mr.assignee.title": "Assigné",
+  "noa::mr.assignee.none": "Non assigné",
+  "noa::mr.assignee.filter.all": "Tous les assignés",
+  "noa::mr.reviewers.title": "Relecteurs",
+  "noa::mr.reviewers.none": "Aucun relecteur",
+  "noa::mr.reviewers.filter.all": "Tous les relecteurs",
+  "noa::mr.reviewers.editor.title": "Modifier les relecteurs",
+  "noa::mr.reviewers.editor.empty": "Aucune autre identité ne peut être sollicitée pour une relecture.",
+  "noa::mr.reviewers.editor.save": "Enregistrer les relecteurs",
+  "noa::mr.reviewers.editor.saving": "Enregistrement…",
+  "noa::mr.people.edit": "Modifier",
+  "noa::mr.people.loadError": "Impossible de charger les utilisateurs.",
+  "noa::mr.new.field.assignee": "Assigné (facultatif)",
+  "noa::mr.new.field.reviewers": "Relecteurs (facultatif)",
 };
 
 export default messages;

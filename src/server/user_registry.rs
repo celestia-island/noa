@@ -15,6 +15,14 @@
 //! - kirino delegation is the planned successor: the role check stays a
 //!   single choke point (`Identity::can`) so swapping the issuer later is
 //!   a store change, not a route change.
+//!
+//! Deleting a user CASCADES to the pull requests that named them (slice
+//! 4d): the registry row goes, every request whose `assignee` named them
+//! loses the field and every `reviewers` list drops them, all in the SAME
+//! write transaction ([`UserRegistry::delete`] opens it;
+//! [`UserRegistry::remove_in`] and `PrStore::clear_person_in` write inside
+//! it), so no record can name a user the registry no longer holds for
+//! longer than that write. The answer reports both counts.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -32,6 +40,7 @@ use serde_json::json;
 
 use crate::error::Result;
 use crate::server::handlers::AppState;
+use crate::server::pr_store::PeopleCascade;
 
 const USERS: TableDefinition<&str, &[u8]> = TableDefinition::new("users");
 
@@ -235,16 +244,48 @@ impl UserRegistry {
         .await?
     }
 
-    pub async fn delete(&self, name: &str) -> Result<bool> {
+    /// Delete a user AND clear them from every pull request that named them
+    /// (as `assignee`, or in `reviewers`) in ONE write transaction: the
+    /// registry row goes first, the PR cascade runs in the SAME transaction
+    /// (both tables commit together or neither does), and the answer says
+    /// how many requests lost them in each field. `None` = no registry row
+    /// by that name, in which case nothing else is touched either (the
+    /// bootstrap identity is never a row, so deleting it is `None`).
+    pub async fn delete(&self, name: &str) -> Result<Option<PeopleCascade>> {
         let db = Arc::clone(&self.db);
         let name = name.to_string();
         tokio::task::spawn_blocking(move || {
             let txn = db.begin_write()?;
-            let removed = txn.open_table(USERS)?.remove(name.as_str())?.is_some();
+            let cascade = {
+                if !Self::remove_in(&txn, &name)? {
+                    return Ok(None);
+                }
+                crate::server::pr_store::PrStore::clear_person_in(&txn, &name)?
+            };
             txn.commit()?;
-            Ok(removed)
+            Ok(Some(cascade))
         })
         .await?
+    }
+
+    /// Read one user row INSIDE a caller's write transaction (the registry's
+    /// `get`, minus its own transaction): the people lane checks an assignee
+    /// or a reviewer against the registry in the same transaction that
+    /// writes the record, so a user deleted concurrently cannot slip between
+    /// the check and the write. The caller owns the commit.
+    pub(crate) fn get_in(txn: &redb::WriteTransaction, name: &str) -> Result<Option<UserEntry>> {
+        let table = txn.open_table(USERS)?;
+        let Some(bytes) = table.get(name)?.map(|guard| guard.value().to_vec()) else {
+            return Ok(None);
+        };
+        Ok(Some(rmp_serde::from_slice(&bytes)?))
+    }
+
+    /// Remove one user row INSIDE a caller's write transaction; `false` when
+    /// no row held that name. The caller owns the commit.
+    pub(crate) fn remove_in(txn: &redb::WriteTransaction, name: &str) -> Result<bool> {
+        let removed = txn.open_table(USERS)?.remove(name)?.is_some();
+        Ok(removed)
     }
 
     /// Resolves a raw bearer token to an identity. Constant-time compare on
@@ -384,7 +425,10 @@ pub async fn delete_user(
         Err(resp) => return *resp,
     };
     match state.user_registry.delete(&name).await {
-        Ok(true) => {
+        // The cascade's counts are the registry call's answer. They do not
+        // ride this response: a 204 carries no body (the transport drops
+        // it), and the delete's contract stays a bare 204.
+        Ok(Some(_)) => {
             let note = if identity.name == name {
                 " you deleted your own identity — your token stops working immediately"
             } else {
@@ -392,7 +436,7 @@ pub async fn delete_user(
             };
             (StatusCode::NO_CONTENT, Json(json!({ "note": note.trim() }))).into_response()
         }
-        Ok(false) => json_err(StatusCode::NOT_FOUND, &format!("user '{name}' not found")),
+        Ok(None) => json_err(StatusCode::NOT_FOUND, &format!("user '{name}' not found")),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
@@ -457,9 +501,11 @@ mod tests {
         let all = reg.list().await.unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].name, "a");
-        assert!(reg.delete("a").await.unwrap());
+        let cascade = reg.delete("a").await.unwrap().expect("a was a row");
+        assert_eq!(cascade, PeopleCascade::default(), "no request named a");
         assert!(reg.get("a").await.unwrap().is_none());
         assert!(reg.list().await.unwrap().len() == 1);
+        assert!(reg.delete("a").await.unwrap().is_none(), "already gone");
     }
 
     #[tokio::test]

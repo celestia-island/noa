@@ -304,3 +304,76 @@
   flex-direction: column;
   gap: var(--space-4, 0.25rem);
 }
+
+// ── people (slice 4d) ───────────────────────────────────────────────
+// The Overview's assignee and reviewers lines (badges carrying the identity
+// name, a check mark on an approved reviewer, the inline editors) and the
+// merge-request list's two people cells. Tokens only, as above.
+
+.noa-people-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+  flex-wrap: wrap;
+  margin-top: var(--space-12, 0.75rem);
+}
+
+.noa-people-editor {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+  flex-wrap: wrap;
+}
+
+// A name as a badge; the approved mark rides its right edge.
+.noa-people-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.noa-people-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4, 0.25rem);
+  flex-wrap: wrap;
+}
+
+.noa-people-check {
+  margin-left: var(--space-2, 0.125rem);
+  color: rgb(var(--color-success));
+  font-size: var(--text-sm, 0.875rem);
+  font-weight: 600;
+}
+
+.noa-people-reviewers-editor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 0.5rem);
+  margin-top: var(--space-8, 0.5rem);
+  padding: var(--space-12, 0.75rem);
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-md, 0.375rem);
+}
+
+.noa-people-options {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 0.5rem);
+}
+
+.noa-people-load-error {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+  margin: 0;
+}
+
+// The merge-request list's Assignee / Reviewers cells: the badge set wraps
+// inside the cell so a long reviewer list stays readable.
+.noa-mr-people {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4, 0.25rem);
+  flex-wrap: wrap;
+}

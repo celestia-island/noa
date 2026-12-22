@@ -51,6 +51,26 @@ pub struct PrRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub milestone: Option<String>,
+    /// The ONE identity name the request is assigned to: a KNOWN user
+    /// name (`users` table) or the bootstrap identity `bootstrap`. Absent =
+    /// unassigned. Set on create (`CreatePrBody`'s `assignee`) and through
+    /// `prs.assignee.set`, both checked against the user registry in the
+    /// same write transaction as the record (`pr_people`); deleting the
+    /// user CLEARS it on every request naming them (`UserRegistry::delete`,
+    /// one transaction), so a record never names a user the registry no
+    /// longer holds for longer than that write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub assignee: Option<String>,
+    /// The identity names asked to review the request: distinct, sorted,
+    /// each a KNOWN user name or `bootstrap`, and never the request's own
+    /// author (`created_by`, else `author`) -- a self-review is not a
+    /// review (the review gate already excludes that name). Always on the
+    /// wire (empty = none); a record written before the field existed
+    /// decodes with an empty list. Deleting a user drops them from every
+    /// list naming them, in the same transaction as the registry delete.
+    #[serde(default)]
+    pub reviewers: Vec<String>,
     /// Snapshot id produced by the server-side merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_snapshot: Option<String>,
@@ -202,18 +222,60 @@ impl PrStore {
         Ok(touched.len() as u32)
     }
 
-    pub async fn list(
-        &self,
-        repo: Option<&str>,
-        base: Option<&str>,
-        state: Option<&str>,
-        milestone: Option<&str>,
-    ) -> Result<Vec<PrRecord>> {
+    /// Clear `name` from every record's PEOPLE fields, inside the caller's
+    /// write transaction -- the cascade half of `UserRegistry::delete`.
+    /// A record naming the user as assignee loses the field (counted in
+    /// [`PeopleCascade::assignee`]); a record listing them as reviewer
+    /// drops them from the list ([`PeopleCascade::reviewers`]); a record
+    /// doing both is counted twice and rewritten once; a record that never
+    /// named them is not rewritten. Deleting the bootstrap identity is
+    /// impossible (it is not a registry row), so `bootstrap` never clears.
+    pub(crate) fn clear_person_in(
+        txn: &redb::WriteTransaction,
+        name: &str,
+    ) -> Result<PeopleCascade> {
+        let mut table = txn.open_table(PRS)?;
+        let mut touched: Vec<u64> = Vec::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            let record: PrRecord = rmp_serde::from_slice(value.value())?;
+            if record.assignee.as_deref() == Some(name)
+                || record.reviewers.iter().any(|r| r == name)
+            {
+                touched.push(key.value());
+            }
+        }
+        let mut cascade = PeopleCascade::default();
+        // Collect first, mutate after: a write during an open iteration
+        // would invalidate the cursor.
+        for number in &touched {
+            let Some(bytes) = table.get(*number)?.map(|guard| guard.value().to_vec()) else {
+                continue;
+            };
+            let mut record: PrRecord = rmp_serde::from_slice(&bytes)?;
+            if record.assignee.as_deref() == Some(name) {
+                record.assignee = None;
+                cascade.assignee += 1;
+            }
+            let before = record.reviewers.len();
+            record.reviewers.retain(|reviewer| reviewer != name);
+            if record.reviewers.len() != before {
+                cascade.reviewers += 1;
+            }
+            let data = rmp_serde::to_vec_named(&record)?;
+            table.insert(*number, data.as_slice())?;
+        }
+        Ok(cascade)
+    }
+
+    pub async fn list(&self, filters: PrFilters<'_>) -> Result<Vec<PrRecord>> {
         let db = self.db.clone();
-        let repo = repo.map(str::to_string);
-        let base = base.map(str::to_string);
-        let state = state.map(str::to_string);
-        let milestone = milestone.map(str::to_string);
+        let repo = filters.repo.map(str::to_string);
+        let base = filters.base.map(str::to_string);
+        let state = filters.state.map(str::to_string);
+        let milestone = filters.milestone.map(str::to_string);
+        let assignee = filters.assignee.map(str::to_string);
+        let reviewer = filters.reviewer.map(str::to_string);
         tokio::task::spawn_blocking(move || {
             let txn = db.begin_read()?;
             let table = txn.open_table(PRS)?;
@@ -244,6 +306,21 @@ impl PrStore {
                         continue;
                     }
                 }
+                // The assignee filter is an exact match on the field; the
+                // reviewer filter is MEMBERSHIP in the list. Both are
+                // spelled exactly like the milestone filter: the handlers
+                // normalise an empty query value away, so it is never
+                // matched literally here.
+                if let Some(a) = &assignee {
+                    if record.assignee.as_deref() != Some(a.as_str()) {
+                        continue;
+                    }
+                }
+                if let Some(r) = &reviewer {
+                    if !record.reviewers.iter().any(|reviewer| reviewer == r) {
+                        continue;
+                    }
+                }
                 records.push(record);
             }
             records.sort_by_key(|r| std::cmp::Reverse(r.number));
@@ -259,6 +336,37 @@ impl PrStore {
     /// A name the catalog no longer holds is passed through verbatim --
     /// the page decides how to paint it; the store never invents a record.
     pub async fn milestones_of(&self, numbers: &[u64]) -> Result<Vec<(u64, Option<String>)>> {
+        self.pick_of(numbers, |record| record.milestone.clone())
+            .await
+    }
+
+    /// The assignee of many requests in ONE read, for the merge-request
+    /// list's column, under the `milestones_of` rules: sorted, deduped,
+    /// unknown numbers skipped; `None` for an unassigned request.
+    pub async fn assignees_of(&self, numbers: &[u64]) -> Result<Vec<(u64, Option<String>)>> {
+        self.pick_of(numbers, |record| record.assignee.clone())
+            .await
+    }
+
+    /// The reviewers of many requests in ONE read, for the merge-request
+    /// list's column, under the `milestones_of` rules; the stored list
+    /// (distinct, sorted; empty = none) is passed through verbatim -- a
+    /// name the registry no longer holds is painted as what it is.
+    pub async fn reviewers_of(&self, numbers: &[u64]) -> Result<Vec<(u64, Vec<String>)>> {
+        self.pick_of(numbers, |record| record.reviewers.clone())
+            .await
+    }
+
+    /// One pass over the stored records `numbers` names: numbers are
+    /// sorted and deduped, a number with no stored request is skipped, and
+    /// each remaining record contributes `pick(record)`. The bulk reads
+    /// of the merge-request list (`milestones_of`, `assignees_of`,
+    /// `reviewers_of`) are this with a different field.
+    async fn pick_of<T: Send + 'static>(
+        &self,
+        numbers: &[u64],
+        pick: fn(&PrRecord) -> T,
+    ) -> Result<Vec<(u64, T)>> {
         let db = self.db.clone();
         let mut wanted = numbers.to_vec();
         wanted.sort_unstable();
@@ -272,12 +380,42 @@ impl PrStore {
                     continue;
                 };
                 let record: PrRecord = rmp_serde::from_slice(&bytes)?;
-                out.push((number, record.milestone));
+                out.push((number, pick(&record)));
             }
             Ok(out)
         })
         .await?
     }
+}
+
+/// The filters [`PrStore::list`] applies, every one of them BEFORE any
+/// pagination (the handlers' `limit` / `offset` act on the filtered set).
+/// Each field is an exact match on the stored value; `None` is no filter,
+/// and the handlers normalise an empty query value to `None`, so an empty
+/// string is never matched literally.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrFilters<'a> {
+    /// Repository namespace.
+    pub repo: Option<&'a str>,
+    /// Base workspace name.
+    pub base: Option<&'a str>,
+    /// `open` | `closed` | `merged`.
+    pub state: Option<&'a str>,
+    /// The milestone's catalog name.
+    pub milestone: Option<&'a str>,
+    /// The assignee's identity name, exact match on the field.
+    pub assignee: Option<&'a str>,
+    /// A reviewer's identity name: MEMBERSHIP in the `reviewers` list.
+    pub reviewer: Option<&'a str>,
+}
+
+/// What the people cascade of a user delete changed, for the answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PeopleCascade {
+    /// Requests whose `assignee` named the user and lost the field.
+    pub assignee: u32,
+    /// Requests whose `reviewers` named the user and dropped them.
+    pub reviewers: u32,
 }
 
 #[cfg(test)]
@@ -299,6 +437,8 @@ mod tests {
             created_by: Some("lab".to_string()),
             created_at: 100,
             milestone: None,
+            assignee: None,
+            reviewers: Vec::new(),
             merge_snapshot: None,
             metadata: None,
         }
@@ -309,6 +449,14 @@ mod tests {
         let mut r = record(number);
         r.milestone = Some(milestone.to_string());
         r
+    }
+
+    /// The milestone filter, spelled once for the filter tests.
+    fn milestone(name: &str) -> PrFilters<'_> {
+        PrFilters {
+            milestone: Some(name),
+            ..PrFilters::default()
+        }
     }
 
     async fn store() -> (tempfile::TempDir, PrStore) {
@@ -361,31 +509,32 @@ mod tests {
         r.base = "release".to_string();
         store.create(r).await.unwrap();
 
-        assert_eq!(store.list(None, None, None, None).await.unwrap().len(), 2);
-        assert_eq!(
-            store
-                .list(None, None, Some("open"), None)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            store
-                .list(None, Some("release"), None, None)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            store
-                .list(Some("other"), None, None, None)
-                .await
-                .unwrap()
-                .len(),
-            0
-        );
+        let all = store.list(PrFilters::default()).await.unwrap();
+        assert_eq!(all.len(), 2);
+        let open = store
+            .list(PrFilters {
+                state: Some("open"),
+                ..PrFilters::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(open.len(), 1);
+        let release = store
+            .list(PrFilters {
+                base: Some("release"),
+                ..PrFilters::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(release.len(), 1);
+        let other = store
+            .list(PrFilters {
+                repo: Some("other"),
+                ..PrFilters::default()
+            })
+            .await
+            .unwrap();
+        assert!(other.is_empty());
     }
 
     /// The milestone filter is an exact match on the canonical name and
@@ -404,20 +553,20 @@ mod tests {
             .await
             .unwrap();
 
-        let v1 = store.list(None, None, None, Some("v1")).await.unwrap();
+        let v1 = store.list(milestone("v1")).await.unwrap();
         assert_eq!(v1.iter().map(|r| r.number).collect::<Vec<_>>(), [3, 1]);
-        assert!(store
-            .list(None, None, None, Some("v2"))
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(store.list(milestone("v2")).await.unwrap().is_empty());
         // Composes with the state filter.
         let open = store
-            .list(None, None, Some("open"), Some("v1"))
+            .list(PrFilters {
+                state: Some("open"),
+                milestone: Some("v1"),
+                ..PrFilters::default()
+            })
             .await
             .unwrap();
         assert_eq!(open.iter().map(|r| r.number).collect::<Vec<_>>(), [1]);
-        assert_eq!(store.list(None, None, None, None).await.unwrap().len(), 3);
+        assert_eq!(store.list(PrFilters::default()).await.unwrap().len(), 3);
 
         let bulk = store.milestones_of(&[2, 999, 1, 1]).await.unwrap();
         assert_eq!(
@@ -495,6 +644,150 @@ mod tests {
         assert_eq!(
             store.get(created.number).await.unwrap().unwrap().milestone,
             None
+        );
+    }
+
+    /// `assignee` and `reviewers` are plain fields on the record: they
+    /// survive the round-trip (`assignee` absent when unset, `reviewers`
+    /// always on the wire), a record written before the fields existed
+    /// decodes with none / an empty list, the list filters narrow on them
+    /// before any pagination, the bulk reads answer one entry per stored
+    /// request, and the user-delete cascade clears both fields in place.
+    #[tokio::test]
+    async fn test_people_roundtrip_filters_bulk_and_cascade() {
+        let (_tmp, store) = store().await;
+        let mut assigned = record(0);
+        assigned.assignee = Some("alice".to_string());
+        assigned.reviewers = vec!["bob".to_string(), "carol".to_string()];
+        let created = store.create(assigned).await.unwrap();
+        assert_eq!(created.assignee.as_deref(), Some("alice"));
+        assert_eq!(created.reviewers, ["bob", "carol"]);
+        let loaded = store.get(created.number).await.unwrap().unwrap();
+        assert_eq!(loaded.assignee.as_deref(), Some("alice"));
+        assert_eq!(loaded.reviewers, ["bob", "carol"].map(String::from));
+        let plain = store.create(record(0)).await.unwrap();
+        let bytes = rmp_serde::to_vec_named(&plain).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("assignee"));
+        assert!(String::from_utf8_lossy(&bytes).contains("reviewers"));
+        // The pre-field shape: neither key in the bytes, exactly as an older
+        // record was written.
+        let mut old = rmp_serde::from_slice::<serde_json::Value>(&bytes).unwrap();
+        old.as_object_mut().unwrap().remove("reviewers");
+        let old_bytes = rmp_serde::to_vec_named(&old).unwrap();
+        let loaded: PrRecord = rmp_serde::from_slice(&old_bytes).unwrap();
+        assert_eq!(loaded.assignee, None);
+        assert!(loaded.reviewers.is_empty());
+
+        let mut second = record(0);
+        second.reviewers = vec!["carol".to_string(), "dave".to_string()];
+        let second = store.create(second).await.unwrap();
+        let numbers =
+            |records: &[PrRecord]| -> Vec<u64> { records.iter().map(|r| r.number).collect() };
+        let alice = store
+            .list(PrFilters {
+                assignee: Some("alice"),
+                ..PrFilters::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            numbers(&alice),
+            [created.number],
+            "exact match on the field"
+        );
+        let carol = store
+            .list(PrFilters {
+                reviewer: Some("carol"),
+                ..PrFilters::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            numbers(&carol),
+            [second.number, created.number],
+            "membership, newest first"
+        );
+        let nobody = store
+            .list(PrFilters {
+                reviewer: Some("nobody"),
+                ..PrFilters::default()
+            })
+            .await
+            .unwrap();
+        assert!(nobody.is_empty());
+        let composed = store
+            .list(PrFilters {
+                reviewer: Some("carol"),
+                assignee: Some("alice"),
+                ..PrFilters::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(numbers(&composed), [created.number]);
+        assert_eq!(store.list(PrFilters::default()).await.unwrap().len(), 3);
+
+        let wanted = &[plain.number, 999, created.number, created.number];
+        assert_eq!(
+            store.assignees_of(wanted).await.unwrap(),
+            vec![
+                (created.number, Some("alice".to_string())),
+                (plain.number, None)
+            ],
+            "sorted, deduped, unknown skipped"
+        );
+        assert_eq!(
+            store.reviewers_of(wanted).await.unwrap(),
+            vec![
+                (created.number, vec!["bob".to_string(), "carol".to_string()]),
+                (plain.number, Vec::new()),
+            ],
+            "the stored list verbatim; empty for a request with none"
+        );
+
+        // The cascade half, as the registry delete calls it: inside one
+        // write transaction both fields clear, each counted.
+        let txn = store.db.begin_write().unwrap();
+        let cascade = PrStore::clear_person_in(&txn, "alice").unwrap();
+        assert_eq!(
+            cascade,
+            PeopleCascade {
+                assignee: 1,
+                reviewers: 0
+            }
+        );
+        let cascade = PrStore::clear_person_in(&txn, "carol").unwrap();
+        assert_eq!(
+            cascade,
+            PeopleCascade {
+                assignee: 0,
+                reviewers: 2
+            }
+        );
+        txn.commit().unwrap();
+        let first = store.get(created.number).await.unwrap().unwrap();
+        assert_eq!(first.assignee, None);
+        assert_eq!(first.reviewers, ["bob"].map(String::from));
+        let second = store.get(second.number).await.unwrap().unwrap();
+        assert_eq!(second.reviewers, ["dave"].map(String::from));
+        // A record that names the user BOTH ways is counted twice.
+        let mut both = record(0);
+        both.assignee = Some("erin".to_string());
+        both.reviewers = vec!["erin".to_string()];
+        store.create(both).await.unwrap();
+        let txn = store.db.begin_write().unwrap();
+        let cascade = PrStore::clear_person_in(&txn, "erin").unwrap();
+        txn.commit().unwrap();
+        assert_eq!(
+            cascade,
+            PeopleCascade {
+                assignee: 1,
+                reviewers: 1
+            }
+        );
+        assert_eq!(
+            store.list(PrFilters::default()).await.unwrap().len(),
+            4,
+            "a cascade rewrites, it never drops a record"
         );
     }
 }

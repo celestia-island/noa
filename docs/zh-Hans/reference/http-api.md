@@ -21,8 +21,8 @@ GET 仅 admin。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/prs?state=&base=&repo=&milestone=&limit=&offset=` | 全局列表（`state` ∈ open/closed/merged；`milestone` 按里程碑名称精确匹配，空 = 不过滤） |
-| POST | `/prs` | 创建（title、repo、base、head 等；可选 `milestone` = 目录里的里程碑名，目录里没有 → 400 点名） |
+| GET | `/prs?state=&base=&repo=&milestone=&assignee=&reviewer=&limit=&offset=` | 全局列表（`state` ∈ open/closed/merged；`milestone` / `assignee` 按存储的名称精确匹配，`reviewer` = 评审者名单包含该身份；空 = 不过滤） |
+| POST | `/prs` | 创建（title、repo、base、head 等；可选 `milestone` = 目录里的里程碑名，可选 `assignee` / `reviewers` = 用户目录里的身份名——目录里没有、或把创建者自己列为评审者 → 400 点名，什么都不创建） |
 | GET | `/prs/{number}` | 单个 |
 | POST | `/prs/{number}/merge` | 合并（squash/快进；冲突 409 带冲突清单；评审闸未过 422） |
 
@@ -65,7 +65,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | GET | `/users` | 列表（admin） |
 | POST | `/users` | 创建/更新（同名 = 轮换 token 或改角色；`created_us` 保留） |
 | GET | `/users/{name}` | 单个（admin） |
-| DELETE | `/users/{name}` | 删除（admin，不可逆） |
+| DELETE | `/users/{name}` | 删除（admin，不可逆）并**级联**：每一条把 TA 记为 `assignee` 的 PR 清掉该字段、每一份 `reviewers` 名单去掉 TA，与注册表删除在**同一个写事务**里 |
 
 角色：`admin`（全部）/ `operator`（读写）/ `reader`（只读）。字段与校验见
 [权限与用户](../guide/rbac.md)。
@@ -153,6 +153,10 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `milestones.delete` | — | write |
 | `prs.milestone.set` | — | write |
 | `prs.milestone.bulk` | — | read |
+| `prs.assignee.set` | — | write |
+| `prs.reviewers.set` | — | write |
+| `prs.assignee.bulk` | — | read |
+| `prs.reviewers.bulk` | — | read |
 
 参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那十六个方法的结果就是对应 REST 响应的 JSON 体
 （例如 `repos.list` 返回 `{"repos": [...]}`）；其余二十六个方法（仓库引用两个、浏览/比较七个、评审五个、标签六个、里程碑六个）的形状见下。
@@ -301,6 +305,27 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   过滤发生在存储层、分页之前，所以 `limit` / `offset` 作用于过滤后的集合。
 - `prs.create` 多一个可选的 `milestone`：必须是目录里的名称（按大小写不敏感匹配，按小写存储进记录），目录里没有 → 400（RPC 侧
   `-32602` 带 `data.http_status = 400`，消息点名），不创建任何东西。
+人员四个同样只在 RPC 车道，是 `PrRecord` 自身的两个字段（`assignee: string | null`，至多一个；`reviewers: string[]`，去重后按名称排序，
+始终在线上、没有就是 `[]`），所以 `prs.get` / `prs.list` 直接带着它们。里面的每个名字都是**用户注册表里的身份**（`users` 表的已知用户名，或引导身份
+`bootstrap`），从来不是自由文本：注册表里没有 → `-32602` 并点名，什么都不写。PR 的**创建者**（`created_by`，缺失时退回 `author`）**不能**是评审者——
+自审不算评审（合并闸本来就不计 TA 的裁决），把自己列进去同样 `-32602` 点名；把创建者设为经办人则没问题。`reviewers` 原始输入最多 10 个
+（去重**之前**计数，和本车道的每一个上限一样），超了 `-32602` 给出上限。未知 PR 一律 404（`-32602` 带 `data.http_status = 404`）：
+
+- `prs.assignee.set { number, assignee? }`（write）：把该 PR 指派给一个身份，`assignee` 缺省或 `null` = 取消指派；注册表检查与记录改写在
+  **同一个写事务**里完成，注册表里没有该名称 → `-32602` 并点名（记录保持原值）；返回存储后的 **`PrRecord`**（不是包装对象）。
+- `prs.reviewers.set { number, reviewers: string[] }`（write）：**整体替换**该 PR 的评审者名单；输入去重并排序后存储；每个名称都必须是已知身份
+  且不能是创建者，否则 `-32602` 点名（原名单保持不动）；返回存储后的 `PrRecord`（名单已去重排序）。
+- `prs.assignee.bulk { numbers }` / `prs.reviewers.bulk { numbers }`（read）：合并请求列表页用的批量读，规则与 `prs.milestone.bulk` **完全相同**——
+  原始输入超过 200 个（去重之前计数）即 `-32602`；重复折叠、不存在的号码被跳过；返回 `{ entries: [{ number, assignee }] }` /
+  `{ entries: [{ number, reviewers }] }`，条目按 `number` 升序；没有经办人的请求为 `assignee: null`（始终在线上），没有评审者的请求为 `reviewers: []`。
+- `prs.list` 多两个可选过滤参数 `assignee`（按**存储的名称精确匹配**）与 `reviewer`（名单**包含**该身份；REST 的 `?assignee=` / `?reviewer=` 同形）：
+  缺省或空串 = 不过滤；过滤发生在存储层、分页之前，所以 `limit` / `offset` 作用于过滤后的集合，并与 `state` / `milestone` 等彼此组合。
+- `prs.create` 多两个可选成员 `assignee` 与 `reviewers`，规则与上面完全相同（注册表检查与创建在**同一个写事务**里）：注册表里没有、创建者自列评审者、
+  或超过 10 个评审者 → 400（RPC 侧 `-32602` 带 `data.http_status = 400`，消息点名），不创建任何东西。
+- **删除用户会级联**：`DELETE /api/v1/users/{name}`（仅 REST，admin）在删掉注册表行的**同一个写事务**里，把每一条把 TA 记为 `assignee` 的 PR 清掉该字段、
+  每一份 `reviewers` 名单去掉 TA（两张表一起提交，要么都成要么都不成），所以 RPC 这边永远读不到悬空的名字；清掉的是字段本身而不是隐藏——
+  同名用户重建后，任何 PR 都不会重新指回 TA。两个计数（作为经办人 / 作为评审者各清掉多少条）是注册表这次删除的返回值；REST 仍是裸 204
+  （204 不带响应体）。
 `#[derive(TS)]` 在 `cargo test` 时导出到 `packages/webui/src/bindings/`（每类型一个文件），
 测试还会核对 bindings 目录里的文件与 `#[ts(export_to)]` 声明**完全一致**（无缺、无孤儿）。
 改了 Rust 结构而不提交生成的 TS，CI 会红。

@@ -13,7 +13,8 @@ use crate::{
     object::{ObjectStore, TreeId},
     server::{
         policy::{merged_unreadable_reason, unreadable_reason, PolicyRead, POLICY_PATH},
-        pr_store::{PrRecord, PrStore},
+        pr_people,
+        pr_store::{PrFilters, PrRecord, PrStore},
         review_store::ReviewGate,
         user_registry::Identity,
     },
@@ -46,6 +47,19 @@ pub struct CreatePrBody {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub milestone: Option<String>,
+    /// The identity the new request is assigned to: a KNOWN user name, or
+    /// `bootstrap`. Absent = unassigned; an unknown name is a 400 naming it,
+    /// and nothing is created.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub assignee: Option<String>,
+    /// The identities asked to review the new request: each a KNOWN user
+    /// name or `bootstrap`, never the request's own author, at most 10 raw
+    /// entries. Stored distinct and sorted; an unknown name is a 400 naming
+    /// it, and nothing is created. Absent or `null` = no reviewers.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reviewers: Option<Vec<String>>,
 }
 
 #[derive(serde::Deserialize, ts_rs::TS)]
@@ -107,10 +121,14 @@ fn not_found(msg: impl ToString) -> (StatusCode, Json<serde_json::Value>) {
     )
 }
 
-/// A milestone-store refusal (an unknown milestone) is the handler's 400
-/// carrying the store's message; any other error is the generic 500.
-fn milestone_refusal(error: anyhow::Error, context: &str) -> (StatusCode, Json<serde_json::Value>) {
-    match crate::server::milestone_store::refusal_message(&error) {
+/// A milestone-store refusal (an unknown milestone) or a people refusal
+/// (an unknown user, the author as a reviewer, too many reviewers) is the
+/// handler's 400 carrying the store's message; any other error is the
+/// generic 500.
+fn store_refusal(error: anyhow::Error, context: &str) -> (StatusCode, Json<serde_json::Value>) {
+    match crate::server::milestone_store::refusal_message(&error)
+        .or_else(|| pr_people::refusal_message(&error))
+    {
         Some(message) => bad_request(message),
         None => err_json(format!("{context}: {error}")),
     }
@@ -158,6 +176,14 @@ pub async fn create_pr(
         Some(name) if !name.is_empty() => Some(name.to_string()),
         _ => None,
     };
+    // The people fields are checked against the user registry in the SAME
+    // transaction as the create (`pr_people::check_in` under
+    // `MilestoneStore::create_pr`), so an unknown name refuses the create
+    // and nothing is written. The cap is checked here, before the create's
+    // transaction: a refusal that needs no store must not take the writer
+    // lock.
+    let reviewers = pr_people::canonical_reviewers(body.reviewers.as_deref().unwrap_or(&[]))
+        .map_err(|refusal| bad_request(refusal.to_string()))?;
 
     let record = state
         .milestone_store
@@ -175,13 +201,18 @@ pub async fn create_pr(
                 author: body.author,
                 created_at: jiff::Timestamp::now().as_second(),
                 milestone: None,
+                assignee: body
+                    .assignee
+                    .map(|name| name.trim().to_string())
+                    .filter(|name| !name.is_empty()),
+                reviewers,
                 merge_snapshot: None,
                 metadata: body.metadata,
             },
             milestone.as_deref(),
         )
         .await
-        .map_err(|error| milestone_refusal(error, "pull request create"))?;
+        .map_err(|error| store_refusal(error, "pull request create"))?;
     Ok((StatusCode::CREATED, Json(record)))
 }
 
@@ -214,17 +245,35 @@ pub struct ListPrsParams {
     /// empty = no filter.
     #[ts(optional = nullable)]
     pub milestone: Option<String>,
+    /// Exact match on the request's assignee (an identity name); absent or
+    /// empty = no filter.
+    #[ts(optional = nullable)]
+    pub assignee: Option<String>,
+    /// Membership: the request's `reviewers` names this identity; absent or
+    /// empty = no filter.
+    #[ts(optional = nullable)]
+    pub reviewer: Option<String>,
 }
 
-/// The milestone filter as the store takes it: absent, empty or blank
-/// means "no filter" (the REST query string's `?milestone=` spells it
-/// either way); otherwise the trimmed spelling, matched exactly.
-fn milestone_filter(params: &ListPrsParams) -> Option<&str> {
-    params
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|milestone| !milestone.is_empty())
+/// A text filter as the store takes it: absent, empty or blank means
+/// "no filter" (the REST query string spells `?milestone=`,
+/// `?assignee=` and `?reviewer=` either way); otherwise the trimmed
+/// spelling, matched exactly.
+fn text_filter(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|value| !value.is_empty())
+}
+
+/// Every filter of one list request as the store takes them; `repo` is
+/// passed separately because the repo-scoped route pins it in the path.
+fn store_filters<'a>(params: &'a ListPrsParams, repo: Option<&'a str>) -> PrFilters<'a> {
+    PrFilters {
+        repo,
+        base: params.base.as_deref(),
+        state: params.state.as_deref(),
+        milestone: text_filter(params.milestone.as_deref()),
+        assignee: text_filter(params.assignee.as_deref()),
+        reviewer: text_filter(params.reviewer.as_deref()),
+    }
 }
 
 /// Repo-scoped PR listing (W2b): `/api/v1/repos/{name}/prs`.
@@ -288,12 +337,7 @@ pub async fn list_repo_prs(
     }
     let store = pr_store(&state);
     let mut records = store
-        .list(
-            Some(&name),
-            params.base.as_deref(),
-            params.state.as_deref(),
-            milestone_filter(&params),
-        )
+        .list(store_filters(&params, Some(&name)))
         .await
         .map_err(err_json)?;
     let start = params.offset.min(records.len());
@@ -315,12 +359,7 @@ pub async fn list_prs(
     validate_state(params.state.as_deref())?;
     let store = pr_store(&state);
     let mut records = store
-        .list(
-            params.repo.as_deref(),
-            params.base.as_deref(),
-            params.state.as_deref(),
-            milestone_filter(&params),
-        )
+        .list(store_filters(&params, params.repo.as_deref()))
         .await
         .map_err(err_json)?;
     let start = params.offset.min(records.len());

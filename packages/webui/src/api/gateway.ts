@@ -51,9 +51,16 @@ import type {
   PrLabelsSetResult,
   PrComment,
   PrCommentCreateParams,
+  PrAssigneeBulkResult,
+  PrAssigneeEntry,
+  PrAssigneeSetParams,
   PrNumberParams,
+  PrPeopleBulkParams,
   PrReview,
   PrReviewSubmitParams,
+  PrReviewersBulkResult,
+  PrReviewersEntry,
+  PrReviewersSetParams,
   RegisterRepoBody,
   RepoCommitsParams,
   RepoCommitsResult,
@@ -88,6 +95,12 @@ export interface CreateMergeRequestInput {
   repo?: string;
   /** An optional catalog milestone (`prs.create` refuses an unknown one). */
   milestone?: string;
+  /** An optional assignee: a KNOWN user name or `bootstrap` (`prs.create`
+   *  refuses an unknown one with 400 and creates nothing). */
+  assignee?: string;
+  /** Optional reviewers: known user names, never the signed-in creator, at
+   *  most 10 raw entries; stored distinct and sorted. */
+  reviewers?: string[];
 }
 
 export interface RegisterProjectInput {
@@ -124,9 +137,17 @@ export interface NoaGateway {
   listProjects(): Promise<ProjectRecord[]>;
   getProject(name: string): Promise<ProjectRecord>;
   registerProject(input: RegisterProjectInput): Promise<ProjectRecord>;
-  /** The server-wide or scoped list; `milestone` is an exact match on the
-   *  request's milestone name (absent / empty = no filter). */
-  listMergeRequests(params?: { repo?: string; state?: string; base?: string; milestone?: string }): Promise<MergeRequestRecord[]>;
+  /** The server-wide or scoped list; `milestone` and `assignee` are exact
+   *  matches on the stored names, `reviewer` a membership in the reviewer
+   *  list (absent / empty = no filter, applied before pagination). */
+  listMergeRequests(params?: {
+    repo?: string;
+    state?: string;
+    base?: string;
+    milestone?: string;
+    assignee?: string;
+    reviewer?: string;
+  }): Promise<MergeRequestRecord[]>;
   getMergeRequest(number: number): Promise<MergeRequestRecord>;
   createMergeRequest(input: CreateMergeRequestInput): Promise<MergeRequestRecord>;
   mergeMergeRequest(number: number, squash: boolean): Promise<MergeRequestRecord>;
@@ -191,6 +212,20 @@ export interface NoaGateway {
    *  labels.bulk rules: duplicates collapse, unknown numbers are skipped by
    *  the server; entries sort by number, `null` for a request with none. */
   listPrMilestonesBulk(numbers: number[]): Promise<PrMilestoneEntry[]>;
+  /** Assign one request, or unassign it (`prs.assignee.set`); the name must
+   *  be a known user or `bootstrap`. Resolves with the stored record, so the
+   *  page adopts it instead of re-reading. */
+  setPrAssignee(number: number, assignee: string | null): Promise<MergeRequestRecord>;
+  /** Replace the request's whole reviewer list (`prs.reviewers.set`); every
+   *  name must be a known user or `bootstrap`, none the request's author, at
+   *  most 10. Resolves with the stored record (the list sorted). */
+  setPrReviewers(number: number, reviewers: string[]): Promise<MergeRequestRecord>;
+  /** Many requests' assignees in one read (`prs.assignee.bulk`), under the
+   *  labels.bulk rules; `null` for an unassigned request. */
+  listPrAssigneesBulk(numbers: number[]): Promise<PrAssigneeEntry[]>;
+  /** Many requests' reviewers in one read (`prs.reviewers.bulk`), under the
+   *  labels.bulk rules; the stored list verbatim, empty = none. */
+  listPrReviewersBulk(numbers: number[]): Promise<PrReviewersEntry[]>;
   /** One snapshot record by id (`snapshots.get`) -- the typed lookup the
    *  browse tree needs to resolve a snapshot's tree hash. */
   getSnapshot(params: SnapshotGetParams): Promise<SnapshotRecord>;
@@ -560,7 +595,12 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
           base: params.base,
           state: params.state,
           milestone: params.milestone,
-        } satisfies Pick<ListPrsParams, "repo" | "base" | "state" | "milestone">),
+          assignee: params.assignee,
+          reviewer: params.reviewer,
+        } satisfies Pick<
+          ListPrsParams,
+          "repo" | "base" | "state" | "milestone" | "assignee" | "reviewer"
+        >),
       ),
     getMergeRequest: (number) => invoke<MergeRequestRecord>("prs.get", { number } satisfies PrNumberParams),
     createMergeRequest: (input) => invoke<MergeRequestRecord>("prs.create", input satisfies CreatePrBody),
@@ -649,6 +689,26 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
       const result = await invoke<PrMilestoneBulkResult>("prs.milestone.bulk", {
         numbers,
       } satisfies PrMilestoneBulkParams);
+      return result?.entries ?? [];
+    },
+    setPrAssignee: (number, assignee) =>
+      // null is sent explicitly: the server reads null and absent alike.
+      invoke<MergeRequestRecord>("prs.assignee.set", { number, assignee } satisfies PrAssigneeSetParams),
+    setPrReviewers: (number, reviewers) =>
+      invoke<MergeRequestRecord>("prs.reviewers.set", {
+        number,
+        reviewers,
+      } satisfies PrReviewersSetParams),
+    listPrAssigneesBulk: async (numbers) => {
+      const result = await invoke<PrAssigneeBulkResult>("prs.assignee.bulk", {
+        numbers,
+      } satisfies PrPeopleBulkParams);
+      return result?.entries ?? [];
+    },
+    listPrReviewersBulk: async (numbers) => {
+      const result = await invoke<PrReviewersBulkResult>("prs.reviewers.bulk", {
+        numbers,
+      } satisfies PrPeopleBulkParams);
       return result?.entries ?? [];
     },
     getSnapshot: (params) => invoke<SnapshotRecord>("snapshots.get", params satisfies SnapshotGetParams),

@@ -16,4 +16,14 @@ export type ListPrsParams = { limit: number, offset: number, repo?: string | nul
  * Exact match on the request's milestone (a catalog name); absent or
  * empty = no filter.
  */
-milestone?: string | null, };
+milestone?: string | null, 
+/**
+ * Exact match on the request's assignee (an identity name); absent or
+ * empty = no filter.
+ */
+assignee?: string | null, 
+/**
+ * Membership: the request's `reviewers` names this identity; absent or
+ * empty = no filter.
+ */
+reviewer?: string | null, };
