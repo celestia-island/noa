@@ -260,7 +260,15 @@ impl UserRegistry {
                 if !Self::remove_in(&txn, &name)? {
                     return Ok(None);
                 }
-                crate::server::pr_store::PrStore::clear_person_in(&txn, &name)?
+                let mut cascade = crate::server::pr_store::PrStore::clear_person_in(&txn, &name)?;
+                // The identity's verdicts and comments go in the SAME
+                // transaction: a deleted reviewer's approval must stop
+                // counting and a re-created name must not inherit it.
+                cascade.verdicts =
+                    crate::server::review_store::ReviewStore::clear_person_in(&txn, &name)?;
+                cascade.comments =
+                    crate::server::review_store::ReviewStore::clear_comments_in(&txn, &name)?;
+                cascade
             };
             txn.commit()?;
             Ok(Some(cascade))

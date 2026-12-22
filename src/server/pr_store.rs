@@ -416,6 +416,11 @@ pub struct PeopleCascade {
     pub assignee: u32,
     /// Requests whose `reviewers` named the user and dropped them.
     pub reviewers: u32,
+    /// Review verdicts the user cast, removed so a deleted identity's
+    /// approval stops counting (and their change request stops vetoing).
+    pub verdicts: u32,
+    /// Comments the user posted, removed with them.
+    pub comments: u32,
 }
 
 #[cfg(test)]
@@ -752,7 +757,9 @@ mod tests {
             cascade,
             PeopleCascade {
                 assignee: 1,
-                reviewers: 0
+                reviewers: 0,
+                verdicts: 0,
+                comments: 0
             }
         );
         let cascade = PrStore::clear_person_in(&txn, "carol").unwrap();
@@ -760,7 +767,9 @@ mod tests {
             cascade,
             PeopleCascade {
                 assignee: 0,
-                reviewers: 2
+                reviewers: 2,
+                verdicts: 0,
+                comments: 0
             }
         );
         txn.commit().unwrap();
@@ -781,7 +790,9 @@ mod tests {
             cascade,
             PeopleCascade {
                 assignee: 1,
-                reviewers: 1
+                reviewers: 1,
+                verdicts: 0,
+                comments: 0
             }
         );
         assert_eq!(

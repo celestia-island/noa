@@ -488,4 +488,37 @@ describe("merge request people", () => {
       wrapper.unmount();
     }
   });
+  it("disables the reviewers checklist when the re-read on Edit fails", async () => {
+    const shelf: Shelf = { users: [ADA, BOB, CAROL], record: { reviewers: ["bob"] } };
+    const base = responder(shelf);
+    hub.respond = (call: RecordedCall) => {
+      // The mount read succeeds; the re-read on Edit fails.
+      if (call.method === "users.list" && hub.count("users.list") > 1) {
+        throw internalRefusal("users.list");
+      }
+      return base(call);
+    };
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    useSessionStore().identity = { name: "ada", role: "operator" };
+    const { wrapper } = await mountPage(pinia);
+    try {
+      await lineButton(wrapper, "reviewers", "Edit")!.trigger("click");
+      await settle(4);
+      // The checklist and its Save stay disabled: a failed registry read
+      // must not seed an empty set that would wipe the real reviewers.
+      const boxes = wrapper.findAll(".noa-people-options input[type=checkbox]");
+      expect(boxes.length).toBeGreaterThan(0);
+      for (const box of boxes) {
+        expect(box.attributes("disabled")).toBeDefined();
+      }
+      const save = wrapper.findAll(".noa-people-reviewers-editor button").find((b) => b.classes().includes("hk-btn-primary"));
+      expect(save, "the editor Save exists").toBeTruthy();
+      expect(save!.attributes("disabled")).toBeDefined();
+      expect(hub.count("prs.reviewers.set")).toBe(0);
+      expect(shelf.record.reviewers).toEqual(["bob"]);
+    } finally {
+      wrapper.unmount();
+    }
+  });
 });

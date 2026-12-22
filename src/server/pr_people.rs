@@ -448,6 +448,8 @@ mod tests {
             PeopleCascade {
                 assignee: 1,
                 reviewers: 1,
+                verdicts: 0,
+                comments: 0,
             },
             "both fields on one request"
         );
@@ -463,7 +465,9 @@ mod tests {
             carol,
             PeopleCascade {
                 assignee: 0,
-                reviewers: 2
+                reviewers: 2,
+                verdicts: 0,
+                comments: 0
             }
         );
         assert!(get(&state, first.number).await.reviewers.is_empty());
@@ -475,7 +479,9 @@ mod tests {
             dave,
             PeopleCascade {
                 assignee: 0,
-                reviewers: 1
+                reviewers: 1,
+                verdicts: 0,
+                comments: 0
             }
         );
         assert!(state.user_registry.delete("dave").await.unwrap().is_none());

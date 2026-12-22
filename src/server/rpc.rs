@@ -8954,6 +8954,8 @@ mod tests {
             PeopleCascade {
                 assignee: 0,
                 reviewers: 2,
+                verdicts: 0,
+                comments: 0,
             }
         );
         // The REST delete cascades the same way (204, admin).
@@ -9003,6 +9005,53 @@ mod tests {
         assert_eq!(record["result"]["assignee"], JsonValue::Null, "{record}");
         let listed = body_get(&app, "prs.list", json!({ "assignee": "op" })).await;
         assert!(listed["result"].as_array().unwrap().is_empty());
+    }
+
+    /// Deleting a user removes their review verdicts and comments in the
+    /// same transaction: a dead identity's approval no longer counts toward
+    /// the summary and their change request no longer blocks.
+    #[tokio::test]
+    async fn a_user_delete_clears_their_verdicts_and_comments() {
+        let (_tmp, app, _reader, operator, state) = fixture_with_operator().await;
+        let number = seed_reviewable_pr(&state).await;
+        // The operator casts a change request plus a comment on the request.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.review.submit",
+                json!({ "number": number, "verdict": "changes_requested" }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.comments.create",
+                json!({ "number": number, "body": "please fix" }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let summary = body_get(&app, "prs.review.summary", json!({ "number": number })).await;
+        assert_eq!(summary["result"]["changes_requested"], 1, "{summary}");
+        let comments = body_get(&app, "prs.comments.list", json!({ "number": number })).await;
+        assert_eq!(comments["result"]["comments"].as_array().unwrap().len(), 1);
+        // Delete the operator (admin REST route): verdict, comment and any
+        // people fields go together, and the counts name them.
+        let (status, _body) = rest(&app, "DELETE", "/api/v1/users/op", TOKEN).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let summary = body_get(&app, "prs.review.summary", json!({ "number": number })).await;
+        assert_eq!(summary["result"]["changes_requested"], 0, "{summary}");
+        assert_eq!(summary["result"]["approvals"], 0, "{summary}");
+        let comments = body_get(&app, "prs.comments.list", json!({ "number": number })).await;
+        assert_eq!(comments["result"]["comments"], json!([]), "{comments}");
+        let reviews = body_get(&app, "prs.reviews.list", json!({ "number": number })).await;
+        assert_eq!(reviews["result"]["reviews"], json!([]), "{reviews}");
     }
 
     /// Binding files the `ts(export_to = ...)` attribute declares into the

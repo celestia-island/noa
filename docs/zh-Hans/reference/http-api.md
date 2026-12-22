@@ -65,7 +65,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | GET | `/users` | 列表（admin） |
 | POST | `/users` | 创建/更新（同名 = 轮换 token 或改角色；`created_us` 保留） |
 | GET | `/users/{name}` | 单个（admin） |
-| DELETE | `/users/{name}` | 删除（admin，不可逆）并**级联**：每一条把 TA 记为 `assignee` 的 PR 清掉该字段、每一份 `reviewers` 名单去掉 TA，与注册表删除在**同一个写事务**里 |
+| DELETE | `/users/{name}` | 删除（admin，不可逆）并**级联**：每一条把 TA 记为 `assignee` 的 PR 清掉该字段、每一份 `reviewers` 名单去掉 TA、并删掉 TA 的全部评审裁决与评论，与注册表删除在**同一个写事务**里 |
 
 角色：`admin`（全部）/ `operator`（读写）/ `reader`（只读）。字段与校验见
 [权限与用户](../guide/rbac.md)。
@@ -159,7 +159,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `prs.reviewers.bulk` | — | read |
 
 参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那十六个方法的结果就是对应 REST 响应的 JSON 体
-（例如 `repos.list` 返回 `{"repos": [...]}`）；其余二十六个方法（仓库引用两个、浏览/比较七个、评审五个、标签六个、里程碑六个）的形状见下。
+（例如 `repos.list` 返回 `{"repos": [...]}`）；其余三十个方法（仓库引用两个、浏览/比较七个、评审五个、标签六个、里程碑六个、人员四个）的形状见下。
 
 浏览/比较七个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`、`diff.file`
 在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
@@ -323,9 +323,9 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
 - `prs.create` 多两个可选成员 `assignee` 与 `reviewers`，规则与上面完全相同（注册表检查与创建在**同一个写事务**里）：注册表里没有、创建者自列评审者、
   或超过 10 个评审者 → 400（RPC 侧 `-32602` 带 `data.http_status = 400`，消息点名），不创建任何东西。
 - **删除用户会级联**：`DELETE /api/v1/users/{name}`（仅 REST，admin）在删掉注册表行的**同一个写事务**里，把每一条把 TA 记为 `assignee` 的 PR 清掉该字段、
-  每一份 `reviewers` 名单去掉 TA（两张表一起提交，要么都成要么都不成），所以 RPC 这边永远读不到悬空的名字；清掉的是字段本身而不是隐藏——
-  同名用户重建后，任何 PR 都不会重新指回 TA。两个计数（作为经办人 / 作为评审者各清掉多少条）是注册表这次删除的返回值；REST 仍是裸 204
-  （204 不带响应体）。
+  每一份 `reviewers` 名单去掉 TA，并且**删掉 TA 投下的全部评审裁决与评论**（`pr_reviews` / `pr_comments` 行）——全部与注册表删除在**同一个写事务**里提交（要么都成要么都不成），
+  所以已删除评审者的批准不再计数、请求修改不再否决，RPC 这边也不再读到悬空的名字；清掉的是字段本身而不是隐藏——同名用户重建后，任何 PR 都不会重新指回 TA。
+  四个计数（作为经办人 / 作为评审者清掉多少条、删掉多少条裁决与评论）是注册表这次删除的返回值；REST 仍是裸 204（204 不带响应体）。
 `#[derive(TS)]` 在 `cargo test` 时导出到 `packages/webui/src/bindings/`（每类型一个文件），
 测试还会核对 bindings 目录里的文件与 `#[ts(export_to)]` 声明**完全一致**（无缺、无孤儿）。
 改了 Rust 结构而不提交生成的 TS，CI 会红。
