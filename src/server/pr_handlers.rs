@@ -40,6 +40,12 @@ pub struct CreatePrBody {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub metadata: Option<PrMetadata>,
+    /// The milestone the new request belongs to: a catalog name (matched
+    /// case-insensitively; stored canonical). Absent = none; a name the
+    /// catalog does not hold is a 400 naming it, and nothing is created.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub milestone: Option<String>,
 }
 
 #[derive(serde::Deserialize, ts_rs::TS)]
@@ -134,6 +140,25 @@ pub async fn create_pr(
         .map_err(err_json)?
         .ok_or_else(|| not_found(format!("head workspace not found: {}", body.head)))?;
 
+    // A milestone must exist in the catalog: the record stores its
+    // canonical (lowercase) name, and an unknown one names itself in the
+    // refusal. The check and the create are two transactions; the only
+    // window is a milestone deleted in between, whose cascade then simply
+    // finds no record to clear -- harmless, and the field reads back as
+    // a name the catalog lacks (which the console paints as such).
+    let milestone = match body.milestone.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => {
+            let Some(found) = state.milestone_store.get(name).await.map_err(err_json)? else {
+                return Err(bad_request(format!(
+                    "unknown milestone '{}'",
+                    name.chars().take(64).collect::<String>()
+                )));
+            };
+            Some(found.name)
+        }
+        _ => None,
+    };
+
     let store = pr_store(&state);
     let record = store
         .create(PrRecord {
@@ -148,6 +173,7 @@ pub async fn create_pr(
             created_by: Some(identity.name),
             author: body.author,
             created_at: jiff::Timestamp::now().as_second(),
+            milestone,
             merge_snapshot: None,
             metadata: body.metadata,
         })
@@ -181,6 +207,21 @@ pub struct ListPrsParams {
     pub base: Option<String>,
     #[ts(optional = nullable)]
     pub state: Option<String>,
+    /// Exact match on the request's milestone (a catalog name); absent or
+    /// empty = no filter.
+    #[ts(optional = nullable)]
+    pub milestone: Option<String>,
+}
+
+/// The milestone filter as the store takes it: absent, empty or blank
+/// means "no filter" (the REST query string's `?milestone=` spells it
+/// either way); otherwise the trimmed spelling, matched exactly.
+fn milestone_filter(params: &ListPrsParams) -> Option<&str> {
+    params
+        .milestone
+        .as_deref()
+        .map(str::trim)
+        .filter(|milestone| !milestone.is_empty())
 }
 
 /// Repo-scoped PR listing (W2b): `/api/v1/repos/{name}/prs`.
@@ -244,7 +285,12 @@ pub async fn list_repo_prs(
     }
     let store = pr_store(&state);
     let mut records = store
-        .list(Some(&name), params.base.as_deref(), params.state.as_deref())
+        .list(
+            Some(&name),
+            params.base.as_deref(),
+            params.state.as_deref(),
+            milestone_filter(&params),
+        )
         .await
         .map_err(err_json)?;
     let start = params.offset.min(records.len());
@@ -270,6 +316,7 @@ pub async fn list_prs(
             params.repo.as_deref(),
             params.base.as_deref(),
             params.state.as_deref(),
+            milestone_filter(&params),
         )
         .await
         .map_err(err_json)?;

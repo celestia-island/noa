@@ -7,7 +7,8 @@
 // Switching REPLACES the entry (the console's convention, like every other
 // tab query), so Back leaves the page rather than walking the sections.
 //
-//   overview — the request's own record: description, labels + facts rail,
+//   overview — the request's own record: description, labels, the one
+//              milestone, and the facts rail,
 //   commits  — the DERIVED commit list: the server has no per-workspace
 //              history endpoint yet, but every snapshot record carries the
 //              workspace it was committed to, so the branch's own snapshots
@@ -64,6 +65,7 @@ import { useT } from "@/i18n";
 import { MrChanges } from "./MrChanges";
 import { MrDiscussion, firstBlockingReason, gatePill } from "./MrDiscussion";
 import { MrLabels } from "./MrLabels";
+import { MrMilestone } from "./MrMilestone";
 import "./merge.scss";
 
 type MrJob = "merge" | "close";
@@ -376,6 +378,15 @@ export default defineComponent({
               <p class="noa-muted">{t("mr.detail.noBody")}</p>
             )}
             <MrLabels number={record.number} />
+            {/* The milestone is a field of the record: the lane adopts the
+                record the set answers with, like merge / close do. */}
+            <MrMilestone
+              number={record.number}
+              milestone={record.milestone ?? null}
+              onSet={(next) => {
+                lane.data.value = next;
+              }}
+            />
             <div class="noa-review-actions">{renderReviewChip()}</div>
           </HkCard>
           <HkCard>

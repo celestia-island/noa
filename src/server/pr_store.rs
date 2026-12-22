@@ -42,6 +42,15 @@ pub struct PrRecord {
     /// Unix seconds.
     #[ts(type = "number")]
     pub created_at: i64,
+    /// The ONE milestone the request belongs to: the catalog's canonical
+    /// (lowercase) name. Absent = none. Set on create (`CreatePrBody`'s
+    /// `milestone`, which must exist in the catalog) and through
+    /// `prs.milestone.set`; deleting the catalog row CLEARS it on every
+    /// request naming it (`milestone_store::delete`, one transaction), so
+    /// a record never points past the catalog for longer than that write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub milestone: Option<String>,
     /// Snapshot id produced by the server-side merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_snapshot: Option<String>,
@@ -132,16 +141,70 @@ impl PrStore {
         .await?
     }
 
+    /// Read one record INSIDE a caller's write transaction: the milestone
+    /// lane edits a record's `milestone` field in the same transaction that
+    /// checks the catalog (`milestone_store::set_on_pr`), so a concurrent
+    /// delete of that milestone cannot slip between the check and the
+    /// write. The caller owns the commit.
+    pub(crate) fn read_in(txn: &redb::WriteTransaction, number: u64) -> Result<Option<PrRecord>> {
+        let table = txn.open_table(PRS)?;
+        // Copy the bytes out so the row guard is gone before the caller
+        // touches the transaction again.
+        let Some(bytes) = table.get(number)?.map(|guard| guard.value().to_vec()) else {
+            return Ok(None);
+        };
+        Ok(Some(rmp_serde::from_slice(&bytes)?))
+    }
+
+    /// Write one record INSIDE a caller's write transaction (see
+    /// [`Self::read_in`]); the caller owns the commit.
+    pub(crate) fn write_in(txn: &redb::WriteTransaction, record: &PrRecord) -> Result<()> {
+        let mut table = txn.open_table(PRS)?;
+        let data = rmp_serde::to_vec_named(record)?;
+        table.insert(record.number, data.as_slice())?;
+        Ok(())
+    }
+
+    /// Clear the `milestone` field on every record naming `name`, inside
+    /// the caller's write transaction -- the cascade half of
+    /// `milestone_store::delete`. Returns how many records changed; a
+    /// record that never named it is not rewritten.
+    pub(crate) fn clear_milestone_in(txn: &redb::WriteTransaction, name: &str) -> Result<u32> {
+        let mut table = txn.open_table(PRS)?;
+        let mut touched: Vec<u64> = Vec::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            let record: PrRecord = rmp_serde::from_slice(value.value())?;
+            if record.milestone.as_deref() == Some(name) {
+                touched.push(key.value());
+            }
+        }
+        // Collect first, mutate after: a write during an open iteration
+        // would invalidate the cursor.
+        for number in &touched {
+            let Some(bytes) = table.get(*number)?.map(|guard| guard.value().to_vec()) else {
+                continue;
+            };
+            let mut record: PrRecord = rmp_serde::from_slice(&bytes)?;
+            record.milestone = None;
+            let data = rmp_serde::to_vec_named(&record)?;
+            table.insert(*number, data.as_slice())?;
+        }
+        Ok(touched.len() as u32)
+    }
+
     pub async fn list(
         &self,
         repo: Option<&str>,
         base: Option<&str>,
         state: Option<&str>,
+        milestone: Option<&str>,
     ) -> Result<Vec<PrRecord>> {
         let db = self.db.clone();
         let repo = repo.map(str::to_string);
         let base = base.map(str::to_string);
         let state = state.map(str::to_string);
+        let milestone = milestone.map(str::to_string);
         tokio::task::spawn_blocking(move || {
             let txn = db.begin_read()?;
             let table = txn.open_table(PRS)?;
@@ -164,10 +227,45 @@ impl PrStore {
                         continue;
                     }
                 }
+                // Exact match on the canonical name. An empty string is the
+                // query string's "no filter"; the handlers normalise it
+                // away, so it is never matched literally here.
+                if let Some(m) = &milestone {
+                    if record.milestone.as_deref() != Some(m.as_str()) {
+                        continue;
+                    }
+                }
                 records.push(record);
             }
             records.sort_by_key(|r| std::cmp::Reverse(r.number));
             Ok(records)
+        })
+        .await?
+    }
+
+    /// The milestone of many requests in ONE read, for the merge-request
+    /// list's column: one entry per stored request named (sorted by
+    /// number, duplicates collapsed, unknown numbers skipped), each
+    /// carrying that record's `milestone` (`None` for a request with none).
+    /// A name the catalog no longer holds is passed through verbatim --
+    /// the page decides how to paint it; the store never invents a record.
+    pub async fn milestones_of(&self, numbers: &[u64]) -> Result<Vec<(u64, Option<String>)>> {
+        let db = self.db.clone();
+        let mut wanted = numbers.to_vec();
+        wanted.sort_unstable();
+        wanted.dedup();
+        tokio::task::spawn_blocking(move || {
+            let txn = db.begin_read()?;
+            let table = txn.open_table(PRS)?;
+            let mut out = Vec::with_capacity(wanted.len());
+            for number in wanted {
+                let Some(bytes) = table.get(number)?.map(|guard| guard.value().to_vec()) else {
+                    continue;
+                };
+                let record: PrRecord = rmp_serde::from_slice(&bytes)?;
+                out.push((number, record.milestone));
+            }
+            Ok(out)
         })
         .await?
     }
@@ -191,9 +289,17 @@ mod tests {
             author: "lab".to_string(),
             created_by: Some("lab".to_string()),
             created_at: 100,
+            milestone: None,
             merge_snapshot: None,
             metadata: None,
         }
+    }
+
+    /// A record pointed at a milestone, for the filter and bulk tests.
+    fn record_on(number: u64, milestone: &str) -> PrRecord {
+        let mut r = record(number);
+        r.milestone = Some(milestone.to_string());
+        r
     }
 
     async fn store() -> (tempfile::TempDir, PrStore) {
@@ -246,15 +352,69 @@ mod tests {
         r.base = "release".to_string();
         store.create(r).await.unwrap();
 
-        assert_eq!(store.list(None, None, None).await.unwrap().len(), 2);
-        assert_eq!(store.list(None, None, Some("open")).await.unwrap().len(), 1);
+        assert_eq!(store.list(None, None, None, None).await.unwrap().len(), 2);
         assert_eq!(
-            store.list(None, Some("release"), None).await.unwrap().len(),
+            store
+                .list(None, None, Some("open"), None)
+                .await
+                .unwrap()
+                .len(),
             1
         );
         assert_eq!(
-            store.list(Some("other"), None, None).await.unwrap().len(),
+            store
+                .list(None, Some("release"), None, None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list(Some("other"), None, None, None)
+                .await
+                .unwrap()
+                .len(),
             0
+        );
+    }
+
+    /// The milestone filter is an exact match on the canonical name and
+    /// composes with the other filters; no filter returns everything, and
+    /// the bulk read answers one entry per stored request, sorted.
+    #[tokio::test]
+    async fn test_milestone_filter_and_bulk_read() {
+        let (_tmp, store) = store().await;
+        store.create(record_on(0, "v1")).await.unwrap();
+        store.create(record(0)).await.unwrap();
+        store
+            .create(PrRecord {
+                state: "closed".to_string(),
+                ..record_on(0, "v1")
+            })
+            .await
+            .unwrap();
+
+        let v1 = store.list(None, None, None, Some("v1")).await.unwrap();
+        assert_eq!(v1.iter().map(|r| r.number).collect::<Vec<_>>(), [3, 1]);
+        assert!(store
+            .list(None, None, None, Some("v2"))
+            .await
+            .unwrap()
+            .is_empty());
+        // Composes with the state filter.
+        let open = store
+            .list(None, None, Some("open"), Some("v1"))
+            .await
+            .unwrap();
+        assert_eq!(open.iter().map(|r| r.number).collect::<Vec<_>>(), [1]);
+        assert_eq!(store.list(None, None, None, None).await.unwrap().len(), 3);
+
+        let bulk = store.milestones_of(&[2, 999, 1, 1]).await.unwrap();
+        assert_eq!(
+            bulk,
+            vec![(1, Some("v1".to_string())), (2, None)],
+            "sorted, deduped, unknown skipped"
         );
     }
 
@@ -296,6 +456,36 @@ mod tests {
         assert_eq!(
             loaded.metadata.unwrap().model.as_deref(),
             Some("deepseek/deepseek-chat")
+        );
+    }
+
+    /// `milestone` is a plain optional on the record: it survives the
+    /// round-trip, a record written before the field existed (no key in the
+    /// bytes) decodes with `None`, and the cascade clears it in place.
+    #[tokio::test]
+    async fn test_milestone_roundtrip_and_cascade_clear() {
+        let (_tmp, store) = store().await;
+        let created = store.create(record_on(0, "v1")).await.unwrap();
+        assert_eq!(created.milestone.as_deref(), Some("v1"));
+        assert_eq!(
+            store.get(created.number).await.unwrap().unwrap().milestone,
+            Some("v1".to_string())
+        );
+        let plain = store.create(record(0)).await.unwrap();
+        let bytes = rmp_serde::to_vec_named(&plain).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("milestone"));
+        let loaded: PrRecord = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(loaded.milestone, None);
+
+        // The cascade half, as the milestone store calls it: inside one
+        // write transaction only the records naming the milestone change.
+        let txn = store.db.begin_write().unwrap();
+        let cleared = PrStore::clear_milestone_in(&txn, "v1").unwrap();
+        txn.commit().unwrap();
+        assert_eq!(cleared, 1);
+        assert_eq!(
+            store.get(created.number).await.unwrap().unwrap().milestone,
+            None
         );
     }
 }

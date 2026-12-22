@@ -51,6 +51,7 @@ const usersIcon = iconByName("CircleDot");
 const rolesIcon = iconByName("Key");
 const settingsIcon = iconByName("Settings");
 const labelsIcon = iconByName("Tag");
+const milestonesIcon = iconByName("Flag");
 
 export const NAV_GROUPS: NavGroup[] = [
   {
@@ -108,6 +109,7 @@ export const NAV_GROUPS: NavGroup[] = [
     labelKey: "nav.group.settings",
     items: [
       { key: "labels", labelKey: "nav.labels", icon: labelsIcon, route: "/labels" },
+      { key: "milestones", labelKey: "nav.milestones", icon: milestonesIcon, route: "/milestones" },
       { key: "settings", labelKey: "nav.consoleSettings", icon: settingsIcon, route: "/settings" },
     ],
   },
@@ -156,6 +158,7 @@ export const ROUTE_META: Record<string, RouteMeta> = {
   github: { titleKey: "nav.githubBridge", navKey: "github" },
   search: { titleKey: "search.title", navKey: "search" },
   labels: { titleKey: "labels.title", navKey: "labels" },
+  milestones: { titleKey: "milestones.title", navKey: "milestones" },
   settings: { titleKey: "settings.title", navKey: "settings" },
   notFound: { titleKey: "error.notFound.title" },
 };
