@@ -171,11 +171,12 @@ export default defineComponent({
 
     const defaultHref = computed(() => `/projects/${encodeURIComponent(projectName.value)}/code`);
     // The ref a `?ref=` names is only a link target when the repo actually
-    // has it: an unknown or dangling name links back to the default instead
-    // of back to the same 404.
-    const selectedKnown = computed(
-      () => !!refTargetOf(projectRefs.value, selectedRef.value),
-    );
+    // has a live tip for it: an unknown or dangling name links back to the
+    // default instead of back to the same 404.
+    const selectedKnown = computed(() => {
+      const target = refTargetOf(projectRefs.value, selectedRef.value);
+      return !!target && !target.dangling;
+    });
     const rootHref = computed(() => {
       if (!selectedKnown.value) return defaultHref.value;
       const base = `/projects/${encodeURIComponent(projectName.value)}/code`;

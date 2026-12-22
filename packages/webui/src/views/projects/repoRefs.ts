@@ -9,9 +9,9 @@
 // `master` while tracking `main` (or the repo only has tags): the page
 // opens on a ref the repository actually has -- default branch when it is
 // listed, else the alphabetically first branch with a head commit, else
-// the first branch (a dangling-only repo opens on its one branch so the
-// error is shown, not an empty verdict), else the alphabetically first
-// tag (a tag-only repo opens its tag's snapshot).
+// the alphabetically first tag (a tag-only repo opens its tag's snapshot),
+// else the first branch (a dangling-only repo opens on its one branch so
+// the error is shown, not an empty verdict).
 
 import type { RepoBranchView, RepoRefsResult, RepoTagView } from "@/bindings";
 

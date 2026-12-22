@@ -60,6 +60,7 @@ export function useFileViewer() {
     seq += 1;
     current = null;
     open.value = false;
+    path.value = "";
     state.value = { kind: "loading" };
   }
 
