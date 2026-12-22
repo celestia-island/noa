@@ -1772,7 +1772,12 @@ async fn review_summary_rpc(
                 .map_or(0, |rules| rules.required_approvals);
             (
                 Some(required),
-                ReviewGate::evaluate(&reviews, record.gate_author(), required),
+                ReviewGate::evaluate(
+                    &reviews,
+                    record.gate_author(),
+                    required,
+                    record.created_by.is_some(),
+                ),
             )
         }
         PolicyRead::Malformed(message) => (

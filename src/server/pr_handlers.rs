@@ -443,8 +443,12 @@ pub async fn merge_pr(
                 .list_reviews(number)
                 .await
                 .map_err(err_json)?;
-            let gate =
-                ReviewGate::evaluate(&reviews, record.gate_author(), rules.required_approvals);
+            let gate = ReviewGate::evaluate(
+                &reviews,
+                record.gate_author(),
+                rules.required_approvals,
+                record.created_by.is_some(),
+            );
             if !gate.can_merge() {
                 return Err((
                     StatusCode::UNPROCESSABLE_ENTITY,

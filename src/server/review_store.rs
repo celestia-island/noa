@@ -105,9 +105,26 @@ impl ReviewGate {
     /// Evaluate the gate. `required == 0` is never a gate (the policy opted
     /// out), and a `changes_requested` verdict blocks however many
     /// approvals stand.
-    pub fn evaluate(reviews: &[PrReview], pr_author: &str, required: u32) -> Self {
+    ///
+    /// `creator_recorded` is false for a record written before the server
+    /// stamped `created_by`: its `author` is client-supplied text, so the
+    /// exclusion cannot be trusted and a gate that pretends otherwise could
+    /// be defeated by the real creator. Such a record is BLOCKED (fail
+    /// closed) whenever a requirement is in force.
+    pub fn evaluate(
+        reviews: &[PrReview],
+        pr_author: &str,
+        required: u32,
+        creator_recorded: bool,
+    ) -> Self {
         let counts = tally(reviews, pr_author);
         let mut blocking = Vec::new();
+        if required > 0 && !creator_recorded {
+            blocking.push(
+                "this pull request predates recorded creators; recreate it to use the gate"
+                    .to_string(),
+            );
+        }
         if required > 0 {
             let missing = required.saturating_sub(counts.approvals as u32);
             if missing > 0 {
@@ -379,22 +396,26 @@ mod tests {
     #[test]
     fn test_gate_blocks_and_explains() {
         // required = 0 is no gate at all, whatever the verdicts.
-        let gate =
-            ReviewGate::evaluate(&[review("bob", ReviewVerdict::ChangesRequested)], "lab", 0);
+        let gate = ReviewGate::evaluate(
+            &[review("bob", ReviewVerdict::ChangesRequested)],
+            "lab",
+            0,
+            true,
+        );
         assert!(gate.can_merge());
         assert!(gate.blocking.is_empty());
 
         // No reviews, one required.
-        let gate = ReviewGate::evaluate(&[], "lab", 1);
+        let gate = ReviewGate::evaluate(&[], "lab", 1, true);
         assert!(!gate.can_merge());
         assert_eq!(gate.blocking, ["needs 1 more approval"]);
 
         // Two required, one approval: one still missing.
-        let gate = ReviewGate::evaluate(&[review("ada", ReviewVerdict::Approved)], "lab", 2);
+        let gate = ReviewGate::evaluate(&[review("ada", ReviewVerdict::Approved)], "lab", 2, true);
         assert_eq!(gate.blocking, ["needs 1 more approval"]);
 
         // Three required, one approval.
-        let gate = ReviewGate::evaluate(&[review("ada", ReviewVerdict::Approved)], "lab", 3);
+        let gate = ReviewGate::evaluate(&[review("ada", ReviewVerdict::Approved)], "lab", 3, true);
         assert_eq!(gate.blocking, ["needs 2 more approvals"]);
 
         // Enough approvals but one change request: blocked, and the
@@ -406,6 +427,7 @@ mod tests {
             ],
             "lab",
             1,
+            true,
         );
         assert!(!gate.can_merge());
         assert_eq!(gate.blocking, ["bob requested changes"]);
@@ -418,10 +440,24 @@ mod tests {
             ],
             "lab",
             1,
+            true,
         );
         assert_eq!(gate.counts, ReviewCounts::default());
         assert_eq!(gate.blocking, ["needs 1 more approval"]);
 
+        // A record written before creators were stamped cannot prove who its
+        // creator is: with a requirement in force it is BLOCKED, never counted
+        // on a client-supplied name.
+        let gate = ReviewGate::evaluate(&[review("ada", ReviewVerdict::Approved)], "lab", 1, false);
+        assert!(!gate.can_merge());
+        assert_eq!(
+            gate.blocking,
+            ["this pull request predates recorded creators; recreate it to use the gate"]
+        );
+
+        // The same record with no requirement is not gated at all.
+        let gate = ReviewGate::evaluate(&[review("ada", ReviewVerdict::Approved)], "lab", 0, false);
+        assert!(gate.can_merge());
         // The passing case: no reasons at all.
         let gate = ReviewGate::evaluate(
             &[
@@ -430,6 +466,7 @@ mod tests {
             ],
             "lab",
             1,
+            true,
         );
         assert!(gate.can_merge());
     }

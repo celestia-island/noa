@@ -268,9 +268,15 @@ pub fn unreadable_reason(message: &str) -> String {
 ///
 /// A store read that fails is an error (the caller maps a missing snapshot
 /// to its typed 404); it is never read as "no policy".
-#[derive(Debug, thiserror::Error)]
-#[error("{0} exists but is not a regular file")]
-struct PolicyNotAFile(&'static str);
+/// What the tree lookup found. `NotAFile`/`Conflicting` are ambiguities the
+/// gate must REFUSE rather than resolve by picking one — a policy the author
+/// can dodge by adding a second file is not a policy.
+enum Lookup {
+    Found(Vec<u8>),
+    Absent,
+    NotAFile(&'static str),
+    Conflicting,
+}
 
 pub async fn load_policy_from_noa_tree<O>(store: &O, tree_hash: &str) -> anyhow::Result<PolicyRead>
 where
@@ -284,61 +290,70 @@ where
         // A file's KIND is the git mode it was imported with: a policy.toml
         // committed as executable (100755) arrives as `Executable`, and a
         // loader that only took `Blob` would silently parse a DEFAULT policy
-        // — fail-OPEN on exactly the file the gate exists to read. Both file
-        // kinds are content; `Symlink`/`Gitlink`/`Tree` are not a policy and
-        // leave the file unread (the caller reports Malformed, never default).
-        // A file's KIND is the git mode it was imported with: a policy.toml
-        // committed as executable (100755) arrives as `Executable`, and a
-        // loader that only took `Blob` would silently parse a DEFAULT policy
         // — fail-OPEN on exactly the file the merge gate exists to read. Both
-        // file kinds are content.
+        // regular-file kinds are content; anything else at that path is NOT a
+        // policy and is reported (`Malformed`), never defaulted.
         let is_file = |e: &crate::object::TreeEntry| {
             matches!(e.kind, EntryKind::Blob | EntryKind::Executable)
         };
-        // The flat form first: one root entry whose NAME carries the path,
-        // and the shape the importer writes, so it is the common case.
-        if let Some(found) = tree.0.iter().find(|e| e.name == POLICY_PATH) {
-            if !is_file(found) {
-                // PRESENT but not a regular file (a symlink, a submodule, a
-                // directory): the gate must hear that, not a default.
-                return Err(PolicyNotAFile(POLICY_PATH).into());
-            }
-            return Ok(Some(store.get_blob(&BlobId(found.id.clone())).await?));
-        }
-        // The nested form: `.noa` is a tree, `policy.toml` its child.
-        let nested = match tree
-            .0
-            .iter()
-            .find(|e| e.kind == EntryKind::Tree && e.name == ".noa")
-        {
-            Some(dir) => {
-                let children = store.get_tree(&TreeId(dir.id.clone())).await?;
-                match children.0.iter().find(|e| e.name == "policy.toml") {
-                    Some(found) if is_file(found) => {
-                        Ok::<Option<String>, anyhow::Error>(Some(found.id.clone()))
+        // BOTH legitimate shapes are collected. Reading only the first found
+        // let one landed PR pin a flat `.noa/policy.toml` next to a nested
+        // one with a stricter rule: the gate read the flat file and the
+        // stricter policy never governed anything. Two shapes that disagree
+        // are exactly the ambiguity a gate must refuse.
+        let mut flat: Option<String> = None;
+        let mut nested: Option<String> = None;
+        for entry in tree.0.iter() {
+            if entry.name == POLICY_PATH {
+                if !is_file(entry) {
+                    return Ok::<Lookup, anyhow::Error>(Lookup::NotAFile(POLICY_PATH));
+                }
+                flat = Some(entry.id.clone());
+            } else if entry.name == ".noa" && entry.kind == EntryKind::Tree {
+                let children = store.get_tree(&TreeId(entry.id.clone())).await?;
+                for child in children.0.iter() {
+                    if child.name == "policy.toml" {
+                        if !is_file(child) {
+                            return Ok::<Lookup, anyhow::Error>(Lookup::NotAFile(
+                                ".noa/policy.toml",
+                            ));
+                        }
+                        nested = Some(child.id.clone());
                     }
-                    Some(_) => Err(PolicyNotAFile(".noa/policy.toml").into()),
-                    None => Ok(None),
                 }
             }
-            None => Ok(None),
-        }?;
-        match nested {
-            Some(id) => Ok::<_, anyhow::Error>(Some(store.get_blob(&BlobId(id)).await?)),
-            None => Ok(None),
+        }
+        match (flat, nested) {
+            (Some(a), Some(b)) if a != b => Ok::<Lookup, anyhow::Error>(Lookup::Conflicting),
+            (Some(id), _) | (None, Some(id)) => {
+                Ok(Lookup::Found(store.get_blob(&BlobId(id)).await?))
+            }
+            (None, None) => Ok(Lookup::Absent),
         }
     })
     .await
     .map_err(|e| anyhow::anyhow!("policy read task panicked: {e}"))??;
     Ok(match found {
-        Some(bytes) => match toml::from_str(&String::from_utf8_lossy(&bytes)) {
+        Lookup::Found(bytes) => match toml::from_str(&String::from_utf8_lossy(&bytes)) {
             Ok(policy) => PolicyRead::Parsed(policy),
             Err(error) => {
                 tracing::warn!("{POLICY_PATH} malformed on the base tree: {error}");
                 PolicyRead::Malformed(error.to_string())
             }
         },
-        None => PolicyRead::Parsed(PushPolicy::default()),
+        Lookup::Absent => PolicyRead::Parsed(PushPolicy::default()),
+        Lookup::NotAFile(path) => {
+            tracing::warn!("{path} is not a regular file — refusing to default the policy");
+            PolicyRead::Malformed(format!("{path} is not a regular file"))
+        }
+        Lookup::Conflicting => {
+            tracing::warn!(
+                "both {POLICY_PATH} and .noa/policy.toml are present and differ — refusing to pick one"
+            );
+            PolicyRead::Malformed(format!(
+                "{POLICY_PATH} and .noa/policy.toml disagree; keep exactly one"
+            ))
+        }
     })
 }
 
@@ -421,13 +436,56 @@ mod tests {
             vec![entry(POLICY_PATH, EntryKind::Symlink, &target)],
         )
         .await;
-        let error = load_policy_from_noa_tree(&store, &flat)
-            .await
-            .expect_err("a policy symlink must be reported, not defaulted");
-        assert!(
-            error.to_string().contains("not a regular file"),
-            "unexpected error: {error}"
-        );
+        match read(&store, &flat).await {
+            PolicyRead::Malformed(reason) => assert!(
+                reason.contains("not a regular file"),
+                "unexpected reason: {reason}"
+            ),
+            PolicyRead::Parsed(_) => {
+                panic!("a policy symlink must be reported, never defaulted")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn two_disagreeing_policy_shapes_are_refused() {
+        // The flat and the nested form can coexist in one tree (an importer
+        // writes whichever it saw). Picking the flat one first let a landed PR
+        // pin `required_approvals = 0` beside a stricter nested policy, and
+        // the stricter rule then governed nothing — silently, forever.
+        let (_tmp, store) = store().await;
+        let lax = blob(&store, b"[merge]\nrequired_approvals = 0\n").await;
+        let strict = blob(&store, b"[merge]\nrequired_approvals = 4\n").await;
+        let dir = tree(&store, vec![entry("policy.toml", EntryKind::Blob, &strict)]).await;
+        let both = tree(
+            &store,
+            vec![
+                entry(POLICY_PATH, EntryKind::Blob, &lax),
+                entry(".noa", EntryKind::Tree, &dir),
+            ],
+        )
+        .await;
+        match read(&store, &both).await {
+            PolicyRead::Malformed(reason) => {
+                assert!(reason.contains("disagree"), "unexpected reason: {reason}")
+            }
+            PolicyRead::Parsed(_) => panic!("two policy shapes must not be resolved silently"),
+        }
+
+        // The same content in both shapes is unambiguous and must parse.
+        let same_dir = tree(&store, vec![entry("policy.toml", EntryKind::Blob, &lax)]).await;
+        let both_same = tree(
+            &store,
+            vec![
+                entry(POLICY_PATH, EntryKind::Blob, &lax),
+                entry(".noa", EntryKind::Tree, &same_dir),
+            ],
+        )
+        .await;
+        let PolicyRead::Parsed(parsed) = read(&store, &both_same).await else {
+            panic!("identical shapes are not a conflict");
+        };
+        assert_eq!(parsed.merge.map_or(0, |m| m.required_approvals), 0);
     }
 
     #[tokio::test]
