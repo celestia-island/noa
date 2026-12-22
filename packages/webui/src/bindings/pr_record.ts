@@ -40,6 +40,15 @@ created_by?: string | null,
  */
 created_at: number, 
 /**
+ * The ONE milestone the request belongs to: the catalog's canonical
+ * (lowercase) name. Absent = none. Set on create (`CreatePrBody`'s
+ * `milestone`, which must exist in the catalog) and through
+ * `prs.milestone.set`; deleting the catalog row CLEARS it on every
+ * request naming it (`milestone_store::delete`, one transaction), so
+ * a record never points past the catalog for longer than that write.
+ */
+milestone?: string | null, 
+/**
  * Snapshot id produced by the server-side merge.
  */
 merge_snapshot?: string | null, metadata?: PrMetadata | null, };

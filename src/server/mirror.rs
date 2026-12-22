@@ -1503,7 +1503,11 @@ pub async fn delete_job(
             // must never be blocked, but dropping the row would leave those
             // tickets addressable only through the flat route. Keep the row
             // (and say so) — DELETE /api/v1/repos/{name} is the guarded path.
-            let has_open = match state.pr_store.list(Some(&name), None, Some("open")).await {
+            let has_open = match state
+                .pr_store
+                .list(Some(&name), None, Some("open"), None)
+                .await
+            {
                 Ok(prs) => !prs.is_empty(),
                 // Fail CLOSED (keep the row) when open PRs cannot be
                 // enumerated: dropping the row on an unknown is exactly the

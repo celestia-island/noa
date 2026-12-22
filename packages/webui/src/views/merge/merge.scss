@@ -238,3 +238,69 @@
   display: flex;
   justify-content: flex-end;
 }
+
+// ── milestones (slice 4c) ───────────────────────────────────────────
+// The Overview's milestone line, the list's Milestone cell and the catalog
+// page's row anatomy. Tokens only, as above.
+
+.noa-milestone-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+  flex-wrap: wrap;
+  margin-top: var(--space-12, 0.75rem);
+}
+
+// The inline editor: the select beside its Cancel.
+.noa-milestone-editor {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+  flex-wrap: wrap;
+}
+
+// The due day and the closed marker ride beside the pill.
+.noa-milestone-meta {
+  font-size: var(--text-sm, 0.875rem);
+}
+
+// The merge-request list's Milestone cell: one line, clipped.
+.noa-mr-milestone {
+  display: inline-block;
+  max-width: 100%;
+}
+
+// The catalog page's row: the title over a muted description, and the
+// row's three controls in one line.
+.noa-milestone-cell {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2, 0.125rem);
+  min-width: 0;
+}
+
+.noa-milestone-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4, 0.25rem);
+  flex-wrap: wrap;
+}
+
+// The create form and the due-date field: one column, the caption over
+// the control.
+.noa-milestone-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 0.5rem);
+}
+
+.noa-milestone-form-submit {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.noa-milestone-due {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4, 0.25rem);
+}

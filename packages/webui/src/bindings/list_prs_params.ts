@@ -11,4 +11,9 @@
  * flat route had the same latent bug). String-only flattened fields would
  * have survived; the conclusion holds either way — inline the fields.
  */
-export type ListPrsParams = { limit: number, offset: number, repo?: string | null, base?: string | null, state?: string | null, };
+export type ListPrsParams = { limit: number, offset: number, repo?: string | null, base?: string | null, state?: string | null, 
+/**
+ * Exact match on the request's milestone (a catalog name); absent or
+ * empty = no filter.
+ */
+milestone?: string | null, };

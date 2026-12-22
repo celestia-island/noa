@@ -51,6 +51,12 @@
 //! | prs.labels.list | -- | read |
 //! | prs.labels.bulk | -- | read |
 //! | prs.labels.set | -- | write |
+//! | milestones.list | -- | read |
+//! | milestones.create | -- | write |
+//! | milestones.update | -- | write |
+//! | milestones.delete | -- | write |
+//! | prs.milestone.set | -- | write |
+//! | prs.milestone.bulk | -- | read |
 //!
 //! Deliberately NOT exposed: github.token (it mints a live GitHub
 //! credential; that blast radius stays on the HTTP lane) and admin.export
@@ -115,6 +121,30 @@
 //! batch; the entries come back sorted by number, with an empty `labels`
 //! array for a request that carries none.
 //!
+//! Six milestone rows have no REST twin either: the milestone CATALOG
+//! (`milestones.*`), the one milestone a request points at
+//! (`prs.milestone.set`) and the merge-request list's bulk read of that
+//! field (`prs.milestone.bulk`). A milestone is `{ name, title,
+//! description?, due_us?, state }` with the label name rules (1..=32
+//! characters, stored lowercased, uniqueness case-insensitive), a 1..=80
+//! character title, an optional due date in Unix microseconds and the
+//! state `open` | `closed`. Unlike a request's labels, the milestone is
+//! ONE field on the `PrRecord` itself (no join table): `prs.get` and
+//! `prs.list` carry it, `prs.list` filters on it (`milestone`, exact
+//! match on the stored name), and `prs.milestone.bulk { numbers }` reads
+//! a whole list page's worth under the labels.bulk rules. `milestones.list`
+//! and `prs.milestone.bulk` are reads; `milestones.create`,
+//! `milestones.update`, `milestones.delete` and `prs.milestone.set` are
+//! writes (operator or admin). `milestones.update` changes ONLY the fields
+//! it is given and clears `description` / `due_us` given as explicit
+//! `null`; `prs.milestone.set` checks the catalog and rewrites the record
+//! in ONE write transaction (an unknown milestone is INVALID_PARAMS naming
+//! it, an unknown request the typed 404, `null` / absent clears) and
+//! answers the stored `PrRecord`. `milestones.delete` CASCADES: every
+//! request naming the milestone has the field cleared in the same
+//! transaction as the catalog delete, and the answer reports how many
+//! (`cleared_requests`); an unknown milestone is the typed 404.
+//!
 //! Two further read rows have no REST twin either: `repos.refs.list` derives
 //! a repo's branches and tags from the shared RefStore -- branches are
 //! `mirror/<repo>/<rest>` where `<rest>` starts with neither `tags/` nor `pr/`,
@@ -167,6 +197,7 @@ use super::{
     handlers::{self, AppState, PaginationParams},
     health,
     label_store::{self, LabelRecord},
+    milestone_store::{self, MilestonePatch, MilestoneRecord, MilestoneState},
     mirror,
     policy::{unreadable_reason, PolicyRead},
     pr_handlers::{self, CreatePrBody, ListPrsParams, MergePrBody},
@@ -241,7 +272,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 36] = [
+pub const METHOD_TABLE: [(&str, Capability); 42] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -287,6 +318,16 @@ pub const METHOD_TABLE: [(&str, Capability); 36] = [
     ("prs.labels.list", Capability::Read),
     ("prs.labels.bulk", Capability::Read),
     ("prs.labels.set", Capability::Write),
+    // The milestone group (slice 4c): the catalog, the one milestone a
+    // request points at, and the list's bulk read of that field. Reading
+    // either is read; the catalog writes and setting a request's
+    // milestone are writes.
+    ("milestones.list", Capability::Read),
+    ("milestones.create", Capability::Write),
+    ("milestones.update", Capability::Write),
+    ("milestones.delete", Capability::Write),
+    ("prs.milestone.set", Capability::Write),
+    ("prs.milestone.bulk", Capability::Read),
 ];
 
 /// The capability a method requires. TOTAL by construction: an unknown name
@@ -803,6 +844,67 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                 }
             }
         })
+        // --- milestones: the catalog and the request's one milestone ---
+        .method_ctx("milestones.list", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    no_params(&ctx.params)?;
+                    milestones_list(&state).await
+                }
+            }
+        })
+        .method_ctx("milestones.create", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: MilestoneCreateParams = parse_params(ctx.params)?;
+                    milestone_create(&state, params).await
+                }
+            }
+        })
+        .method_ctx("milestones.update", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: MilestoneUpdateParams = parse_params(ctx.params)?;
+                    milestone_update(&state, params).await
+                }
+            }
+        })
+        .method_ctx("milestones.delete", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: MilestoneDeleteParams = parse_params(ctx.params)?;
+                    milestone_delete(&state, params).await
+                }
+            }
+        })
+        .method_ctx("prs.milestone.set", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: PrMilestoneSetParams = parse_params(ctx.params)?;
+                    pr_milestone_set(&state, params).await
+                }
+            }
+        })
+        .method_ctx("prs.milestone.bulk", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: PrMilestoneBulkParams = parse_params(ctx.params)?;
+                    pr_milestone_bulk(&state, params).await
+                }
+            }
+        })
         .method_ctx("runs.list", {
             let state = state.clone();
             move |ctx: RpcRequestCtx| {
@@ -1302,6 +1404,164 @@ pub struct PrLabelsBulkResult {
 pub struct PrLabelsSetResult {
     /// The stored labels, sorted by name.
     pub labels: Vec<LabelRecord>,
+}
+
+// --- milestones: the catalog and the request's one milestone ----------
+
+/// milestones.list result: the whole catalog, sorted by name.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/milestones_list_result.ts"
+)]
+pub struct MilestonesListResult {
+    /// Every milestone, sorted by name.
+    pub milestones: Vec<MilestoneRecord>,
+}
+
+/// milestones.create params: the new catalog milestone.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/milestone_create_params.ts"
+)]
+pub struct MilestoneCreateParams {
+    /// 1..=32 characters matching `^[a-z0-9][a-z0-9-]*$`; stored lowercased.
+    pub name: String,
+    /// 1..=80 characters, trimmed.
+    pub title: String,
+    /// Optional description (trimmed; blank means absent).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub description: Option<String>,
+    /// Optional due date as Unix microseconds.
+    #[serde(default)]
+    #[ts(type = "number", optional = nullable)]
+    pub due_us: Option<i64>,
+}
+
+/// `deserialize_with` for a field whose absent member means "keep" and
+/// whose explicit `null` means "clear": serde alone reads both as the outer
+/// `None`, so the field is a DOUBLE option and this turns a present member
+/// into `Some(<the member>)` -- `null` becomes `Some(None)`.
+fn keep_null<'de, T, D>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// milestones.update params: the milestone plus ONLY the fields to change.
+/// `description` / `due_us` absent = keep, `null` = clear, a value = set.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/milestone_update_params.ts"
+)]
+pub struct MilestoneUpdateParams {
+    /// Milestone name (matched case-insensitively).
+    pub name: String,
+    /// New title (1..=80 characters, trimmed); absent = keep.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub title: Option<String>,
+    /// New description; absent = keep, `null` = clear, blank = clear.
+    #[serde(default, deserialize_with = "keep_null")]
+    #[ts(optional)]
+    pub description: Option<Option<String>>,
+    /// New due date (Unix microseconds); absent = keep, `null` = clear.
+    #[serde(default, deserialize_with = "keep_null")]
+    #[ts(type = "number | null", optional)]
+    pub due_us: Option<Option<i64>>,
+    /// New state; absent = keep.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub state: Option<MilestoneState>,
+}
+
+/// milestones.delete params: the catalog milestone to delete.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/milestone_delete_params.ts"
+)]
+pub struct MilestoneDeleteParams {
+    /// Milestone name (matched case-insensitively).
+    pub name: String,
+}
+
+/// milestones.delete result: the cascade's count is part of the answer, so
+/// the console can say how many requests lost the milestone.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/milestone_delete_result.ts"
+)]
+pub struct MilestoneDeleteResult {
+    /// Always `true` here: an unknown name is the typed 404, never a
+    /// `false` result (the field names the outcome, like labels.delete).
+    pub deleted: bool,
+    /// How many pull requests had this milestone cleared by the cascade.
+    #[ts(type = "number")]
+    pub cleared_requests: u32,
+}
+
+/// prs.milestone.set params: the request plus the milestone to point it at.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_milestone_set_params.ts"
+)]
+pub struct PrMilestoneSetParams {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// The milestone's catalog name (matched case-insensitively); absent or
+    /// `null` clears the request's milestone. Must exist in the catalog.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub milestone: Option<String>,
+}
+
+/// prs.milestone.bulk params: the pull requests whose milestone to read.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_milestone_bulk_params.ts"
+)]
+pub struct PrMilestoneBulkParams {
+    /// Pull-request numbers; duplicates collapse and unknown numbers are
+    /// skipped. More than 200 numbers in one call is INVALID_PARAMS.
+    #[ts(type = "number[]")]
+    pub numbers: Vec<u64>,
+}
+
+/// One entry of `prs.milestone.bulk`: a stored request and its milestone.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_milestone_entry.ts"
+)]
+pub struct PrMilestoneEntry {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// The milestone's catalog name, or `null` for a request with none.
+    /// Always on the wire (never omitted), so the contract spells the null.
+    pub milestone: Option<String>,
+}
+
+/// prs.milestone.bulk result: one entry per stored request named, sorted
+/// by number; numbers with no stored request are omitted.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_milestone_bulk_result.ts"
+)]
+pub struct PrMilestoneBulkResult {
+    /// One entry per stored request, sorted by number.
+    pub entries: Vec<PrMilestoneEntry>,
 }
 
 /// One entry of `tree.list`, with its full path from the tree root.
@@ -3163,6 +3423,171 @@ async fn pr_labels_set(state: &AppState, params: PrLabelsSetParams) -> Result<Va
     wire_result(&PrLabelsSetResult { labels }, "prs.labels.set")
 }
 
+// --- milestones: the catalog and the request's one milestone ------------
+//
+// The same conventions as the label group: ONE named params object in, a
+// [wire_result]-typed struct out, a typed 404 for an unknown request or
+// catalog row, and a refusal the store states itself (a bad name or title,
+// a duplicate, an unknown milestone) as INVALID_PARAMS carrying the store's
+// message. The one milestone a request points at is a field of its own
+// record, so `prs.milestone.set` answers that record and `prs.get` /
+// `prs.list` carry the field with no extra read.
+
+/// The most pull-request numbers one `prs.milestone.bulk` call accepts: the
+/// same ceiling as the label bulk read, for the same reason (one list page).
+pub const MAX_BULK_MILESTONE_PRS: usize = MAX_BULK_LABEL_PRS;
+
+/// Map a milestone-store failure: a stated refusal is the caller's
+/// INVALID_PARAMS with the store's message; anything else is the server's
+/// internal error.
+fn milestone_store_error(context: &str, error: anyhow::Error) -> JsonRpcError {
+    match milestone_store::refusal_message(&error) {
+        Some(message) => JsonRpcError::invalid_params(&message),
+        None => internal_error(context, error),
+    }
+}
+
+/// Bound the echo of a name in a 404: a request may carry a very long one.
+fn bounded(raw: &str) -> String {
+    raw.chars().take(64).collect()
+}
+
+/// `milestones.list`: the whole catalog, sorted by name.
+async fn milestones_list(state: &AppState) -> Result<Value, JsonRpcError> {
+    let milestones = state
+        .milestone_store
+        .list()
+        .await
+        .map_err(|error| internal_error("milestones.list read", error))?;
+    wire_result(&MilestonesListResult { milestones }, "milestones.list")
+}
+
+/// `milestones.create`: add one catalog milestone; a bad name or title, a
+/// duplicate name (case-insensitive) or an over-long description is
+/// INVALID_PARAMS carrying the store's message and writes nothing.
+async fn milestone_create(
+    state: &AppState,
+    params: MilestoneCreateParams,
+) -> Result<Value, JsonRpcError> {
+    let milestone = state
+        .milestone_store
+        .create(
+            &params.name,
+            &params.title,
+            params.description.as_deref(),
+            params.due_us,
+        )
+        .await
+        .map_err(|error| milestone_store_error("milestones.create write", error))?;
+    wire_result(&milestone, "milestones.create")
+}
+
+/// `milestones.update`: change ONLY the fields the params carry; an
+/// explicit `null` on `description` / `due_us` clears it. An unknown
+/// milestone is the typed 404; a refused field (a blank title) is
+/// INVALID_PARAMS and changes nothing.
+async fn milestone_update(
+    state: &AppState,
+    params: MilestoneUpdateParams,
+) -> Result<Value, JsonRpcError> {
+    let updated = state
+        .milestone_store
+        .update(
+            &params.name,
+            MilestonePatch {
+                title: params.title,
+                description: params.description,
+                due_us: params.due_us,
+                state: params.state,
+            },
+        )
+        .await
+        .map_err(|error| milestone_store_error("milestones.update write", error))?;
+    match updated {
+        Some(milestone) => wire_result(&milestone, "milestones.update"),
+        None => Err(not_found_error(format!(
+            "milestone '{}' not found",
+            bounded(&params.name)
+        ))),
+    }
+}
+
+/// `milestones.delete`: delete one catalog milestone and CLEAR the field on
+/// every request naming it in the same write transaction; the answer says
+/// how many. An unknown name is the typed 404.
+async fn milestone_delete(
+    state: &AppState,
+    params: MilestoneDeleteParams,
+) -> Result<Value, JsonRpcError> {
+    let cleared = state
+        .milestone_store
+        .delete(&params.name)
+        .await
+        .map_err(|error| internal_error("milestones.delete write", error))?;
+    let Some(cleared_requests) = cleared else {
+        return Err(not_found_error(format!(
+            "milestone '{}' not found",
+            bounded(&params.name)
+        )));
+    };
+    wire_result(
+        &MilestoneDeleteResult {
+            deleted: true,
+            cleared_requests,
+        },
+        "milestones.delete",
+    )
+}
+
+/// `prs.milestone.set`: point one request at a milestone, or clear it, in
+/// one write transaction that also checks the catalog. An unknown request is
+/// the typed 404; an unknown milestone is INVALID_PARAMS naming it and the
+/// record stands untouched. The answer is the stored `PrRecord`.
+async fn pr_milestone_set(
+    state: &AppState,
+    params: PrMilestoneSetParams,
+) -> Result<Value, JsonRpcError> {
+    let updated = state
+        .milestone_store
+        .set_on_pr(params.number, params.milestone.as_deref())
+        .await
+        .map_err(|error| milestone_store_error("prs.milestone.set write", error))?;
+    match updated {
+        Some(record) => wire_result(&record, "prs.milestone.set"),
+        None => Err(not_found_error(format!(
+            "pull request #{} not found",
+            params.number
+        ))),
+    }
+}
+
+/// `prs.milestone.bulk`: the milestone of many requests in one read, for
+/// the merge-request list, under exactly the labels.bulk rules -- the cap
+/// counts the RAW input before any dedupe, duplicate numbers collapse, a
+/// number with no stored request is SKIPPED rather than failing the batch,
+/// and the entries come back sorted by number (`milestone: null` for a
+/// request with none).
+async fn pr_milestone_bulk(
+    state: &AppState,
+    params: PrMilestoneBulkParams,
+) -> Result<Value, JsonRpcError> {
+    if params.numbers.len() > MAX_BULK_MILESTONE_PRS {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "at most {MAX_BULK_MILESTONE_PRS} pull request numbers are allowed"
+        )));
+    }
+    let entries = state
+        .pr_store
+        .milestones_of(&params.numbers)
+        .await
+        .map_err(|error| internal_error("prs.milestone.bulk read", error))?;
+    let entries = entries
+        .into_iter()
+        .map(|(number, milestone)| PrMilestoneEntry { number, milestone })
+        .collect();
+    wire_result(&PrMilestoneBulkResult { entries }, "prs.milestone.bulk")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3393,6 +3818,7 @@ mod tests {
                 author: "lab".to_string(),
                 created_by: Some("lab".to_string()),
                 created_at: 1,
+                milestone: None,
                 merge_snapshot: merge_snapshot.map(str::to_string),
                 metadata: None,
             })
@@ -5069,6 +5495,8 @@ mod tests {
             "labels.list",
             "prs.labels.list",
             "prs.labels.bulk",
+            "milestones.list",
+            "prs.milestone.bulk",
             "repos.refs.list",
             "repos.commits",
         ] {
@@ -5082,6 +5510,10 @@ mod tests {
             "labels.create",
             "labels.delete",
             "prs.labels.set",
+            "milestones.create",
+            "milestones.update",
+            "milestones.delete",
+            "prs.milestone.set",
         ] {
             assert_eq!(required_capability(method), Capability::Write, "{method}");
         }
@@ -5203,6 +5635,12 @@ mod tests {
             "prs.labels.list",
             "prs.labels.bulk",
             "prs.labels.set",
+            "milestones.list",
+            "milestones.create",
+            "milestones.update",
+            "milestones.delete",
+            "prs.milestone.set",
+            "prs.milestone.bulk",
             "repos.refs.list",
             "repos.commits",
         ];
@@ -7010,6 +7448,633 @@ mod tests {
             0,
             "{body}"
         );
+    }
+
+    // --- milestones: the catalog and the request's one milestone ---
+
+    /// Two catalog milestones plus one open PR for the milestone lane.
+    async fn seed_milestones(state: &AppState) -> u64 {
+        state
+            .milestone_store
+            .create(
+                "v1",
+                "Version 1",
+                Some("first cut"),
+                Some(1_800_000_000_000_000),
+            )
+            .await
+            .unwrap();
+        state
+            .milestone_store
+            .create("v2", "Version 2", None, None)
+            .await
+            .unwrap();
+        seed_reviewable_pr(state).await
+    }
+
+    /// A reader reads both list methods and the guard refuses all four
+    /// writes (-32005) before any handler; an operator then creates a
+    /// catalog row, points the request at it and reads it back through
+    /// `prs.get`, and clearing answers a record whose field is null.
+    #[tokio::test]
+    async fn a_reader_reads_milestones_and_the_guard_refuses_the_writes() {
+        let (_tmp, app, reader, operator, state) = fixture_with_operator().await;
+        let number = seed_milestones(&state).await;
+
+        // Both reads answer a reader.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("milestones.list", json!({})),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let names: Vec<&str> = body["result"]["milestones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|milestone| milestone["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["v1", "v2"], "{body}");
+        assert_eq!(body["result"]["milestones"][0]["title"], "Version 1");
+        assert_eq!(
+            body["result"]["milestones"][0]["due_us"],
+            1_800_000_000_000_000u64
+        );
+        assert_eq!(body["result"]["milestones"][0]["state"], "open");
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.milestone.bulk", json!({ "numbers": [number] })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["result"]["entries"][0]["milestone"],
+            JsonValue::Null,
+            "{body}"
+        );
+
+        // Every write is refused by the guard before the handler runs.
+        for (method, params) in [
+            ("milestones.create", json!({ "name": "x", "title": "X" })),
+            ("milestones.update", json!({ "name": "v1", "title": "X" })),
+            ("milestones.delete", json!({ "name": "v1" })),
+            (
+                "prs.milestone.set",
+                json!({ "number": number, "milestone": "v1" }),
+            ),
+        ] {
+            let (status, body) = post(&app, RPC_PATH, call(method, params), Some(&reader)).await;
+            assert_eq!(status, StatusCode::OK, "{method}: {body}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::AUTH_ERROR,
+                "{method}: {body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("lacks 'write'"),
+                "{method}: {body}"
+            );
+        }
+        // Nothing a refused call asked to write landed.
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("milestones.list", json!({})),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(body["result"]["milestones"].as_array().unwrap().len(), 2);
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.get", json!({ "number": number })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(body["result"]["milestone"], JsonValue::Null, "{body}");
+
+        // An operator creates a catalog row: name and title are stored
+        // canonical, and the record's optional fields ride the answer.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "milestones.create",
+                json!({ "name": "V3", "title": "  Version 3  ", "due_us": 1_900_000_000_000_000u64 }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["name"], "v3", "{body}");
+        assert_eq!(body["result"]["title"], "Version 3", "{body}");
+        assert_eq!(body["result"]["state"], "open");
+        assert_eq!(body["result"]["due_us"], 1_900_000_000_000_000u64);
+        assert!(body["result"].get("description").is_none(), "{body}");
+
+        // The round trip: set, read the record back through prs.get, clear.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.milestone.set",
+                json!({ "number": number, "milestone": "V1" }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["number"], number, "the answer is the record");
+        assert_eq!(body["result"]["milestone"], "v1", "stored canonical");
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.get", json!({ "number": number })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["milestone"], "v1", "{body}");
+        // Absent means clear, the same as an explicit null.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.milestone.set", json!({ "number": number })),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["milestone"], JsonValue::Null, "{body}");
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.get", json!({ "number": number })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(body["result"]["milestone"], JsonValue::Null, "{body}");
+    }
+
+    /// The lane's refusals: bad names, a blank title and duplicates are
+    /// INVALID_PARAMS carrying the store's message; an unknown milestone on
+    /// `prs.milestone.set` is named and leaves the record untouched; an
+    /// unknown request on `prs.milestone.set` and an unknown milestone on
+    /// `milestones.update` / `milestones.delete` are the typed 404.
+    #[tokio::test]
+    async fn milestone_writes_validate_params_and_refuse_unknown_names() {
+        let (_tmp, app, _reader, _operator, state) = fixture_with_operator().await;
+        let number = seed_milestones(&state).await;
+
+        for (params, needle) in [
+            (json!({ "name": "bad name", "title": "X" }), "must match"),
+            (
+                json!({ "name": "x", "title": "   " }),
+                "title must not be empty",
+            ),
+            (json!({ "name": "V1", "title": "X" }), "already exists"),
+        ] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call("milestones.create", params),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(needle),
+                "{body}"
+            );
+        }
+        let listed = body_get(&app, "milestones.list", json!({})).await;
+        assert_eq!(
+            listed["result"]["milestones"].as_array().unwrap().len(),
+            2,
+            "{listed}"
+        );
+
+        // Set first, then an unknown milestone: named, nothing written, the
+        // previous value stands.
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.milestone.set",
+                json!({ "number": number, "milestone": "v1" }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(body["result"]["milestone"], "v1", "{body}");
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.milestone.set",
+                json!({ "number": number, "milestone": "nope" }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("'nope'"),
+            "{body}"
+        );
+        assert!(body.get("result").is_none(), "{body}");
+        let record = body_get(&app, "prs.get", json!({ "number": number })).await;
+        assert_eq!(record["result"]["milestone"], "v1", "{record}");
+
+        // Unknown targets are the typed 404 on every one-name method.
+        for (method, params) in [
+            (
+                "prs.milestone.set",
+                json!({ "number": 999, "milestone": "v1" }),
+            ),
+            ("milestones.update", json!({ "name": "nope", "title": "X" })),
+            ("milestones.delete", json!({ "name": "nope" })),
+        ] {
+            let (status, body) = post(&app, RPC_PATH, call(method, params), Some(TOKEN)).await;
+            assert_eq!(status, StatusCode::OK, "{method}: {body}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{method}: {body}"
+            );
+            assert_eq!(
+                body["error"]["data"]["http_status"], 404,
+                "{method}: {body}"
+            );
+        }
+        // A bad state spelling is refused by the params parse.
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "milestones.update",
+                json!({ "name": "v1", "state": "archived" }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+    }
+
+    /// POST one call and return the whole body (the status is asserted OK).
+    async fn body_get(app: &Router, method: &str, params: JsonValue) -> JsonValue {
+        let (status, body) = post(app, RPC_PATH, call(method, params), Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("error").is_none(), "{method}: {body}");
+        body
+    }
+
+    /// `milestones.update` changes only the fields it carries, an explicit
+    /// `null` clears the optional ones, and the state moves both ways.
+    #[tokio::test]
+    async fn milestones_update_changes_only_given_fields_and_null_clears() {
+        let (_tmp, app, _reader, _operator, state) = fixture_with_operator().await;
+        seed_milestones(&state).await;
+
+        // Title only: the rest stands.
+        let body = body_get(
+            &app,
+            "milestones.update",
+            json!({ "name": "V1", "title": "Version one" }),
+        )
+        .await;
+        assert_eq!(body["result"]["title"], "Version one", "{body}");
+        assert_eq!(body["result"]["description"], "first cut", "{body}");
+        assert_eq!(body["result"]["due_us"], 1_800_000_000_000_000u64);
+        assert_eq!(body["result"]["state"], "open");
+
+        // Close, then reopen.
+        let body = body_get(
+            &app,
+            "milestones.update",
+            json!({ "name": "v1", "state": "closed" }),
+        )
+        .await;
+        assert_eq!(body["result"]["state"], "closed", "{body}");
+        assert_eq!(body["result"]["title"], "Version one", "{body}");
+        let listed = body_get(&app, "milestones.list", json!({})).await;
+        assert_eq!(listed["result"]["milestones"][0]["state"], "closed");
+        let body = body_get(
+            &app,
+            "milestones.update",
+            json!({ "name": "v1", "state": "open" }),
+        )
+        .await;
+        assert_eq!(body["result"]["state"], "open", "{body}");
+
+        // Explicit nulls clear both optional fields; the title stands.
+        let body = body_get(
+            &app,
+            "milestones.update",
+            json!({ "name": "v1", "description": null, "due_us": null }),
+        )
+        .await;
+        assert!(body["result"].get("description").is_none(), "{body}");
+        assert!(body["result"].get("due_us").is_none(), "{body}");
+        assert_eq!(body["result"]["title"], "Version one", "{body}");
+        let listed = body_get(&app, "milestones.list", json!({})).await;
+        let v1 = &listed["result"]["milestones"][0];
+        assert!(v1.get("description").is_none(), "{listed}");
+        assert!(v1.get("due_us").is_none(), "{listed}");
+
+        // A new description and due date set them again.
+        let body = body_get(
+            &app,
+            "milestones.update",
+            json!({ "name": "v1", "description": "second cut", "due_us": 42 }),
+        )
+        .await;
+        assert_eq!(body["result"]["description"], "second cut", "{body}");
+        assert_eq!(body["result"]["due_us"], 42);
+
+        // A refused edit (blank title) changes nothing.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "milestones.update",
+                json!({ "name": "v1", "title": " ", "description": "kept out" }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        let listed = body_get(&app, "milestones.list", json!({})).await;
+        assert_eq!(listed["result"]["milestones"][0]["title"], "Version one");
+        assert_eq!(
+            listed["result"]["milestones"][0]["description"],
+            "second cut"
+        );
+    }
+
+    /// Deleting a catalog milestone cascades -- every request naming it has
+    /// the field cleared in the same transaction -- and the answer reports
+    /// how many; `prs.list` filters on the field before it paginates.
+    #[tokio::test]
+    async fn milestones_delete_cascades_and_reports_how_many_requests_it_cleared() {
+        let (_tmp, app, _reader, operator, state) = fixture_with_operator().await;
+        let first = seed_milestones(&state).await;
+        let second = seed_reviewable_pr(&state).await;
+        let third = seed_reviewable_pr(&state).await;
+        for (number, milestone) in [(first, "v1"), (second, "v1"), (third, "v2")] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call(
+                    "prs.milestone.set",
+                    json!({ "number": number, "milestone": milestone }),
+                ),
+                Some(&operator),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["result"]["milestone"], milestone, "{body}");
+        }
+
+        // The filter: only the matching requests, newest first like every
+        // list; the empty spelling is no filter; an unknown one is empty.
+        let listed = body_get(&app, "prs.list", json!({ "milestone": "v1" })).await;
+        let numbers: Vec<u64> = listed["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|record| record["number"].as_u64().unwrap())
+            .collect();
+        assert_eq!(numbers, [second, first], "{listed}");
+        let all = body_get(&app, "prs.list", json!({ "milestone": "" })).await;
+        assert_eq!(all["result"].as_array().unwrap().len(), 3);
+        let composed = body_get(
+            &app,
+            "prs.list",
+            json!({ "milestone": "v1", "state": "merged" }),
+        )
+        .await;
+        assert_eq!(composed["result"].as_array().unwrap().len(), 0);
+        let none = body_get(&app, "prs.list", json!({ "milestone": "v9" })).await;
+        assert_eq!(none["result"].as_array().unwrap().len(), 0);
+
+        // Deleting v1 clears exactly the two requests that named it.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("milestones.delete", json!({ "name": "V1" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["result"],
+            json!({ "deleted": true, "cleared_requests": 2 }),
+            "{body}"
+        );
+        for number in [first, second] {
+            let record = body_get(&app, "prs.get", json!({ "number": number })).await;
+            assert_eq!(record["result"]["milestone"], JsonValue::Null, "{record}");
+        }
+        let third_record = body_get(&app, "prs.get", json!({ "number": third })).await;
+        assert_eq!(third_record["result"]["milestone"], "v2", "untouched");
+        let after = body_get(&app, "prs.list", json!({ "milestone": "v1" })).await;
+        assert_eq!(after["result"].as_array().unwrap().len(), 0);
+        let listed = body_get(&app, "milestones.list", json!({})).await;
+        let names: Vec<&str> = listed["result"]["milestones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|milestone| milestone["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["v2"], "{listed}");
+
+        // Re-creating the name must not resurrect it on any request.
+        state
+            .milestone_store
+            .create("v1", "Version one again", None, None)
+            .await
+            .unwrap();
+        let record = body_get(&app, "prs.get", json!({ "number": first })).await;
+        assert_eq!(record["result"]["milestone"], JsonValue::Null, "{record}");
+
+        // Deleting v2 clears the one request that named it.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("milestones.delete", json!({ "name": "v2" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["cleared_requests"], 1, "{body}");
+        let record = body_get(&app, "prs.get", json!({ "number": third })).await;
+        assert_eq!(record["result"]["milestone"], JsonValue::Null, "{record}");
+
+        // A milestone no request names deletes with a zero count.
+        state
+            .milestone_store
+            .create("v3", "Version 3", None, None)
+            .await
+            .unwrap();
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("milestones.delete", json!({ "name": "v3" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["result"],
+            json!({ "deleted": true, "cleared_requests": 0 }),
+            "{body}"
+        );
+    }
+
+    /// The merge-request list's bulk milestone read mirrors the labels.bulk
+    /// rules exactly: a reader can call it, duplicates collapse, an unknown
+    /// number is SKIPPED, entries sort by number with `null` for a request
+    /// with none, and the cap counts the RAW input before any dedupe.
+    #[tokio::test]
+    async fn prs_milestone_bulk_mirrors_the_labels_bulk_rules() {
+        let (_tmp, app, reader, operator, state) = fixture_with_operator().await;
+        let pointed = seed_milestones(&state).await;
+        let bare = seed_reviewable_pr(&state).await;
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.milestone.set",
+                json!({ "number": pointed, "milestone": "v2" }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.milestone.bulk",
+                json!({ "numbers": [bare, 999, pointed, pointed] }),
+            ),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["result"],
+            json!({ "entries": [
+                { "number": pointed, "milestone": "v2" },
+                { "number": bare, "milestone": null },
+            ] }),
+            "{body}"
+        );
+
+        // Above the cap is INVALID_PARAMS stating the cap; the cap counts
+        // the raw input before dedupe; exactly at the cap is accepted.
+        let over: Vec<u64> = (0..=MAX_BULK_MILESTONE_PRS as u64).collect();
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.milestone.bulk", json!({ "numbers": over })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert_eq!(
+            MAX_BULK_MILESTONE_PRS, MAX_BULK_LABEL_PRS,
+            "the same ceiling"
+        );
+        let repeated = vec![7u64; MAX_BULK_MILESTONE_PRS + 1];
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.milestone.bulk", json!({ "numbers": repeated })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        let at_cap: Vec<u64> = (1000..1000 + MAX_BULK_MILESTONE_PRS as u64).collect();
+        let body = body_get(&app, "prs.milestone.bulk", json!({ "numbers": at_cap })).await;
+        assert_eq!(
+            body["result"]["entries"].as_array().unwrap().len(),
+            0,
+            "{body}"
+        );
+    }
+
+    /// `prs.create` carries an optional `milestone`: a catalog name lands
+    /// on the new record (stored canonical); an unknown one is refused by
+    /// name and creates nothing.
+    #[tokio::test]
+    async fn prs_create_accepts_a_catalog_milestone_and_refuses_an_unknown_one() {
+        let (_tmp, app, _reader, _operator, state) = fixture_with_operator().await;
+        seed_milestones(&state).await;
+        let create = |milestone: Option<&str>| {
+            let mut params = json!({
+                "title": "Ship it",
+                "body": "",
+                "base": "master",
+                "head": "feat-x",
+                "author": "noa",
+            });
+            if let Some(milestone) = milestone {
+                params["milestone"] = json!(milestone);
+            }
+            params
+        };
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.create", create(Some("V2"))),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("error").is_none(), "{body}");
+        assert_eq!(body["result"]["milestone"], "v2", "{body}");
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.create", create(Some("nope"))),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 400, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("unknown milestone 'nope'"),
+            "{body}"
+        );
+        let listed = body_get(&app, "prs.list", json!({})).await;
+        assert_eq!(listed["result"].as_array().unwrap().len(), 2, "{listed}");
+
+        // Without the member the record simply carries none.
+        let body = body_get(&app, "prs.create", create(None)).await;
+        assert_eq!(body["result"]["milestone"], JsonValue::Null, "{body}");
     }
 
     /// Binding files the `ts(export_to = ...)` attribute declares into the

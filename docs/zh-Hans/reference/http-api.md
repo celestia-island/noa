@@ -21,8 +21,8 @@ GET 仅 admin。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/prs?state=&base=&repo=&limit=&offset=` | 全局列表（`state` ∈ open/closed/merged） |
-| POST | `/prs` | 创建（title、repo、base、head 等） |
+| GET | `/prs?state=&base=&repo=&milestone=&limit=&offset=` | 全局列表（`state` ∈ open/closed/merged；`milestone` 按里程碑名称精确匹配，空 = 不过滤） |
+| POST | `/prs` | 创建（title、repo、base、head 等；可选 `milestone` = 目录里的里程碑名，目录里没有 → 400 点名） |
 | GET | `/prs/{number}` | 单个 |
 | POST | `/prs/{number}/merge` | 合并（squash/快进；冲突 409 带冲突清单；评审闸未过 422） |
 
@@ -97,7 +97,8 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 只读派生（`repos.refs.list` / `repos.commits`，无 REST 对等端点）与七个只读的浏览/比较端点
 （其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余五个没有）直接读存储，见下文解析规则；
 随后五个是 PR 评审模型（评论、审批与合并闸摘要），同样没有 REST 对等端点，其写方法以**连接身份**为作者；
-再后面六个是标签（目录、PR 归属与列表批量读），同样只在 RPC 车道。
+再后面六个是标签（目录、PR 归属与列表批量读），同样只在 RPC 车道；
+最后六个是里程碑（目录、PR 的唯一里程碑与列表批量读），也只在 RPC 车道。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
 （浏览器 WebSocket 唯一可用的承载）。bootstrap token 与用户 token 走同一条判定（常量时间），
@@ -146,9 +147,15 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `prs.labels.list` | — | read |
 | `prs.labels.bulk` | — | read |
 | `prs.labels.set` | — | write |
+| `milestones.list` | — | read |
+| `milestones.create` | — | write |
+| `milestones.update` | — | write |
+| `milestones.delete` | — | write |
+| `prs.milestone.set` | — | write |
+| `prs.milestone.bulk` | — | read |
 
 参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那十六个方法的结果就是对应 REST 响应的 JSON 体
-（例如 `repos.list` 返回 `{"repos": [...]}`）；其余二十个方法（仓库引用两个、浏览/比较七个、评审五个、标签六个）的形状见下。
+（例如 `repos.list` 返回 `{"repos": [...]}`）；其余二十六个方法（仓库引用两个、浏览/比较七个、评审五个、标签六个、里程碑六个）的形状见下。
 
 浏览/比较七个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`、`diff.file`
 在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
@@ -265,6 +272,35 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
 - `prs.labels.set { number, labels: string[] }`（write）：**整体替换**该 PR 的标签集合（一个写事务内先删旧行
   再插新行）；输入去重并按名称排序；每个名称都必须存在于目录，否则 `-32602` 并点名未知名称（一个都不写，
   原集合保持不动）；返回 `{ labels: LabelRecord[] }`（存储后的集合，按名称排序）。
+里程碑六个同样只在 RPC 车道，直接读写里程碑存储（一张 redb 表：`milestones` 目录，键为小写名称）。
+目录是全局的：`MilestoneRecord = { name, title, description?, due_us?, state }`，名称规则与标签相同（先 trim 再转小写并校验
+`^[a-z0-9][a-z0-9-]{0,31}$`，所以唯一性**大小写不敏感**），`title` 去首尾空白后 1–80 字符，`description` 可选
+（去空白后最多 512 字节），`due_us` 是可选的截止时间（Unix 微秒；取值范围 0..=253402300799999999，即公元 9999 年末——超范围在 create 与 update 两处都是 `-32602`，不写入），`state` ∈ `open|closed`。
+与标签不同，一个 PR 的里程碑**不是**联结表而是 `PrRecord` 自身的一个字段（`milestone: string | null`，至多一个），
+所以 `prs.get` / `prs.list` 直接带着它、`prs.list` 按它过滤、列表页用一次 `prs.milestone.bulk` 读整页。
+未知 PR / 未知里程碑一律 404（`-32602` 带 `data.http_status = 404`）：
+
+- `milestones.list {}`：返回 `{ milestones: MilestoneRecord[] }`，按名称升序（read）。
+- `milestones.create { name, title, description?, due_us? }`（write）：新建目录里程碑（初始 `state = open`）并返回
+  `MilestoneRecord`；名称 / 标题 / 描述不合法或重名（大小写不敏感）→ `-32602`，消息给出原因，不写入任何东西。
+- `milestones.update { name, title?, description?, due_us?, state? }`（write）：**只改给出的字段**；`description` / `due_us`
+  显式给 `null` = 清空，缺省 = 保持原值；`state` 不在两个拼写内 → `-32602`；给出的字段不合法（如空白标题）→ `-32602`
+  且**一个字段都不改**；未知里程碑 → 404；返回改后的 `MilestoneRecord`。
+- `milestones.delete { name }`（write）：删除目录行并**级联清空**每一条引用它的 PR 的 `milestone` 字段——与目录删除在
+  **同一个写事务**里（两张表一起提交），所以不会留下指向目录已不认识的里程碑的 PR；返回
+  `{ deleted: true, cleared_requests: <被清空的 PR 数> }`（目录里没有该名称 → 404，名称按大小写不敏感匹配）。
+  清空的是字段本身而不是隐藏：同名里程碑重建后，任何 PR 都不会重新指回它。
+- `prs.milestone.set { number, milestone? }`（write）：把该 PR 指向一个里程碑（名称按大小写不敏感匹配，按小写存储），
+  `milestone` 缺省或 `null` = 清空；目录检查与记录改写在**同一个写事务**里完成，目录里没有该名称 → `-32602` 并点名
+  （记录保持原值）；未知 PR → 404；返回存储后的 **`PrRecord`**（不是包装对象）。
+- `prs.milestone.bulk { numbers: number[] }`（read）：合并请求列表页用的批量读，规则与 `prs.labels.bulk` **完全相同**——
+  原始输入超过 200 个（去重之前计数）即 `-32602`；重复折叠、不存在的号码被跳过；返回
+  `{ entries: [{ number, milestone: string | null }] }`，条目按 `number` 升序，没有里程碑的请求为 `milestone: null`
+  （始终在线上，不省略）。
+- `prs.list` 多一个可选过滤参数 `milestone`（REST 的 `?milestone=` 同形）：按**存储的名称精确匹配**，缺省或空串 = 不过滤；
+  过滤发生在存储层、分页之前，所以 `limit` / `offset` 作用于过滤后的集合。
+- `prs.create` 多一个可选的 `milestone`：必须是目录里的名称（按大小写不敏感匹配，按小写存储进记录），目录里没有 → 400（RPC 侧
+  `-32602` 带 `data.http_status = 400`，消息点名），不创建任何东西。
 `#[derive(TS)]` 在 `cargo test` 时导出到 `packages/webui/src/bindings/`（每类型一个文件），
 测试还会核对 bindings 目录里的文件与 `#[ts(export_to)]` 声明**完全一致**（无缺、无孤儿）。
 改了 Rust 结构而不提交生成的 TS，CI 会红。
