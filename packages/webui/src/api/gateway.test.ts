@@ -78,6 +78,9 @@ describe("rpc gateway adapter", () => {
     await rpc.listReviews(7);
     await rpc.submitReview(7, "changes_requested");
     await rpc.reviewSummary(7);
+    await rpc.listRepoRefs({ repo: "demo" });
+    await rpc.listRepoCommits({ repo: "demo" });
+    await rpc.listRepoCommits({ repo: "demo", ref: "feature/x", limit: 5 });
     expect(hub.latest.calls).toEqual([
       { method: "system.health", params: {} },
       { method: "repos.list", params: {} },
@@ -111,6 +114,11 @@ describe("rpc gateway adapter", () => {
       { method: "prs.reviews.list", params: { number: 7 } },
       { method: "prs.review.submit", params: { number: 7, verdict: "changes_requested" } },
       { method: "prs.review.summary", params: { number: 7 } },
+      { method: "repos.refs.list", params: { repo: "demo" } },
+      // The optional ref and limit are pruned when absent, like every other
+      // optional filter.
+      { method: "repos.commits", params: { repo: "demo" } },
+      { method: "repos.commits", params: { repo: "demo", ref: "feature/x", limit: 5 } },
     ]);
     expect(hub.clients).toHaveLength(1);
   });

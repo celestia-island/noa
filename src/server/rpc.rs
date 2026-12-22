@@ -6007,6 +6007,8 @@ mod tests {
             2500,
         )
         .await;
+        // A child whose timestamp is OLDER than its parent: the walk must sort
+        // by timestamp (newest first), not by BFS discovery order.
         let merge = put_commit(
             &state,
             &tree,
@@ -6016,7 +6018,16 @@ mod tests {
             3000,
         )
         .await;
-        put_ref(&state, "mirror/demo/main", &merge).await;
+        let late_child = put_commit(
+            &state,
+            &tree,
+            std::slice::from_ref(&merge),
+            "main",
+            "backdated child",
+            1500,
+        )
+        .await;
+        put_ref(&state, "mirror/demo/main", &late_child).await;
         put_ref(&state, "mirror/demo/tags/v1", &side).await;
 
         let (status, body) = post(
@@ -6042,6 +6053,7 @@ mod tests {
                 merge.0.as_str(),
                 main_tip.0.as_str(),
                 side.0.as_str(),
+                late_child.0.as_str(),
                 root.0.as_str(),
             ]
         );
@@ -6186,6 +6198,36 @@ mod tests {
                 .contains("not registered"),
             "{body}"
         );
+
+        // The DEFAULT limit is 30: a 31-commit chain answers 30 and truncated.
+        let chain_tree = put_tree(&state, vec![blob_entry("chain.txt", "222")]).await;
+        let mut chain_tip = put_commit(&state, &chain_tree, &[], "chain", "c0", 10_000).await;
+        for step in 1..31u64 {
+            chain_tip = put_commit(
+                &state,
+                &chain_tree,
+                std::slice::from_ref(&chain_tip),
+                "chain",
+                &format!("c{step}"),
+                10_000 + step,
+            )
+            .await;
+        }
+        put_ref(&state, "mirror/demo/chain", &chain_tip).await;
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("repos.commits", json!({ "repo": "demo", "ref": "chain" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["result"]["commits"].as_array().unwrap().len(),
+            DEFAULT_REPO_COMMITS_LIMIT,
+            "{body}"
+        );
+        assert_eq!(body["result"]["truncated"], true, "{body}");
 
         // limit 0 and above the 200 ceiling are INVALID_PARAMS, not clamped.
         for limit in [0usize, 201] {

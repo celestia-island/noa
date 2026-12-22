@@ -135,7 +135,25 @@ export default defineComponent({
         ) {
           return Promise.resolve(null);
         }
-        const refName = explicit || matching?.default_branch || "";
+        // A mirror job auto-registers with default_branch "master" even when
+        // it tracks `main` (or only tags): fall back to the first branch so
+        // the page never opens on a ref the repository does not have.
+        const listed = matching?.default_branch
+          ? matching?.branches.some((branch) => branch.name === matching?.default_branch)
+          : false;
+        // The server lists branches default-first then alphabetical, but a
+        // repo whose registered default is NOT a branch has no "first" row
+        // that means anything: pick the alphabetically first branch so the
+        // fallback is deterministic whatever order the answer arrived in.
+        const byName = [...(matching?.branches ?? [])].sort((a, b) =>
+          a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+        );
+        const fallback = (byName.find((branch) => branch.head_commit) ?? byName[0])?.name;
+        const refName =
+          explicit ||
+          (listed ? (matching?.default_branch ?? "") : "") ||
+          fallback ||
+          "";
         if (!refName) return Promise.resolve(null);
         return gateway.listRepoCommits({ repo, ref: refName });
       },
@@ -149,6 +167,10 @@ export default defineComponent({
       commits.data.value = null;
       commits.error.value = null;
       reloadEverything();
+      // The commits lane reloads THROUGH its own sequence: a read still in
+      // flight for the previous project must land as stale, never as this
+      // project's rows.
+      
     });
 
     // The selected ref rides the route query (`?ref=`): a deep link selects
@@ -173,9 +195,16 @@ export default defineComponent({
     const commitsError = useErrorCopy(commits.error, t);
 
     // ── Code block derived rows ──────────────────────────────────────
-    const selectedRef = computed(
-      () => routeRef.value || refsResultOf(refs.data.value)?.default_branch || "",
-    );
+    const selectedRef = computed(() => {
+      const data = refsResultOf(refs.data.value);
+      if (routeRef.value) return routeRef.value;
+      const listed = data?.branches.some((branch) => branch.name === data?.default_branch);
+      if (listed) return data?.default_branch ?? "";
+      const byName = [...(data?.branches ?? [])].sort((a, b) =>
+        a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+      );
+      return (byName.find((branch) => branch.head_commit) ?? byName[0])?.name ?? "";
+    });
     const hasCodeRefs = computed(() => {
       const data = refsResultOf(refs.data.value);
       return !!data && (data.branches.length > 0 || data.tags.length > 0);
@@ -209,7 +238,8 @@ export default defineComponent({
       ),
     );
     const commitRows = computed(() =>
-      (commits.data.value?.commits ?? []).map((commit) => ({
+      (commits.data.value?.commits ?? []
+      ).map((commit) => ({
         snapshot: commit.snapshot,
         short: shortSnapshot(commit.snapshot),
         message: commit.message,

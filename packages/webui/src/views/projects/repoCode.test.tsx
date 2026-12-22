@@ -275,4 +275,94 @@ describe("project code block", () => {
       wrapper.unmount();
     }
   });
+  it("opens on the first listed branch when the registered default is not a branch", async () => {
+    // A mirror job auto-registers with default_branch "master" while it
+    // tracks "main": the page must not open on a ref the repo lacks.
+    refs = { ...refsFixture(), default_branch: "master" };
+    hub.respond = (call: RecordedCall) => {
+      switch (call.method) {
+        case "repos.get":
+          return PROJECT;
+        case "repos.refs.list":
+          return refs;
+        case "repos.commits":
+          return commitsByRef()[(call.params as { ref: string }).ref] ?? {
+            repo: "demo",
+            ref: (call.params as { ref: string }).ref,
+            truncated: false,
+            commits: [],
+          };
+        default:
+          return [];
+      }
+    };
+    const { wrapper } = await mountPage("/projects/demo");
+    try {
+      const reads = hub.calls("repos.commits").map(
+        (call) => (call.params as { ref: string }).ref,
+      );
+      expect(reads).not.toContain("master");
+      // The fallback is the alphabetically first branch that has a head
+      // commit ("feature/x" here: "dangling" sorts first but has none).
+      expect(reads[0]).toBe("feature/x");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("drops a commit read that lands after the project switched", async () => {
+    // Project A's FIRST commits read is held in flight; the route switches to
+    // project B, whose refs land first. A's rows must never show under B --
+    // only the lane's own sequence (its reload bumps it) can mark A's read
+    // stale, since B's watch fires a read that supersedes it.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let demoReads = 0;
+    const refsB: RepoRefsResult = {
+      repo: "other",
+      default_branch: "trunk",
+      branches: [
+        { name: "trunk", snapshot: "noa_b", head_commit: commit("noa_b", "B work", 1) },
+      ],
+      tags: [],
+    };
+    hub.respond = async (call: RecordedCall) => {
+      if (call.method === "repos.refs.list") {
+        return (call.params as { repo: string }).repo === "other" ? refsB : refsFixture();
+      }
+      if (call.method === "repos.commits") {
+        const { repo, ref } = call.params as { repo: string; ref: string };
+        if (repo === "demo") {
+          if (demoReads++ === 0) await held;
+          return commitsByRef()[ref] ?? { repo, ref, truncated: false, commits: [] };
+        }
+        return { repo: "other", ref, truncated: false, commits: [commit("noa_b", "B work", 1)] };
+      }
+      if (call.method === "repos.get") {
+        return (call.params as { name: string }).name === "other"
+          ? { ...PROJECT, name: "other", default_branch: "trunk" }
+          : PROJECT;
+      }
+      return [];
+    };
+    const { wrapper, router } = await mountPage("/projects/demo");
+    try {
+      await router.push("/projects/other");
+      await settle();
+      release();
+      await settle(3);
+      // B's read happened and A's held read landed afterwards: the page shows
+      // B's rows and never A's.
+      const reads = hub.calls("repos.commits").map((call) => call.params as { repo: string });
+      expect(reads.map((read) => read.repo)).toEqual(["demo", "other"]);
+      const text = wrapper.text();
+      expect(text).toContain("B work");
+      expect(text).not.toContain("main work");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
 });
