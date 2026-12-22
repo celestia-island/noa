@@ -100,3 +100,36 @@
   cursor: pointer;
   margin-top: var(--space-12, 0.75rem);
 }
+
+// ── changes: the inline diff panel (slice 3d) ──────────────────────
+// The panel is a span row of the file table (hikari's span-row contract)
+// and the diff inside it is hikari's own HkDiffViewer; only the spacing
+// around it and the panel's height live here. Tokens only, as above.
+
+// A path cell: the path button first, then (an added file) the viewer
+// affordance after it, wrapping when the path is long.
+.noa-file-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+  flex-wrap: wrap;
+}
+
+// The panel under a row: breathing room inside the span cell.
+.noa-diff-panel {
+  padding: var(--space-8, 0.5rem) var(--space-12, 0.75rem) var(--space-12, 0.75rem);
+
+  // A long change scrolls inside the panel instead of growing the table
+  // without end; the viewer's own body is the scroll box.
+  .hk-diff-viewer__body {
+    max-height: 32rem;
+    overflow: auto;
+  }
+}
+
+// The loading state: three bars in the diff's line rhythm.
+.noa-diff-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 0.5rem);
+}

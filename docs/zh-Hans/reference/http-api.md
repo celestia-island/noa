@@ -92,8 +92,8 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 服务面（`plana` 的 JSON-RPC 2.0 方言；本车道跑 **dual** 线模式：老形状与 `kind` 帧都收，
 对声明了 `kind` 的对端才发 `kind` 帧；`PLANA_RPC_WIRE_MODE` 可改为 `legacy`/`strict`，但配错的
 值会让服务**拒绝启动**而不是回落默认）。`op` 延迟通道与事件总线**尚未**挂载——方法表里
-没有会延迟的调用）。方法表里的前十六方法回放 REST 的业务实现——两辆车，一套逻辑；接着六个是
-只读的浏览/比较端点（其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余四个没有），直接读存储，见下文解析规则；
+没有会延迟的调用）。方法表里的前十六方法回放 REST 的业务实现——两辆车，一套逻辑；接着七个是
+只读的浏览/比较端点（其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余五个没有），直接读存储，见下文解析规则；
 最后五个是 PR 评审模型（评论、审批与合并闸摘要），同样没有 REST 对等端点，其写方法以**连接身份**为作者。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
@@ -129,6 +129,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `blob.get` | `GET /api/v1/blob/{hash}`（形状不同） | read |
 | `diff.pr` | — | read |
 | `diff.snapshots` | — | read |
+| `diff.file` | — | read |
 | `prs.comments.list` | — | read |
 | `prs.comments.create` | — | write |
 | `prs.reviews.list` | — | read |
@@ -136,12 +137,12 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `prs.review.summary` | —（合并闸的只读投影） | read |
 
 参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；前十六个方法的结果就是对应 REST 响应的 JSON 体
-（例如 `repos.list` 返回 `{"repos": [...]}`），后六个与评审五个的形状见下。
+（例如 `repos.list` 返回 `{"repos": [...]}`），后七个与评审五个的形状见下。
 
-浏览/比较六个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`
+浏览/比较七个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`、`diff.file`
 在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
 `GET /api/v1/tree/{hash}`），但**形状不同**——REST 的树条目用大写 `kind` 且不带 `path`，
-RPC 侧两者都多带字段。六个端点都直接读对象 / 快照 / 工作区 / PR 存储，解析规则就是契约：
+RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作区 / PR 存储，解析规则就是契约：
 
 - `me`：返回**连接身份**，且恰好是 `{ name, role }` 两个字段（bootstrap 或用户 token 解析出
   的身份）；不含 token、token 的哈希或任何其他字段——形状本身就是这条承诺的保证。
@@ -169,6 +170,16 @@ RPC 侧两者都多带字段。六个端点都直接读对象 / 快照 / 工作�
   `tree_hash`，再 `tree.list { hash: tree_hash }`，其中 `entries[].id` 才是 `blob.get`
   要的 hash（快照 id 不是 tree / blob hash）。
 - `diff.snapshots { base, head }`：同样的 `files[]`，没有 PR 包装（供分支 / 提交对比）。
+- `diff.file { base, head, path }`：**一个文件的逐行 hunk**，供控制台在 Changes 页内联展开。两侧各自把自己的树按 `path`
+  逐段走到文件所在目录再取 blob（与 `tree.list` 共用同一个 walker）；某一侧没有这个文件 = 该侧空文本——新增文件全是
+  `addition`（`old_start` 为 0），删除文件全是 `deletion`；两侧都没有（含路径在两侧都是目录）→ 404。hunk 由
+  `similar::TextDiff::from_lines` 按 3 行上下文分组而来，编号同 unified diff 的 `@@` 头（1 起；空区间取前一行，
+  即 git 的 `@@ -0,0 +1,N @@` 规则），`text` 不含换行符。返回
+  `{ path, binary, truncated, hunks: [{ old_start, old_lines, new_start, new_lines, lines: [{ kind, text }] }] }`，
+  `kind` ∈ `context|addition|deletion`。**二进制**：任一侧不是合法 UTF-8 或含 NUL → `binary: true`、`hunks: []`。
+  **上限（绝不 diff 半截内容）**：任一侧 blob 超过 `MAX_RPC_BLOB_BYTES`（1 MiB，按存储长度在读取前判定、不读），
+  或 hunk 数超过 400、或全部 hunk 行数合计超过 20 000 → `truncated: true`，`hunks` 只保留装得下的**完整** hunk
+  （超限的那一块整块丢弃）。两侧内容相同 → `hunks: []` 且两个标志皆为 false。
 
 评审五个直接读写评审存储（两张 redb 表：`pr_comments` 键 `(pr, seq)`、`pr_reviews` 键 `(pr, author)`），
 未知 PR 一律 404（`-32602` 带 `data.http_status = 404`）：

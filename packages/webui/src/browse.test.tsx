@@ -15,7 +15,7 @@ import SnapshotDetailView from "./views/browse/SnapshotDetailView";
 import SnapshotsView from "./views/browse/SnapshotsView";
 import MergeRequestDetailView from "./views/merge/MergeRequestDetailView";
 import { MAX_TEXT_BYTES, decodeBlobText } from "./views/browse/blobText";
-import type { PrComment, PrReview, ReviewSummary } from "./bindings";
+import type { DiffFileResult, PrComment, PrReview, ReviewSummary } from "./bindings";
 import {
   FakeRpcHub,
   canned,
@@ -31,8 +31,10 @@ import {
 //   * the merge request's section strip is the FOOTER-CENTRE subject
 //     switcher and its section lives in `?tab=`,
 //   * the changes tab renders `diff.pr` grouped by kind, names the compared
-//     pair, and opening a file walks snapshot -> tree -> blob exactly (a
-//     deleted path is never read),
+//     pair, and expanding a file loads its hunks through `diff.file` with
+//     that pair (one open at a time, `?file=` deep-links in, a deleted path
+//     is never read; an added file also keeps the viewer walk snapshot ->
+//     tree -> blob),
 //   * the snapshot list and the snapshot tree browser (one `tree.list` per
 //     directory, a file read is one `blob.get`),
 //   * the identity read (`me`) shows the header label and gates the
@@ -85,6 +87,57 @@ const BLOB = {
   content: btoa(FILE_TEXT),
   size: FILE_TEXT.length,
 };
+
+/** What `diff.file` answers for `src/a.ts`: one hunk, numbered like a `@@`
+ *  header -- context, the deletion, the addition, context. */
+const FILE_DIFF: DiffFileResult = {
+  path: "src/a.ts",
+  binary: false,
+  truncated: false,
+  hunks: [
+    {
+      old_start: 1,
+      old_lines: 3,
+      new_start: 1,
+      new_lines: 3,
+      lines: [
+        { kind: "context", text: "// the answer" },
+        { kind: "deletion", text: "const answer = 41;" },
+        { kind: "addition", text: "const answer = 42;" },
+        { kind: "context", text: "export { answer };" },
+      ],
+    },
+  ],
+};
+
+const BINARY_DIFF: DiffFileResult = { path: "src/a.ts", binary: true, truncated: false, hunks: [] };
+const TRUNCATED_DIFF: DiffFileResult = { path: "src/a.ts", binary: false, truncated: true, hunks: [] };
+
+/** The server's `diff.file` for a path: an added file is all additions
+ *  against an empty base (`old_start` 0); the modified one is FILE_DIFF. */
+function diffFileFor(call: RecordedCall): DiffFileResult {
+  const path = (call.params as { path: string }).path;
+  if (path === "README.md") {
+    return {
+      path,
+      binary: false,
+      truncated: false,
+      hunks: [
+        {
+          old_start: 0,
+          old_lines: 0,
+          new_start: 1,
+          new_lines: 2,
+          lines: [
+            { kind: "addition", text: "# demo" },
+            { kind: "addition", text: "" },
+          ],
+        },
+      ],
+    };
+  }
+  return { ...FILE_DIFF, path };
+}
 
 function treeFor(call: RecordedCall) {
   const params = call.params as { hash: string; path?: string };
@@ -141,6 +194,8 @@ const mrResponder = (source = "head-tip"): Responder => (call) => {
       return treeFor(call);
     case "blob.get":
       return BLOB;
+    case "diff.file":
+      return diffFileFor(call);
     default:
       return discussionResponder([], [], OPEN_GATE)(call);
   }
@@ -274,73 +329,220 @@ describe("merge request sections", () => {
     }
   });
 
-  it("opening a changed file walks snapshot -> directory -> blob", async () => {
-    const { wrapper } = await mountPage(MergeRequestDetailView, "/merge-requests/7?tab=changes");
+  const row = (wrapper: ReturnType<typeof mount>, name: string) =>
+    wrapper.findAll("button").find((button) => button.text() === name)!;
+
+  /** The gutter numbers of one rendered diff line: [old, new]. */
+  function gutters(line: { findAll: (selector: string) => Array<{ text: () => string }> }): string[] {
+    return line.findAll(".hk-diff-viewer__no").map((cell) => cell.text());
+  }
+
+  it("clicking a modified row loads its hunks with the compared pair and renders gutters", async () => {
+    const { wrapper, pageRouter } = await mountPage(MergeRequestDetailView, "/merge-requests/7?tab=changes");
     try {
-      const open = wrapper.findAll("button").find((button) => button.text() === "src/a.ts");
-      expect(open).toBeTruthy();
-      await open!.trigger("click");
+      await row(wrapper, "src/a.ts").trigger("click");
       await settle(3);
-      expect(hub.calls("snapshots.get").map((call) => call.params)).toEqual([{ id: "noa_snap1" }]);
-      // The directory of `src/a.ts`: one level listing, never a full walk.
-      expect(hub.calls("tree.list").map((call) => call.params)).toEqual([
-        { hash: "tree-1", path: "src" },
+      // Exactly the pair `diff.pr` named plus the row's path -- and no
+      // object-id walk: the server resolves the path on both sides.
+      expect(hub.calls("diff.file").map((call) => call.params)).toEqual([
+        { base: "noa_base", head: "noa_snap1", path: "src/a.ts" },
       ]);
-      expect(hub.calls("blob.get").map((call) => call.params)).toEqual([{ hash: "blob-a" }]);
-      expect(document.querySelector(".noa-file-view")?.textContent).toBe(FILE_TEXT);
+      expect(hub.calls("snapshots.get")).toHaveLength(0);
+      expect(hub.calls("tree.list")).toHaveLength(0);
+      expect(hub.calls("blob.get")).toHaveLength(0);
+      // Inline, under the row: hikari's diff surface with both gutters.
+      const viewer = wrapper.find(".noa-diff-panel .hk-diff-viewer");
+      expect(viewer.exists()).toBe(true);
+      expect(wrapper.findAll(".noa-diff-panel")).toHaveLength(1);
+      const lines = viewer.findAll(".hk-diff-viewer__line");
+      expect(lines.map((line) => line.attributes("data-kind"))).toEqual([
+        "context",
+        "del",
+        "add",
+        "context",
+      ]);
+      expect(lines.map(gutters)).toEqual([
+        ["1", "1"],
+        ["2", ""],
+        ["", "2"],
+        ["3", "3"],
+      ]);
+      expect(viewer.text()).toContain("const answer = 41;");
+      expect(viewer.text()).toContain("const answer = 42;");
+      // The open file is a link target.
+      expect(pageRouter.currentRoute.value.query["file"]).toBe("src/a.ts");
+      expect(row(wrapper, "src/a.ts").attributes("aria-expanded")).toBe("true");
+      // Clicking it again closes it and drops the query.
+      await row(wrapper, "src/a.ts").trigger("click");
+      await settle();
+      expect(wrapper.find(".noa-diff-panel").exists()).toBe(false);
+      expect(pageRouter.currentRoute.value.query["file"]).toBeUndefined();
+      expect(hub.calls("diff.file")).toHaveLength(1);
     } finally {
       wrapper.unmount();
     }
   });
 
-  it("a deleted path says it is removed instead of reading a blob", async () => {
+  it("?file= opens that file on mount, and the route drives the panel", async () => {
+    const { wrapper } = await mountPage(
+      MergeRequestDetailView,
+      "/merge-requests/7?tab=changes&file=README.md",
+    );
+    try {
+      // No click: the deep link loaded the named file once the list named it.
+      expect(hub.calls("diff.file").map((call) => call.params)).toEqual([
+        { base: "noa_base", head: "noa_snap1", path: "README.md" },
+      ]);
+      const viewer = wrapper.find(".noa-diff-panel .hk-diff-viewer");
+      expect(viewer.exists()).toBe(true);
+      expect(viewer.findAll(".hk-diff-viewer__line").map(gutters)).toEqual([["", "1"], ["", "2"]]);
+      expect(row(wrapper, "README.md").attributes("aria-expanded")).toBe("true");
+      // A link to a path this request does not change opens nothing.
+      await wrapper.vm.$router.replace({ query: { tab: "changes", file: "nope.ts" } });
+      await settle();
+      expect(wrapper.find(".noa-diff-panel").exists()).toBe(false);
+      expect(hub.calls("diff.file")).toHaveLength(1);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("one file is open at a time: opening B closes A", async () => {
+    const { wrapper, pageRouter } = await mountPage(MergeRequestDetailView, "/merge-requests/7?tab=changes");
+    try {
+      await row(wrapper, "src/a.ts").trigger("click");
+      await settle(3);
+      await row(wrapper, "README.md").trigger("click");
+      await settle(3);
+      expect(hub.calls("diff.file").map((call) => (call.params as { path: string }).path)).toEqual([
+        "src/a.ts",
+        "README.md",
+      ]);
+      const panels = wrapper.findAll(".noa-diff-panel");
+      expect(panels).toHaveLength(1);
+      // The one panel is B's: its all-additions diff, under B's row.
+      expect(panels[0]!.text()).toContain("# demo");
+      expect(panels[0]!.text()).not.toContain("const answer = 42;");
+      expect(row(wrapper, "src/a.ts").attributes("aria-expanded")).toBe("false");
+      expect(row(wrapper, "README.md").attributes("aria-expanded")).toBe("true");
+      expect(pageRouter.currentRoute.value.query["file"]).toBe("README.md");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("a binary file and a truncated diff say so instead of rendering hunks", async () => {
+    let answer = 0;
+    hub.respond = (call) =>
+      call.method === "diff.file" ? (answer++ === 0 ? BINARY_DIFF : TRUNCATED_DIFF) : mrResponder()(call);
     const { wrapper } = await mountPage(MergeRequestDetailView, "/merge-requests/7?tab=changes");
     try {
-      const open = wrapper.findAll("button").find((button) => button.text() === "old.txt");
-      expect(open).toBeTruthy();
-      await open!.trigger("click");
+      await row(wrapper, "src/a.ts").trigger("click");
+      await settle(3);
+      const panel = () => wrapper.find(".noa-diff-panel");
+      expect(panel().text()).toContain("Binary file — view it at the HEAD snapshot.");
+      expect(wrapper.find(".hk-diff-viewer").exists()).toBe(false);
+      await row(wrapper, "src/a.ts").trigger("click");
       await settle();
-      expect(document.body.textContent).toContain("Removed in this change.");
+      await row(wrapper, "src/a.ts").trigger("click");
+      await settle(3);
+      expect(panel().text()).toContain("This diff is too large to show inline.");
+      expect(wrapper.find(".hk-diff-viewer").exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("a failed diff read is an inline error with a retry that reads again", async () => {
+    let fail = true;
+    hub.respond = (call) => {
+      if (call.method === "diff.file" && fail) throw internalRefusal("diff.file");
+      return mrResponder()(call);
+    };
+    const { wrapper } = await mountPage(MergeRequestDetailView, "/merge-requests/7?tab=changes");
+    try {
+      await row(wrapper, "src/a.ts").trigger("click");
+      await settle(3);
+      const panel = wrapper.find(".noa-diff-panel");
+      expect(panel.text()).toContain("Server error");
+      fail = false;
+      await panel.findAll("button").find((button) => button.text() === "Retry")!.trigger("click");
+      await settle(3);
+      expect(wrapper.find(".noa-diff-panel .hk-diff-viewer").exists()).toBe(true);
+      expect(hub.calls("diff.file")).toHaveLength(2);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("a deleted path says it is removed, inline, without reading anything", async () => {
+    const { wrapper, pageRouter } = await mountPage(MergeRequestDetailView, "/merge-requests/7?tab=changes");
+    try {
+      await row(wrapper, "old.txt").trigger("click");
+      await settle();
+      const panel = wrapper.find(".noa-diff-panel");
+      expect(panel.exists()).toBe(true);
+      expect(panel.text()).toContain("Removed in this change.");
+      expect(wrapper.find(".hk-diff-viewer").exists()).toBe(false);
+      expect(hub.calls("diff.file")).toHaveLength(0);
       expect(hub.calls("snapshots.get")).toHaveLength(0);
       expect(hub.calls("blob.get")).toHaveLength(0);
+      expect(pageRouter.currentRoute.value.query["file"]).toBe("old.txt");
     } finally {
       wrapper.unmount();
     }
   });
 
-  it("a deleted path adopts no read still in flight for an earlier file", async () => {
-    // The reader opens a file whose blob read is slow, then a deleted path:
-    // the late body belongs to a file the reader left, and must not land
-    // under the deleted path's title.
+  it("a deleted path adopts no diff read still in flight for an earlier file", async () => {
+    // The reader opens a file whose diff read is slow, then a deleted path:
+    // the late hunks belong to a file the reader left and must not land
+    // under the removed path's panel.
     const immediate = hub.respond;
     let release!: (value: unknown) => void;
     hub.respond = (call) =>
-      call.method === "blob.get"
+      call.method === "diff.file"
         ? new Promise((resolve) => {
             release = resolve;
           })
         : immediate(call);
     const { wrapper } = await mountPage(MergeRequestDetailView, "/merge-requests/7?tab=changes");
     try {
-      const row = (name: string) => wrapper.findAll("button").find((button) => button.text() === name)!;
-      await row("src/a.ts").trigger("click");
+      await row(wrapper, "src/a.ts").trigger("click");
       await settle(3);
-      // The walk reached the blob read, which the fake is holding.
+      // The read is in flight: the panel shows its skeleton.
       expect(release).toBeTruthy();
-      expect(document.body.textContent).toContain("Loading…");
-      await row("old.txt").trigger("click");
+      expect(wrapper.find(".noa-diff-skeleton").exists()).toBe(true);
+      await row(wrapper, "old.txt").trigger("click");
       await settle();
-      expect(document.body.textContent).toContain("Removed in this change.");
-      release(BLOB);
+      expect(wrapper.find(".noa-diff-panel").text()).toContain("Removed in this change.");
+      release(FILE_DIFF);
       await settle(3);
-      expect(document.body.textContent).toContain("Removed in this change.");
-      expect(document.body.textContent).not.toContain(FILE_TEXT);
-      expect(document.querySelector(".noa-file-view")).toBeNull();
+      expect(wrapper.find(".noa-diff-panel").text()).toContain("Removed in this change.");
+      expect(wrapper.find(".hk-diff-viewer").exists()).toBe(false);
     } finally {
       wrapper.unmount();
     }
   });
 
+  it("an added file keeps the viewer: its button walks snapshot -> tree -> blob", async () => {
+    const { wrapper } = await mountPage(MergeRequestDetailView, "/merge-requests/7?tab=changes");
+    try {
+      // Only the added row carries the affordance.
+      const viewers = wrapper.findAll("button").filter((button) => button.text() === "Open the HEAD file");
+      expect(viewers).toHaveLength(1);
+      await viewers[0]!.trigger("click");
+      await settle(3);
+      expect(hub.calls("diff.file")).toHaveLength(0);
+      expect(hub.calls("snapshots.get").map((call) => call.params)).toEqual([{ id: "noa_snap1" }]);
+      // README.md sits at the root: one listing of the root, path pruned.
+      expect(hub.calls("tree.list").map((call) => call.params)).toEqual([{ hash: "tree-1" }]);
+      expect(hub.calls("blob.get").map((call) => call.params)).toEqual([{ hash: "blob-readme" }]);
+      expect(document.querySelector(".noa-file-view")?.textContent).toBe(FILE_TEXT);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+  
   it("registers no section strip while the request is missing", async () => {
     hub.respond = (call) => {
       if (call.method === "prs.get") throw statusRefusal(404, "PR not found: #9")("prs.get");
