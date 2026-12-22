@@ -69,6 +69,7 @@
 //! | issues.reopen | -- | write |
 //! | issues.comments.create | -- | write |
 //! | issues.labels.set | -- | write |
+//! | search.query | -- | read |
 //!
 //! Deliberately NOT exposed: github.token (it mints a live GitHub
 //! credential; that blast radius stays on the HTTP lane) and admin.export
@@ -206,6 +207,31 @@
 //! `{ issue, labels, comments }`; an unknown issue is the typed 404 on every
 //! single-issue method.
 //!
+//! One read row searches every corpus at once (slice 5a): `search.query {
+//! q, kinds? }` is the console's Search page in ONE call, replacing the
+//! client-side fan-out over `repos.list` / `prs.list` / per-repo
+//! `runs.list` / `users.list` plus a browser-side filter. The match is a
+//! case-insensitive substring test of the trimmed query (1..=200
+//! characters) over the fields a human would type -- a project's name and
+//! description; a request's title, repo, author and `#number`; an issue's
+//! title, body, project, author and `#number`; a label's name and
+//! description; a milestone's title, name and description; a run's repo,
+//! kind, actor and `#number`, plus the PREFIX of its head sha (pasted
+//! leading hex digits); a user's name. Every corpus is read in ONE
+//! transaction, all seven in parallel, and capped at [MAX_SEARCH_HITS] hits;
+//! the cap bounds the ANSWER, not the scan, so an older run is still found
+//! when the newest fifty do not match. Runs have no server-wide list, so
+//! their table is scanned directly ([run_registry::RunRegistry::filter]).
+//! `kinds` optionally narrows the corpora (`projects` | `merge_requests`
+//! | `issues` | `labels` | `milestones` | `runs` | `users`; absent or
+//! empty = all; an unknown spelling is INVALID_PARAMS naming it). The
+//! account corpus follows `users.list`'s OWN capability, decided per
+//! connection: the method itself is a read, and an identity that may not
+//! list users gets an empty `users` array with `users_searchable: false` --
+//! never a refusal, since the rest of the answer is still worth having. A
+//! user hit is `{ name, role }` projected from the stored row
+//! ([UserHit]); the token hash never leaves the registry.
+//!
 //! Two further read rows have no REST twin either: `repos.refs.list` derives
 //! a repo's branches and tags from the shared RefStore -- branches are
 //! `mirror/<repo>/<rest>` where `<rest>` starts with neither `tags/` nor `pr/`,
@@ -264,10 +290,10 @@ use super::{
     policy::{unreadable_reason, PolicyRead},
     pr_handlers::{self, CreatePrBody, ListPrsParams, MergePrBody},
     pr_people::{self, MAX_REVIEWERS},
-    pr_store::PrRecord,
+    pr_store::{PrFilters, PrRecord},
     repo_registry::{self, RegisterRepoBody, RepoEntry},
     review_store::{tally, PrComment, PrReview, ReviewGate, ReviewVerdict},
-    run_registry::{self, ListRunsParams},
+    run_registry::{self, ListRunsParams, RunRecord},
     user_registry::{self, Identity},
 };
 
@@ -335,7 +361,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 54] = [
+pub const METHOD_TABLE: [(&str, Capability); 55] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -411,6 +437,10 @@ pub const METHOD_TABLE: [(&str, Capability); 54] = [
     ("issues.reopen", Capability::Write),
     ("issues.comments.create", Capability::Write),
     ("issues.labels.set", Capability::Write),
+    // The search row (slice 5a): every readable corpus in one call. A read,
+    // like each corpus it draws from; the account list inside it follows
+    // `users.list`'s own capability instead of refusing the whole answer.
+    ("search.query", Capability::Read),
 ];
 
 /// The capability a method requires. TOTAL by construction: an unknown name
@@ -1109,6 +1139,26 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                 async move {
                     let params: IssueLabelsSetParams = parse_params(ctx.params)?;
                     issue_labels_set(&state, params).await
+                }
+            }
+        })
+        // --- search: every readable corpus in one call ---
+        .method_ctx("search.query", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    // The account corpus follows `users.list`'s own
+                    // capability, decided here per connection BEFORE the
+                    // params consume the context: a role that may not list
+                    // users gets an empty `users` array and
+                    // `users_searchable: false`, never a refusal -- the
+                    // rest of the answer is still worth having.
+                    let users_searchable = ctx.auth::<NoaIdentity>().is_some_and(|identity| {
+                        required_capability("users.list").allows(&identity.0)
+                    });
+                    let params: SearchQueryParams = parse_params(ctx.params)?;
+                    search_query(&state, params, users_searchable).await
                 }
             }
         })
@@ -2013,6 +2063,72 @@ pub struct IssueLabelsSetParams {
 pub struct IssueLabelsSetResult {
     /// The stored labels, sorted by name.
     pub labels: Vec<LabelRecord>,
+}
+
+// --- search: every readable corpus in one call -----------------------------
+
+/// search.query params: the needle, optionally narrowed to some corpora.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/search_query_params.ts"
+)]
+pub struct SearchQueryParams {
+    /// The query, trimmed, 1..=200 characters; matched case-insensitively as
+    /// a substring against every selected corpus's documented fields.
+    pub q: String,
+    /// Optional corpus filter: `projects` | `merge_requests` | `issues` |
+    /// `labels` | `milestones` | `runs` | `users`. Absent or empty = all;
+    /// an unknown spelling is INVALID_PARAMS naming it.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub kinds: Option<Vec<String>>,
+}
+
+/// search.query result: every readable corpus that matched, each capped at
+/// [MAX_SEARCH_HITS] hits. The arrays are the stores' own records, so a hit
+/// renders exactly like the row on its own page.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/search_result.ts")]
+pub struct SearchResult {
+    /// The trimmed query the answer matches (echoed, never the raw input).
+    pub query: String,
+    /// Projects whose name or description contains the query, by name.
+    pub projects: Vec<RepoEntry>,
+    /// Merge requests matching title, repo, author or `#number`, newest first.
+    pub merge_requests: Vec<PrRecord>,
+    /// Issues matching title, body, project, author or `#number`, by number.
+    pub issues: Vec<IssueRecord>,
+    /// Labels whose name or description contains the query, by name.
+    pub labels: Vec<LabelRecord>,
+    /// Milestones whose title, name or description contains the query, by name.
+    pub milestones: Vec<MilestoneRecord>,
+    /// Runs matching repo, kind, actor or `#number`, or whose head sha
+    /// STARTS WITH the query; the 50 NEWEST by `started_us` across every
+    /// repo, newest first (ties: repo then number descending).
+    pub runs: Vec<RunRecord>,
+    /// Accounts whose name contains the query, by name -- EMPTY unless the
+    /// caller may list users (see `users_searchable`).
+    pub users: Vec<UserHit>,
+    /// Whether the caller's role may search the account list at all (the
+    /// capability `users.list` requires, i.e. admin). `false` for every
+    /// other identity, whose `users` array is then empty by permission, not
+    /// for want of a match -- the console hides the group instead of
+    /// showing an empty one.
+    pub users_searchable: bool,
+}
+
+/// One account hit: the PUBLIC projection of a user row -- its name and
+/// role, exactly what `users.list` answers minus the creation time. The
+/// stored row's token hash is secret material and never reaches this type
+/// ([user_registry::UserEntry] is read and projected, never serialized).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/user_hit.ts")]
+pub struct UserHit {
+    /// Identity name (`^[a-z0-9][a-z0-9-]{0,63}$`).
+    pub name: String,
+    /// `admin` | `operator` | `reader`.
+    pub role: String,
 }
 
 /// One entry of `tree.list`, with its full path from the tree root.
@@ -4399,6 +4515,299 @@ async fn issue_labels_set(
     wire_result(&IssueLabelsSetResult { labels }, "issues.labels.set")
 }
 
+// --- search: every readable corpus in one call -----------------------------
+//
+// `search.query` has no REST twin: /api/v1 has no cross-store read, and the
+// console used to fan out over every list endpoint and filter in the
+// browser. The conventions above still hold -- ONE named params object in, a
+// [wire_result]-typed struct out -- with two of this lane's usual shapes
+// bent on purpose: a validation refusal is a bare INVALID_PARAMS (there is no
+// store to state it), and the account corpus is gated by CAPABILITY inside a
+// read rather than by the guard, so a non-admin still gets the other six.
+
+/// The most hits one corpus of `search.query` answers.
+pub const MAX_SEARCH_HITS: usize = 50;
+
+/// The longest `q` `search.query` accepts, in characters (after trimming).
+pub const MAX_SEARCH_QUERY_CHARS: usize = 200;
+
+/// The corpora `search.query` reads, by their `kinds` spelling -- the
+/// result's own array names.
+const SEARCH_KINDS: [&str; 7] = [
+    "projects",
+    "merge_requests",
+    "issues",
+    "labels",
+    "milestones",
+    "runs",
+    "users",
+];
+
+/// Which corpora a call selected: absent or empty = all (the lane's filter
+/// convention, like `issues.list`'s blank filters); an unknown spelling is
+/// INVALID_PARAMS naming it, and nothing is searched.
+#[derive(Debug)]
+struct SearchKinds(HashSet<&'static str>);
+
+impl SearchKinds {
+    fn parse(kinds: &[String]) -> Result<Self, JsonRpcError> {
+        let mut selected = HashSet::new();
+        for kind in kinds {
+            let Some(known) = SEARCH_KINDS.iter().copied().find(|known| known == kind) else {
+                return Err(JsonRpcError::invalid_params(&format!(
+                    "kinds must be any of: {} (unknown kind '{}')",
+                    SEARCH_KINDS.join(", "),
+                    bounded(kind)
+                )));
+            };
+            selected.insert(known);
+        }
+        Ok(Self(selected))
+    }
+
+    fn wants(&self, kind: &str) -> bool {
+        self.0.is_empty() || self.0.contains(kind)
+    }
+}
+
+/// Case-insensitive substring test of a LOWERCASED needle against any of the
+/// values. The needle is never empty (the query is validated first), so an
+/// empty haystack never matches.
+fn needle_in(needle: &str, values: &[&str]) -> bool {
+    values
+        .iter()
+        .any(|value| value.to_lowercase().contains(needle))
+}
+
+/// The needle is a PREFIX of the value (a run's head sha, from its pasted
+/// leading digits); case-insensitive so upper-case hex matches too.
+fn needle_is_prefix(needle: &str, value: &str) -> bool {
+    value.to_lowercase().starts_with(needle)
+}
+
+/// `search.query`: every readable corpus matching the trimmed query, each
+/// corpus read in ONE transaction and capped at [MAX_SEARCH_HITS] hits, all
+/// seven reads in parallel. `q` is trimmed and must be 1..=200 characters;
+/// `kinds` narrows the corpora (see [SearchKinds]). `users_searchable` is
+/// the connection's answer to `users.list`'s capability: when false the
+/// account store is not read at all and `users` comes back empty.
+async fn search_query(
+    state: &AppState,
+    params: SearchQueryParams,
+    users_searchable: bool,
+) -> Result<Value, JsonRpcError> {
+    let query = params.q.trim();
+    if query.is_empty() || query.chars().count() > MAX_SEARCH_QUERY_CHARS {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "q must be 1..={MAX_SEARCH_QUERY_CHARS} characters after trimming"
+        )));
+    }
+    let kinds = SearchKinds::parse(params.kinds.as_deref().unwrap_or(&[]))?;
+    let needle = query.to_lowercase();
+
+    let projects = async {
+        if !kinds.wants("projects") {
+            return Ok(Vec::new());
+        }
+        state
+            .repo_registry
+            .list()
+            .await
+            .map(|projects| {
+                projects
+                    .into_iter()
+                    .filter(|project| {
+                        needle_in(
+                            &needle,
+                            &[&project.name, project.description.as_deref().unwrap_or("")],
+                        )
+                    })
+                    .take(MAX_SEARCH_HITS)
+                    .collect()
+            })
+            .map_err(|error| internal_error("search.query projects read", error))
+    };
+    let merge_requests = async {
+        if !kinds.wants("merge_requests") {
+            return Ok(Vec::new());
+        }
+        state
+            .pr_store
+            .list(PrFilters::default())
+            .await
+            .map(|records| {
+                records
+                    .into_iter()
+                    .filter(|record| {
+                        needle_in(
+                            &needle,
+                            &[
+                                &record.title,
+                                &record.repo,
+                                &record.author,
+                                &format!("#{}", record.number),
+                            ],
+                        )
+                    })
+                    .take(MAX_SEARCH_HITS)
+                    .collect()
+            })
+            .map_err(|error| internal_error("search.query merge requests read", error))
+    };
+    let issues = async {
+        if !kinds.wants("issues") {
+            return Ok(Vec::new());
+        }
+        state
+            .issue_store
+            .list(None, None)
+            .await
+            .map(|issues| {
+                issues
+                    .into_iter()
+                    .filter(|issue| {
+                        needle_in(
+                            &needle,
+                            // The 64 KiB body is tried LAST: the cheap fields
+                            // answer first on the common hit, and the body is
+                            // only lowercased when they all miss.
+                            &[
+                                &issue.title,
+                                &issue.project,
+                                &issue.author,
+                                &format!("#{}", issue.number),
+                                &issue.body,
+                            ],
+                        )
+                    })
+                    .take(MAX_SEARCH_HITS)
+                    .collect()
+            })
+            .map_err(|error| internal_error("search.query issues read", error))
+    };
+    let labels = async {
+        if !kinds.wants("labels") {
+            return Ok(Vec::new());
+        }
+        state
+            .label_store
+            .list()
+            .await
+            .map(|labels| {
+                labels
+                    .into_iter()
+                    .filter(|label| {
+                        needle_in(
+                            &needle,
+                            &[&label.name, label.description.as_deref().unwrap_or("")],
+                        )
+                    })
+                    .take(MAX_SEARCH_HITS)
+                    .collect()
+            })
+            .map_err(|error| internal_error("search.query labels read", error))
+    };
+    let milestones = async {
+        if !kinds.wants("milestones") {
+            return Ok(Vec::new());
+        }
+        state
+            .milestone_store
+            .list()
+            .await
+            .map(|milestones| {
+                milestones
+                    .into_iter()
+                    .filter(|milestone| {
+                        needle_in(
+                            &needle,
+                            &[
+                                &milestone.title,
+                                &milestone.name,
+                                milestone.description.as_deref().unwrap_or(""),
+                            ],
+                        )
+                    })
+                    .take(MAX_SEARCH_HITS)
+                    .collect()
+            })
+            .map_err(|error| internal_error("search.query milestones read", error))
+    };
+    let runs = async {
+        if !kinds.wants("runs") {
+            return Ok(Vec::new());
+        }
+        // The predicate crosses into the blocking pool, so it carries its own
+        // copy of the needle rather than borrowing this scope's.
+        let run_needle = needle.clone();
+        state
+            .run_registry
+            .filter(MAX_SEARCH_HITS, move |run| {
+                needle_in(
+                    &run_needle,
+                    &[
+                        &run.repo,
+                        &run.kind,
+                        &run.actor,
+                        &format!("#{}", run.number),
+                    ],
+                ) || needle_is_prefix(&run_needle, &run.head_sha)
+            })
+            .await
+            .map_err(|error| internal_error("search.query runs read", error))
+    };
+    let users = async {
+        if !users_searchable || !kinds.wants("users") {
+            return Ok(Vec::new());
+        }
+        state
+            .user_registry
+            .list()
+            .await
+            .map(|users| {
+                users
+                    .iter()
+                    .filter(|user| needle_in(&needle, &[&user.name]))
+                    .take(MAX_SEARCH_HITS)
+                    // The public projection ONLY: the stored row's token hash
+                    // is dropped here and never reaches the wire.
+                    .map(|user| UserHit {
+                        name: user.name.clone(),
+                        role: user.role.clone(),
+                    })
+                    .collect()
+            })
+            .map_err(|error| internal_error("search.query users read", error))
+    };
+
+    // Every read runs to completion whatever the others answer (they are all
+    // read-only, so there is nothing to roll back); the first failure is
+    // reported after the join, with the rest already finished.
+    let (projects, merge_requests, issues, labels, milestones, runs, users) = tokio::join!(
+        projects,
+        merge_requests,
+        issues,
+        labels,
+        milestones,
+        runs,
+        users
+    );
+    wire_result(
+        &SearchResult {
+            query: query.to_string(),
+            projects: projects?,
+            merge_requests: merge_requests?,
+            issues: issues?,
+            labels: labels?,
+            milestones: milestones?,
+            runs: runs?,
+            users: users?,
+            users_searchable,
+        },
+        "search.query",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6316,6 +6725,7 @@ mod tests {
             "issues.get",
             "repos.refs.list",
             "repos.commits",
+            "search.query",
         ] {
             assert_eq!(required_capability(method), Capability::Read, "{method}");
         }
@@ -6478,6 +6888,7 @@ mod tests {
             "issues.reopen",
             "issues.comments.create",
             "issues.labels.set",
+            "search.query",
             "repos.refs.list",
             "repos.commits",
         ];
@@ -10158,6 +10569,502 @@ mod tests {
         assert_eq!(
             body["result"]["body"].as_str().unwrap().len(),
             MAX_COMMENT_BYTES
+        );
+    }
+
+    // --- search: every readable corpus in one call ---
+
+    /// POST one search and hand back the result; the status must be 200.
+    async fn search(app: &Router, token: &str, params: JsonValue) -> JsonValue {
+        let (status, body) = post(app, RPC_PATH, call("search.query", params), Some(token)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["result"].clone()
+    }
+
+    /// How many rows one result array holds (`None` when it is not an
+    /// array at all, which every assertion below wants to hear about).
+    fn hits(result: &JsonValue, corpus: &str) -> Option<usize> {
+        result[corpus].as_array().map(Vec::len)
+    }
+
+    /// The numbers of one result array, in answer order.
+    fn row_numbers(rows: &JsonValue) -> Vec<u64> {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["number"].as_u64().unwrap())
+            .collect()
+    }
+
+    /// One row per corpus, each carrying the token `zephyr` in exactly one
+    /// DOCUMENTED field, so a query for the token hits that row and nothing
+    /// else in its corpus; the other fields are distinct words the per-field
+    /// queries name one at a time. Answers the merge request's number.
+    async fn seed_searchable(state: &AppState) -> u64 {
+        state
+            .repo_registry
+            .register(
+                "orbital",
+                Some("zephyr wind tunnel".to_string()),
+                None,
+                "manual",
+            )
+            .await
+            .unwrap();
+        let request = state
+            .pr_store
+            .create(PrRecord {
+                number: 0,
+                repo: "default".to_string(),
+                title: "zephyr glider".to_string(),
+                body: String::new(),
+                state: "open".to_string(),
+                base: "master".to_string(),
+                head: "feat-glider".to_string(),
+                base_snapshot: "noa_empty".to_string(),
+                author: "lab".to_string(),
+                created_by: Some("lab".to_string()),
+                created_at: 1,
+                milestone: None,
+                assignee: None,
+                reviewers: Vec::new(),
+                merge_snapshot: None,
+                metadata: None,
+            })
+            .await
+            .unwrap()
+            .number;
+        state
+            .issue_store
+            .create("demo", "calm", "the zephyr notes", "ada", 1)
+            .await
+            .unwrap();
+        state
+            .label_store
+            .create("breeze", "#112233", Some("zephyr tag"))
+            .await
+            .unwrap();
+        state
+            .milestone_store
+            .create("gust", "spring release", Some("zephyr plan"), None)
+            .await
+            .unwrap();
+        state
+            .run_registry
+            .record(RunRecord {
+                repo: "default".to_string(),
+                number: 0,
+                head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                kind: "basic-check".to_string(),
+                status: "success".to_string(),
+                actor: "runner-zephyr".to_string(),
+                started_us: 1,
+                finished_us: None,
+                log_ref: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        state
+            .user_registry
+            .create("zephyr-fan", "reader")
+            .await
+            .unwrap();
+        request
+    }
+
+    /// Every corpus matches on exactly its documented fields: the shared
+    /// token hits one row in each (either case), and each field's own word
+    /// hits the same row. The answer carries exactly the nine members of
+    /// [SearchResult] and a user hit is `{ name, role }` -- no token hash
+    /// anywhere on the wire.
+    #[tokio::test]
+    async fn search_matches_every_corpus_on_its_documented_fields() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let request = seed_searchable(&state).await;
+
+        for query in ["zephyr", "ZEPHYR"] {
+            let result = search(&app, TOKEN, json!({ "q": query })).await;
+            for corpus in SEARCH_KINDS {
+                assert_eq!(
+                    hits(&result, corpus),
+                    Some(1),
+                    "{query} in {corpus}: {result}"
+                );
+            }
+        }
+
+        let number = format!("#{request}");
+        for (query, corpus) in [
+            ("orbital", "projects"),             // name
+            ("WIND tunnel", "projects"),         // description
+            ("glider", "merge_requests"),        // title
+            ("default", "merge_requests"),       // repo
+            ("lab", "merge_requests"),           // author
+            (number.as_str(), "merge_requests"), // #number
+            ("calm", "issues"),                  // title
+            ("notes", "issues"),                 // body
+            ("demo", "issues"),                  // project
+            ("ada", "issues"),                   // author
+            (number.as_str(), "issues"),         // #number (issue #1 in a fresh store)
+            ("breeze", "labels"),                // name
+            ("tag", "labels"),                   // description
+            ("release", "milestones"),           // title
+            ("gust", "milestones"),              // name
+            ("plan", "milestones"),              // description
+            ("basic-check", "runs"),             // kind
+            ("runner-", "runs"),                 // actor
+            (number.as_str(), "runs"),           // #number (run #1 of its repo)
+            ("0123456789AB", "runs"),            // head sha PREFIX, upper-case hex
+            ("-fan", "users"),                   // name
+        ] {
+            let result = search(&app, TOKEN, json!({ "q": query })).await;
+            assert_eq!(
+                hits(&result, corpus),
+                Some(1),
+                "{query} in {corpus}: {result}"
+            );
+        }
+
+        // A word in no documented field matches nothing -- and a run's sha
+        // matches by PREFIX only, so an infix of it is not a hit.
+        for query in ["nothing-here", "cdef01234567"] {
+            let result = search(&app, TOKEN, json!({ "q": query })).await;
+            for corpus in SEARCH_KINDS {
+                assert_eq!(
+                    hits(&result, corpus),
+                    Some(0),
+                    "{query} in {corpus}: {result}"
+                );
+            }
+        }
+
+        // The shape is the contract: nine members, the trimmed query echoed,
+        // and the account hit projected to name + role.
+        let result = search(&app, TOKEN, json!({ "q": "zephyr" })).await;
+        let mut keys: Vec<&str> = result
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "issues",
+                "labels",
+                "merge_requests",
+                "milestones",
+                "projects",
+                "query",
+                "runs",
+                "users",
+                "users_searchable",
+            ]
+        );
+        assert_eq!(result["query"], "zephyr");
+        assert_eq!(result["users_searchable"], true);
+        assert_eq!(
+            result["users"],
+            json!([{ "name": "zephyr-fan", "role": "reader" }])
+        );
+        assert!(!result.to_string().contains("sha256"), "{result}");
+    }
+
+    /// A reader reaches the method (it is a read), and a number matches in
+    /// both spellings a human types: `#7` and `7`.
+    #[tokio::test]
+    async fn search_is_a_read_and_matches_a_number_in_both_spellings() {
+        let (_tmp, app, reader, state) = fixture().await;
+        for _ in 0..7 {
+            put_pr(&state, "noa_empty", "feat", "open", None).await;
+            state
+                .issue_store
+                .create("demo", "quiet", "", "ada", 1)
+                .await
+                .unwrap();
+        }
+        for query in ["#7", "7"] {
+            let result = search(&app, &reader, json!({ "q": query })).await;
+            assert_eq!(
+                row_numbers(&result["merge_requests"]),
+                [7],
+                "{query}: {result}"
+            );
+            assert_eq!(row_numbers(&result["issues"]), [7], "{query}: {result}");
+            // The account corpus follows users.list's capability, not the
+            // method's own: a reader gets the other six and an empty users.
+            assert_eq!(result["users_searchable"], false, "{result}");
+            assert_eq!(result["users"], json!([]), "{result}");
+        }
+    }
+
+    /// Each corpus is capped at [MAX_SEARCH_HITS] hits -- and the cap bounds
+    /// the ANSWER, not the scan: a narrower query still reaches the label
+    /// past the first fifty by name and the run older than the newest fifty.
+    #[tokio::test]
+    async fn search_caps_each_corpus_at_fifty_hits() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let seeded = MAX_SEARCH_HITS + 5;
+        for index in 0..seeded {
+            state
+                .label_store
+                .create(&format!("cap-{index}"), "#112233", None)
+                .await
+                .unwrap();
+            state
+                .run_registry
+                .record(RunRecord {
+                    repo: "default".to_string(),
+                    number: 0,
+                    head_sha: "ab".repeat(20),
+                    kind: format!("cap-{index}"),
+                    status: "success".to_string(),
+                    actor: "lab".to_string(),
+                    started_us: index as u64,
+                    finished_us: None,
+                    log_ref: None,
+                    summary: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let result = search(&app, TOKEN, json!({ "q": "cap-" })).await;
+        assert_eq!(hits(&result, "labels"), Some(MAX_SEARCH_HITS), "{result}");
+        assert_eq!(hits(&result, "runs"), Some(MAX_SEARCH_HITS), "{result}");
+
+        // "cap-54" sorts 51st by name; run #1 (kind "cap-0") is the oldest
+        // of 55, below the newest fifty the scan meets first.
+        let last = seeded - 1;
+        let result = search(&app, TOKEN, json!({ "q": format!("cap-{last}") })).await;
+        assert_eq!(
+            result["labels"][0]["name"],
+            format!("cap-{last}"),
+            "{result}"
+        );
+        let result = search(&app, TOKEN, json!({ "q": "cap-0" })).await;
+        assert_eq!(result["runs"][0]["number"], 1, "{result}");
+        assert_eq!(result["runs"][0]["kind"], "cap-0", "{result}");
+    }
+
+    /// The run corpus is capped at fifty hits and answers the NEWEST by
+    /// `started_us` across every repo -- a lex-greatest repo with plenty of
+    /// matches must not crowd out a newer run from another repo.
+    #[tokio::test]
+    async fn search_returns_the_newest_runs_across_repos() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        for index in 0..(MAX_SEARCH_HITS + 2) as u64 {
+            state
+                .run_registry
+                .record(RunRecord {
+                    repo: "beta".to_string(),
+                    number: 0,
+                    head_sha: "cd".repeat(20),
+                    kind: "common-kind".to_string(),
+                    status: "success".to_string(),
+                    actor: "lab".to_string(),
+                    started_us: 100 + index,
+                    finished_us: None,
+                    log_ref: None,
+                    summary: None,
+                })
+                .await
+                .unwrap();
+        }
+        state
+            .run_registry
+            .record(RunRecord {
+                repo: "alpha".to_string(),
+                number: 0,
+                head_sha: "ef".repeat(20),
+                kind: "common-kind".to_string(),
+                status: "success".to_string(),
+                actor: "lab".to_string(),
+                started_us: 9_000,
+                finished_us: None,
+                log_ref: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+
+        let result = search(&app, TOKEN, json!({ "q": "common-kind" })).await;
+        let runs = result["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), MAX_SEARCH_HITS, "{result}");
+        assert_eq!(
+            runs[0]["repo"], "alpha",
+            "the newest run wins across repos: {result}"
+        );
+        assert_eq!(runs[0]["started_us"], 9_000, "{result}");
+        // The rest are the newest forty-nine beta runs, newest first.
+        let stamps: Vec<u64> = runs
+            .iter()
+            .skip(1)
+            .map(|run| run["started_us"].as_u64().unwrap())
+            .collect();
+        assert_eq!(stamps.len(), MAX_SEARCH_HITS - 1, "{result}");
+        assert!(
+            stamps.windows(2).all(|pair| pair[0] > pair[1]),
+            "newest first: {stamps:?}"
+        );
+        assert_eq!(
+            *stamps.first().unwrap(),
+            100 + (MAX_SEARCH_HITS + 1) as u64,
+            "{result}"
+        );
+
+        // limit 0 answers nothing (the scan returns before reading a row).
+        let none = state.run_registry.filter(0, |_| true).await.unwrap();
+        assert!(none.is_empty(), "limit 0 answers no runs: {none:?}");
+    }
+
+    /// `kinds` narrows the corpora (absent or empty = all, the lane's filter
+    /// convention; duplicates collapse) and an unknown spelling is
+    /// INVALID_PARAMS naming it, with nothing searched; `users_searchable`
+    /// reports the ROLE, not the selection.
+    #[tokio::test]
+    async fn search_kinds_narrow_the_corpora_and_refuse_an_unknown_spelling() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        seed_searchable(&state).await;
+
+        let result = search(
+            &app,
+            TOKEN,
+            json!({ "q": "zephyr", "kinds": ["projects", "runs"] }),
+        )
+        .await;
+        for corpus in SEARCH_KINDS {
+            let expected = usize::from(corpus == "projects" || corpus == "runs");
+            assert_eq!(hits(&result, corpus), Some(expected), "{corpus}: {result}");
+        }
+        assert_eq!(
+            result["users_searchable"], true,
+            "the role, not the selection: {result}"
+        );
+
+        let result = search(&app, TOKEN, json!({ "q": "zephyr", "kinds": [] })).await;
+        for corpus in SEARCH_KINDS {
+            assert_eq!(
+                hits(&result, corpus),
+                Some(1),
+                "empty kinds = all: {result}"
+            );
+        }
+
+        let result = search(
+            &app,
+            TOKEN,
+            json!({ "q": "zephyr", "kinds": ["users", "users"] }),
+        )
+        .await;
+        assert_eq!(hits(&result, "users"), Some(1), "{result}");
+        assert_eq!(hits(&result, "projects"), Some(0), "{result}");
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "search.query",
+                json!({ "q": "zephyr", "kinds": ["projects", "widgets"] }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("'widgets'") && message.contains("merge_requests"),
+            "{body}"
+        );
+        assert!(body.get("result").is_none(), "{body}");
+    }
+
+    /// `q` is validated before anything is read: blank (after trimming) and
+    /// over-long queries, and a missing member, are INVALID_PARAMS; exactly
+    /// 200 characters is accepted, and the answer echoes the TRIMMED query.
+    #[tokio::test]
+    async fn search_refuses_a_blank_or_over_long_query() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        seed_searchable(&state).await;
+
+        for params in [
+            json!({ "q": "   " }),
+            json!({ "q": "" }),
+            json!({ "q": "x".repeat(MAX_SEARCH_QUERY_CHARS + 1) }),
+        ] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call("search.query", params.clone()),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{params}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{params}: {body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("q must be"),
+                "{body}"
+            );
+            assert!(body.get("result").is_none(), "{body}");
+        }
+
+        // A missing member is the parser's own refusal, still INVALID_PARAMS.
+        let (_status, body) =
+            post(&app, RPC_PATH, call("search.query", json!({})), Some(TOKEN)).await;
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert!(body.get("result").is_none(), "{body}");
+
+        // The cap itself is a valid query (matching nothing).
+        let at_cap = "x".repeat(MAX_SEARCH_QUERY_CHARS);
+        let result = search(&app, TOKEN, json!({ "q": at_cap })).await;
+        assert_eq!(result["query"], at_cap);
+        for corpus in SEARCH_KINDS {
+            assert_eq!(hits(&result, corpus), Some(0), "{corpus}: {result}");
+        }
+
+        // Surrounding whitespace is not part of the query.
+        let result = search(&app, TOKEN, json!({ "q": "  zephyr  " })).await;
+        assert_eq!(result["query"], "zephyr");
+        for corpus in SEARCH_KINDS {
+            assert_eq!(hits(&result, corpus), Some(1), "{corpus}: {result}");
+        }
+    }
+
+    /// The account corpus follows `users.list`'s own capability: a reader
+    /// and an operator both get every other corpus, an EMPTY `users` array
+    /// and `users_searchable: false`; the bootstrap admin gets the hits,
+    /// each as `{ name, role }`.
+    #[tokio::test]
+    async fn search_reads_the_account_corpus_only_for_an_admin() {
+        let (_tmp, app, reader, state) = fixture().await;
+        let (_entry, operator) = state.user_registry.create("op", "operator").await.unwrap();
+        seed_searchable(&state).await;
+
+        for token in [&reader, &operator] {
+            let result = search(&app, token, json!({ "q": "zephyr" })).await;
+            assert_eq!(result["users"], json!([]), "{result}");
+            assert_eq!(result["users_searchable"], false, "{result}");
+            for corpus in SEARCH_KINDS.iter().filter(|corpus| **corpus != "users") {
+                assert_eq!(hits(&result, corpus), Some(1), "{corpus}: {result}");
+            }
+        }
+
+        let result = search(&app, TOKEN, json!({ "q": "zephyr" })).await;
+        assert_eq!(result["users_searchable"], true, "{result}");
+        assert_eq!(
+            result["users"],
+            json!([{ "name": "zephyr-fan", "role": "reader" }]),
+            "{result}"
         );
     }
 

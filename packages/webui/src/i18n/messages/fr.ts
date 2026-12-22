@@ -338,12 +338,15 @@ const messages: Record<string, string> = {
 
   // ── search / activity ────────────────────────────────────────────
   "noa::search.title": "Rechercher",
-  "noa::search.placeholder": "Rechercher projets, demandes de fusion, commits et exécutions",
+  "noa::search.placeholder": "Rechercher projets, demandes de fusion, tickets, étiquettes, jalons, exécutions et utilisateurs",
   "noa::search.empty.title": "Rechercher sur ce serveur",
-  "noa::search.empty.description": "Saisissez au moins deux caractères pour rechercher parmi les projets et les demandes de fusion.",
+  "noa::search.empty.description": "Recherchez parmi les projets, demandes de fusion, tickets, étiquettes, jalons, exécutions et utilisateurs de ce serveur.",
   "noa::search.noResults": "Rien ne correspond à « {query} ».",
   "noa::search.group.projects": "Projets",
   "noa::search.group.mergeRequests": "Demandes de fusion",
+  "noa::search.group.issues": "Tickets",
+  "noa::search.group.labels": "Étiquettes",
+  "noa::search.group.milestones": "Jalons",
   "noa::search.group.runs": "Exécutions",
   "noa::search.group.users": "Utilisateurs",
   "noa::activity.title": "Activité",

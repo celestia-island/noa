@@ -338,12 +338,15 @@ const messages: Record<string, string> = {
 
   // ── search / activity ────────────────────────────────────────────
   "noa::search.title": "بحث",
-  "noa::search.placeholder": "ابحث في المشاريع وطلبات الدمج والالتزامات والتشغيلات",
+  "noa::search.placeholder": "ابحث في المشاريع وطلبات الدمج والمشكلات والتسميات والمعالم والتشغيلات والمستخدمين",
   "noa::search.empty.title": "البحث في هذا الخادم",
-  "noa::search.empty.description": "أدخل حرفين على الأقل للبحث في المشاريع وطلبات الدمج.",
+  "noa::search.empty.description": "ابحث في المشاريع وطلبات الدمج والمشكلات والتسميات والمعالم والتشغيلات والمستخدمين على هذا الخادم.",
   "noa::search.noResults": "لا شيء يطابق «{query}».",
   "noa::search.group.projects": "المشاريع",
   "noa::search.group.mergeRequests": "طلبات الدمج",
+  "noa::search.group.issues": "المشكلات",
+  "noa::search.group.labels": "التسميات",
+  "noa::search.group.milestones": "المعالم",
   "noa::search.group.runs": "التشغيلات",
   "noa::search.group.users": "المستخدمون",
   "noa::activity.title": "النشاط",

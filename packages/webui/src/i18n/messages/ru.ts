@@ -338,12 +338,15 @@ const messages: Record<string, string> = {
 
   // ── search / activity ────────────────────────────────────────────
   "noa::search.title": "Поиск",
-  "noa::search.placeholder": "Искать проекты, запросы на слияние, коммиты и запуски",
+  "noa::search.placeholder": "Искать проекты, запросы на слияние, задачи, метки, этапы, запуски и пользователей",
   "noa::search.empty.title": "Поиск на этом сервере",
-  "noa::search.empty.description": "Введите не менее двух символов, чтобы искать по проектам и запросам на слияние.",
+  "noa::search.empty.description": "Поиск по проектам, запросам на слияние, задачам, меткам, этапам, запускам и пользователям на этом сервере.",
   "noa::search.noResults": "Ничего не найдено по запросу «{query}».",
   "noa::search.group.projects": "Проекты",
   "noa::search.group.mergeRequests": "Запросы на слияние",
+  "noa::search.group.issues": "Задачи",
+  "noa::search.group.labels": "Метки",
+  "noa::search.group.milestones": "Этапы",
   "noa::search.group.runs": "Запуски",
   "noa::search.group.users": "Пользователи",
   "noa::activity.title": "Активность",

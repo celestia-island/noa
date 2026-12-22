@@ -338,12 +338,15 @@ const messages: Record<string, string> = {
 
   // ── search / activity ────────────────────────────────────────────
   "noa::search.title": "검색",
-  "noa::search.placeholder": "프로젝트, 병합 요청, 커밋, 실행 검색",
+  "noa::search.placeholder": "프로젝트, 병합 요청, 이슈, 라벨, 마일스톤, 실행, 사용자 검색",
   "noa::search.empty.title": "이 서버 검색",
-  "noa::search.empty.description": "두 글자 이상 입력하면 프로젝트와 병합 요청 전체를 검색합니다.",
+  "noa::search.empty.description": "이 서버의 프로젝트, 병합 요청, 이슈, 라벨, 마일스톤, 실행, 사용자 전체를 검색합니다.",
   "noa::search.noResults": "“{query}”와 일치하는 항목이 없습니다.",
   "noa::search.group.projects": "프로젝트",
   "noa::search.group.mergeRequests": "병합 요청",
+  "noa::search.group.issues": "이슈",
+  "noa::search.group.labels": "라벨",
+  "noa::search.group.milestones": "마일스톤",
   "noa::search.group.runs": "실행",
   "noa::search.group.users": "사용자",
   "noa::activity.title": "활동",

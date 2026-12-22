@@ -99,7 +99,8 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 随后五个是 PR 评审模型（评论、审批与合并闸摘要），同样没有 REST 对等端点，其写方法以**连接身份**为作者；
 再后面六个是标签（目录、PR 归属与列表批量读），同样只在 RPC 车道；
 接着六个是里程碑（目录、PR 的唯一里程碑与列表批量读）与四个人员方法（经办人与评审者），也只在 RPC 车道；
-最后八个是 issue 追踪（issue 列表/详情、创建/更新、关闭/重开、评论与标签），同样只在 RPC 车道。
+最后八个是 issue 追踪（issue 列表/详情、创建/更新、关闭/重开、评论与标签），同样只在 RPC 车道；
+收尾的一个是一次搜遍全部可读语料的 `search.query`。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
 （浏览器 WebSocket 唯一可用的承载）。bootstrap token 与用户 token 走同一条判定（常量时间），
@@ -166,9 +167,10 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `issues.reopen` | — | write |
 | `issues.comments.create` | — | write |
 | `issues.labels.set` | — | write |
+| `search.query` | — | read |
 
 参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那十六个方法的结果就是对应 REST 响应的 JSON 体
-（例如 `repos.list` 返回 `{"repos": [...]}`）；其余三十八个方法（仓库引用两个、浏览/比较七个、评审五个、标签六个、里程碑六个、人员四个、issue 八个）的形状见下。
+（例如 `repos.list` 返回 `{"repos": [...]}`）；其余三十九个方法（仓库引用两个、浏览/比较七个、评审五个、标签六个、里程碑六个、人员四个、issue 八个、搜索一个）的形状见下。
 
 浏览/比较七个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`、`diff.file`
 在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
@@ -358,6 +360,17 @@ issue 八个同样只在 RPC 车道，直接读写 issue 存储（三张 redb �
 - `issues.labels.set { number, labels: string[] }`（write）：**整体替换**该 issue 的标签集合（一个写事务内先删旧行再插新行，规则与 `prs.labels.set` 相同：
   输入去重、转小写并按名称排序；每个名称都必须存在于标签目录，否则 `-32602` 点名未知名称且一个都不写，原集合保持不动）；
   返回 `{ labels: LabelRecord[] }`（存储后的集合，按名称排序）。
+`search.query { q, kinds? }`（read）是控制台搜索页的**一次调用**：不再在浏览器里对 `repos.list` / `prs.list` / 逐仓库 `runs.list` / `users.list`
+扇出再过滤，而是服务端一次读遍全部可读语料。`q` 去首尾空白后 1–200 字符（空白 / 超长 / 缺省 → `-32602`），
+按**大小写不敏感的子串**匹配各语料里人会输入的字段：项目的 `name` + `description`；合并请求的 `title` + `repo` + `author` + `#number`；
+issue 的 `title` + `body` + `project` + `author` + `#number`；标签的 `name` + `description`；里程碑的 `title` + `name` + `description`；
+运行的 `repo` + `kind` + `actor` + `#number`，以及 `head_sha` 的**前缀**（粘贴开头的几位十六进制即可，中段不算）；用户的 `name`。
+每个语料在**一个读事务**里读完、七个语料并行、各封顶 **50 条**——上限约束的是**答案**而不是扫描，所以较旧的运行仍能被更窄的查询命中。
+运行没有全服务端列表，这里直接扫 `runs` 表，取**所有仓库合计最新启动（`started_us`）的 50 条**、按新到旧返回（同一微秒内按仓库名、号码降序）。`kinds` 可选地收窄语料
+（`projects` | `merge_requests` | `issues` | `labels` | `milestones` | `runs` | `users`；缺省或空数组 = 全部；未知拼写 → `-32602` 并点名）。
+**用户语料跟随 `users.list` 自己的能力**：方法本身是 read，但只有能调 `users.list` 的身份（admin）会搜账号表；其他身份得到空的 `users` 数组
+且 `users_searchable: false`——不是拒绝，其余六个语料照常应答。用户命中是存储行的公开投影 `{ name, role }`，token 哈希从不离开注册表。
+返回 `{ query, projects: RepoEntry[], merge_requests: PrRecord[], issues: IssueRecord[], labels: LabelRecord[], milestones: MilestoneRecord[], runs: RunRecord[], users: UserHit[], users_searchable: bool }`。
 `#[derive(TS)]` 在 `cargo test` 时导出到 `packages/webui/src/bindings/`（每类型一个文件），
 测试还会核对 bindings 目录里的文件与 `#[ts(export_to)]` 声明**完全一致**（无缺、无孤儿）。
 改了 Rust 结构而不提交生成的 TS，CI 会红。
