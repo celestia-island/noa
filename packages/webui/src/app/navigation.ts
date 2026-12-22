@@ -44,6 +44,7 @@ const snapshotsIcon = iconByName("History");
 const searchIcon = iconByName("Search");
 const mergeRequestsIcon = iconByName("Network");
 const reviewsIcon = iconByName("Shield");
+const issuesIcon = iconByName("MessageSquare");
 const runsIcon = iconByName("Play");
 const mirrorIcon = iconByName("HardDrive");
 const githubIcon = iconByName("Globe");
@@ -77,6 +78,7 @@ export const NAV_GROUPS: NavGroup[] = [
     items: [
       { key: "merge-requests", labelKey: "nav.allMergeRequests", icon: mergeRequestsIcon, route: "/merge-requests" },
       { key: "reviews", labelKey: "nav.reviews", icon: reviewsIcon, route: "/reviews" },
+      { key: "issues", labelKey: "nav.issues", icon: issuesIcon, route: "/issues" },
     ],
   },
   {
@@ -151,6 +153,8 @@ export const ROUTE_META: Record<string, RouteMeta> = {
   mergeRequests: { titleKey: "mr.title", navKey: "merge-requests" },
   mergeRequest: { titleKey: "mr.title", navKey: "merge-requests" },
   reviews: { titleKey: "mr.filter.review", navKey: "reviews" },
+  issues: { titleKey: "issues.title", navKey: "issues" },
+  issue: { titleKey: "issues.title", navKey: "issues" },
   runs: { titleKey: "runs.title", navKey: "runs" },
   users: { titleKey: "users.title", navKey: "users" },
   roles: { titleKey: "nav.roles", navKey: "roles" },

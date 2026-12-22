@@ -26,6 +26,10 @@ const routes: RouteRecordRaw[] = [
   { path: "/merge-requests/:number", name: "mergeRequest", component: () => import("@/views/merge/MergeRequestDetailView") },
   { path: "/reviews", name: "reviews", component: () => import("@/views/merge/ReviewsView") },
 
+  // The issue tracker: the list, then one issue's detail (slice 4e).
+  { path: "/issues", name: "issues", component: () => import("@/views/issues/IssuesView") },
+  { path: "/issues/:number", name: "issue", component: () => import("@/views/issues/IssueDetailView") },
+
   { path: "/runs", name: "runs", component: () => import("@/views/runs/RunsView") },
   { path: "/users", name: "users", component: () => import("@/views/access/UsersView") },
   { path: "/roles", name: "roles", component: () => import("@/views/access/RolesView") },

@@ -1,0 +1,80 @@
+// The issue tracker's own anatomy (slice 4e): the create form, the dialog
+// footer, the labels line + checklist and the discussion composer/comment
+// list. Tokens only: the shared page rhythm (.noa-page, .noa-stack,
+// .noa-split, .noa-prose, .noa-facts / .noa-fact, .noa-muted, .noa-link,
+// .noa-mono) lives in src/styles/app.scss and is deliberately not copied.
+
+.noa-issue-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12, 0.75rem);
+}
+
+.noa-issue-dialog-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-8, 0.5rem);
+}
+
+.noa-issue-labels-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+  flex-wrap: wrap;
+  margin-top: var(--space-12, 0.75rem);
+}
+
+.noa-issue-labels-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4, 0.25rem);
+  flex-wrap: wrap;
+}
+
+.noa-issue-label-options {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 0.5rem);
+}
+
+.noa-issue-label-option {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+  flex-wrap: wrap;
+}
+
+.noa-issue-composer {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-8, 0.5rem);
+  margin-bottom: var(--space-16, 1rem);
+}
+
+.noa-issue-comments {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 0.5rem);
+}
+
+.noa-issue-comment {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4, 0.25rem);
+  padding-top: var(--space-8, 0.5rem);
+}
+
+.noa-issue-comment-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+  flex-wrap: wrap;
+}
+
+.noa-issue-comment-author {
+  font-weight: 600;
+}

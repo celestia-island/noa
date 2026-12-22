@@ -108,6 +108,20 @@ describe("console chrome contracts", () => {
     expect(router.resolve("/labels").name).toBe("labels");
   });
 
+  it("registers the issue tracker under merge requests", () => {
+    const group = NAV_GROUPS.find((candidate) => candidate.id === "merge-requests");
+    const row = group?.items.find((item) => item.key === "issues");
+    expect(row?.labelKey).toBe("nav.issues");
+    expect(row?.route).toBe("/issues");
+    expect(row?.adminOnly).toBeUndefined();
+    expect(ROUTE_META["issues"]).toEqual({ titleKey: "issues.title", navKey: "issues" });
+    expect(ROUTE_META["issue"]).toEqual({ titleKey: "issues.title", navKey: "issues" });
+    expect(router.resolve("/issues").name).toBe("issues");
+    const detail = router.resolve("/issues/42");
+    expect(detail.name).toBe("issue");
+    expect(detail.params["number"]).toBe("42");
+  });
+
   it("reads data only through the gateway, never fetch", () => {
     for (const [path, source] of VIEW_ENTRIES) {
       expect(source, path).not.toMatch(/\bfetch\s*\(/);

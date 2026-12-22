@@ -88,6 +88,16 @@ describe("rpc gateway adapter", () => {
     await rpc.listPrLabels(7);
     await rpc.listPrLabelsBulk([7, 9]);
     await rpc.setPrLabels(7, ["bug", "docs"]);
+    await rpc.listIssues({ project: "demo", state: "open" });
+    await rpc.listIssues({ project: "", state: "all" });
+    await rpc.getIssue(7);
+    await rpc.createIssue({ project: "demo", title: "t", body: "b" });
+    await rpc.updateIssue(7, { title: "t2", body: "b2" });
+    await rpc.updateIssue(7, { title: "t3" });
+    await rpc.closeIssue(7);
+    await rpc.reopenIssue(7);
+    await rpc.createIssueComment(7, "hi");
+    await rpc.setIssueLabels(7, ["bug"]);
     expect(hub.latest.calls).toEqual([
       { method: "system.health", params: {} },
       { method: "repos.list", params: {} },
@@ -134,6 +144,18 @@ describe("rpc gateway adapter", () => {
       { method: "prs.labels.list", params: { number: 7 } },
       { method: "prs.labels.bulk", params: { numbers: [7, 9] } },
       { method: "prs.labels.set", params: { number: 7, labels: ["bug", "docs"] } },
+      { method: "issues.list", params: { project: "demo", state: "open" } },
+      // Absent/blank filters are pruned, and "all" is no filter at all.
+      { method: "issues.list", params: {} },
+      { method: "issues.get", params: { number: 7 } },
+      { method: "issues.create", params: { project: "demo", title: "t", body: "b" } },
+      { method: "issues.update", params: { number: 7, title: "t2", body: "b2" } },
+      // An update carrying only one field sends only that member.
+      { method: "issues.update", params: { number: 7, title: "t3" } },
+      { method: "issues.close", params: { number: 7 } },
+      { method: "issues.reopen", params: { number: 7 } },
+      { method: "issues.comments.create", params: { number: 7, body: "hi" } },
+      { method: "issues.labels.set", params: { number: 7, labels: ["bug"] } },
     ]);
     expect(hub.clients).toHaveLength(1);
   });
