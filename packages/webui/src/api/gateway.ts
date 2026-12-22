@@ -35,7 +35,11 @@ import type {
   PrReview,
   PrReviewSubmitParams,
   RegisterRepoBody,
+  RepoCommitsParams,
+  RepoCommitsResult,
   RepoNameParams,
+  RepoRefsParams,
+  RepoRefsResult,
   ReviewSummary,
   ReviewVerdict,
   RunsListParams,
@@ -139,6 +143,14 @@ export interface NoaGateway {
   listWorkspaces(): Promise<WorkspaceRecord[]>;
   listUsers(): Promise<UserRecord[]>;
   listRuns(repo: string): Promise<RunRecord[]>;
+  /** A repo's branches and tags, derived from the shared ref namespace
+   *  (`repos.refs.list`): branches default-first then alphabetical, tags
+   *  alphabetical; a dangling branch tip carries `head_commit: null`. */
+  listRepoRefs(params: RepoRefsParams): Promise<RepoRefsResult>;
+  /** One page of a ref's reachable commit history (`repos.commits`), newest
+   *  first. `ref` defaults to the repo's default branch; absent stays off
+   *  the request so the server picks it. */
+  listRepoCommits(params: RepoCommitsParams): Promise<RepoCommitsResult>;
   listMirrorJobs(): Promise<MirrorJobRecord[]>;
   getGithubConfig(): Promise<{ configured: boolean }>;
   listGithubInstallations(): Promise<unknown[]>;
@@ -506,6 +518,14 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
     listWorkspaces: () => invoke<WorkspaceRecord[]>("workspaces.list", {}),
     listUsers: async () => envelope<UserRecord>(await invoke<unknown>("users.list", {}), "users"),
     listRuns: (repo) => invoke<RunRecord[]>("runs.list", { repo } satisfies RunsListParams),
+    listRepoRefs: (params) =>
+      invoke<RepoRefsResult>("repos.refs.list", { repo: params.repo } satisfies RepoRefsParams),
+    listRepoCommits: (params) => {
+      const request: RepoCommitsParams = { repo: params.repo };
+      if (params.ref) request.ref = params.ref;
+      if (params.limit !== undefined && params.limit !== null) request.limit = params.limit;
+      return invoke<RepoCommitsResult>("repos.commits", request);
+    },
     listMirrorJobs: () => invoke<MirrorJobRecord[]>("mirror.jobs.list", {}),
     getGithubConfig: () => invoke<{ configured: boolean }>("github.config", {}),
     listGithubInstallations: async () => {

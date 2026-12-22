@@ -142,6 +142,15 @@ const messages: Record<string, string> = {
   "noa::commits.col.message": "الرسالة",
   "noa::commits.col.author": "المؤلف",
   "noa::commits.col.date": "التاريخ",
+  "noa::project.code.title": "الشفرة",
+  "noa::project.code.empty": "لا تحتوي هذا المستودع على فروع أو وسوم بعد.",
+  "noa::project.code.col.branch": "الفرع",
+  "noa::project.code.col.headCommit": "أحدث التزام",
+  "noa::project.code.default": "افتراضي",
+  "noa::project.code.tags": "الوسوم",
+  "noa::project.code.commits": "الالتزامات",
+  "noa::project.code.commitsEmpty": "لا توجد التزامات على هذا المرجع بعد.",
+  "noa::project.code.truncated": "توجد التزامات أكثر مما هو معروض.",
 
   // ── merge requests ───────────────────────────────────────────────
   "noa::mr.title": "طلبات الدمج",

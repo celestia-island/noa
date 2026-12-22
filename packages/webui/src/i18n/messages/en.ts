@@ -142,6 +142,15 @@ const messages: Record<string, string> = {
   "noa::commits.col.message": "Message",
   "noa::commits.col.author": "Author",
   "noa::commits.col.date": "Date",
+  "noa::project.code.title": "Code",
+  "noa::project.code.empty": "This repository has no branches or tags yet.",
+  "noa::project.code.col.branch": "Branch",
+  "noa::project.code.col.headCommit": "Head commit",
+  "noa::project.code.default": "Default",
+  "noa::project.code.tags": "Tags",
+  "noa::project.code.commits": "Commits",
+  "noa::project.code.commitsEmpty": "No commits on this ref yet.",
+  "noa::project.code.truncated": "More commits exist than are listed.",
 
   // ── merge requests ───────────────────────────────────────────────
   "noa::mr.title": "Merge requests",
