@@ -96,7 +96,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 见下表「对应 REST」列）；另有仓库引用的两个
 只读派生（`repos.refs.list` / `repos.commits`，无 REST 对等端点）与七个只读的浏览/比较端点
 （其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余五个没有）直接读存储，见下文解析规则；
-随后五个是 PR 评审模型（评论、审批与合并闸摘要），同样没有 REST 对等端点，其写方法以**连接身份**为作者；
+随后六个是 PR 评审模型（评论、审批、合并闸摘要与合并闸只读预览），同样没有 REST 对等端点，其写方法以**连接身份**为作者；
 再后面六个是标签（目录、PR 归属与列表批量读），同样只在 RPC 车道；
 接着六个是里程碑（目录、PR 的唯一里程碑与列表批量读）与四个人员方法（经办人与评审者），也只在 RPC 车道；
 最后八个是 issue 追踪（issue 列表/详情、创建/更新、关闭/重开、评论与标签），同样只在 RPC 车道；
@@ -241,7 +241,7 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
 `0` 或 `>200` → `-32602`；返回前 `limit` 条，`truncated` 表示可达提交多于本次返回。结果形状为
 `{ repo, ref, commits: CommitView[], truncated }`，`ref` 回显实际使用的分支 / 标签名。
 
-评审五个直接读写评审存储（两张 redb 表：`pr_comments` 键 `(pr, seq)`、`pr_reviews` 键 `(pr, author)`），
+评审六个：评论与审批直接读写评审存储（两张 redb 表：`pr_comments` 键 `(pr, seq)`、`pr_reviews` 键 `(pr, author)`），合并闸摘要与只读预览读同一套评审存储加 base 策略（均不写）；
 未知 PR 一律 404（`-32602` 带 `data.http_status = 404`）：
 
 - `prs.comments.list { number }`：返回 `{ comments: PrComment[] }`，按每 PR 内的 `seq` 升序（最早在前）；
@@ -268,7 +268,7 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   空 = 该闸放行。**base 策略读不出来时 `required` 为 `null`、`can_merge` 为 `false`**（与合并的 422
   同源、fail closed）；base 或 head 工作区/快照缺失 → 404（summary 与 submit 都读当前 head）。
 - `prs.mergeStatus { number }`：**合并闸的只读预览**——与 `prs.merge` 执行**同一套判定**
-  （服务端共享同一个求值函数），但不创建合并快照、不推进工作区、不改 PR 记录。返回
+  （服务端共享同一个求值函数），但不创建合并快照、不推进工作区、不改 PR 记录，也**不写任何对象**——合并树与子树都在内存缓冲里求值，`prs.merge` 在全部门禁通过后才落盘；一个**被挡下的合并也不写对象**。返回
   `{ mergeable, checks, conflicts, blocking }`：`checks` 按求值顺序列出适用的检查，每项
   `MergeCheck = { id, ok, detail }`，稳定 id 为 `state_open`、`workspaces`、`snapshots`、
   `policy_readable`、`verify_claim`、`approvals`、`conflicts`、`policy_preserved`；`mergeable`

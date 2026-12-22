@@ -10,7 +10,7 @@ use crate::{
     error::{is_snapshot_not_found, Result},
     forge::PrMetadata,
     merge::{extract_conflicts, merge_trees_recursive, ConflictResolution},
-    object::{ObjectStore, TreeId},
+    object::{BufferedObjectStore, ObjectStore, RedbObjectStore, TreeId},
     server::{
         policy::{merged_unreadable_reason, unreadable_reason, PolicyRead, POLICY_PATH},
         pr_people,
@@ -600,6 +600,9 @@ pub(crate) struct MergeEvaluation {
     pub(crate) base_workspace: Workspace,
     pub(crate) head_workspace: Workspace,
     pub(crate) merged_tree_id: TreeId,
+    /// Every object the evaluation wrote, buffered in memory: the preview
+    /// drops it, merge_pr flushes it only after every gate passed.
+    pub(crate) objects: BufferedObjectStore<RedbObjectStore>,
 }
 
 /// Evaluate every gate merge_pr enforces without performing the merge's
@@ -657,7 +660,12 @@ pub(crate) async fn evaluate_merge(
     report.pass(CHECK_WORKSPACES, "base and head workspaces found");
 
     let snap_store: RedbSnapshotStore = state.snapshot_store().map_err(MergeError::Internal)?;
-    let object_store = state.object_store().map_err(MergeError::Internal)?;
+    // Everything this preview computes (merged subtrees, blobs, the merged
+    // tree itself) lands in a write buffer, never in the object tables: a
+    // Read RPC must not persist, and a BLOCKED merge must leave no trace.
+    // merge_pr flushes the buffer after every gate passed.
+    let object_store =
+        BufferedObjectStore::new(state.object_store().map_err(MergeError::Internal)?);
 
     let head_snap = match snap_store.get(&head_ws.head).await {
         Ok(snapshot) => snapshot,
@@ -943,6 +951,7 @@ pub(crate) async fn evaluate_merge(
         base_workspace: base_ws,
         head_workspace: head_ws,
         merged_tree_id,
+        objects: object_store,
     })
 }
 
@@ -965,8 +974,13 @@ pub async fn merge_pr(
         base_workspace: base_ws,
         head_workspace: head_ws,
         merged_tree_id,
+        objects,
         ..
     } = evaluation;
+
+    // Every gate passed: persist the buffered merged trees and blobs (the
+    // merged tree itself included) before the snapshot that points at them.
+    objects.flush().await.map_err(err_json)?;
 
     let snap_store: RedbSnapshotStore = state.snapshot_store().map_err(err_json)?;
     let mgr = state.workspace_manager().map_err(err_json)?;

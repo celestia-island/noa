@@ -10,7 +10,7 @@ import { setRpcClientFactory } from "@/api/gateway";
 import type { MergeStatusResult, ReviewSummary } from "@/bindings";
 import { installNoaI18n } from "@/i18n";
 import { useSessionStore } from "@/stores/session";
-import { FakeRpcHub, internalRefusal, type Responder } from "@/test/rpcFake";
+import { FakeRpcHub, internalRefusal, statusRefusal, type Responder } from "@/test/rpcFake";
 import MergeRequestDetailView from "./MergeRequestDetailView";
 
 // Slice 5b: the merge gate previewed on the Overview over the recording RPC
@@ -155,13 +155,14 @@ describe("merge request merge status", () => {
     role: "admin" | "operator" | "reader",
     shelf: Shelf,
     custom?: Responder,
+    path = "/merge-requests/7",
   ) {
     const pinia = createPinia();
     setActivePinia(pinia);
     useSessionStore().identity = { name: role === "reader" ? "viewer" : "ada", role };
     hub.respond = custom ?? responder(shelf);
     const pageRouter = makeRouter();
-    await pageRouter.push("/merge-requests/7");
+    await pageRouter.push(path);
     await pageRouter.isReady();
     const Host = defineComponent({
       setup() {
@@ -343,12 +344,76 @@ describe("merge request merge status", () => {
       await settle(6);
       expect(hub.count("prs.merge")).toBe(1);
       expect(hub.count("prs.mergeStatus")).toBe(2);
-      expect(wrapper.find(".noa-merge-status").text()).toContain("Blocked");
-      expect(wrapper.find('.noa-merge-status-check[data-check="state_open"]').text()).toContain(
-        "PR #7 is not open (state: merged)",
-      );
+      // The request is history now: the checks card is gone instead of
+      // painting "Blocked / not open" about a request that already merged.
+      expect(wrapper.find(".noa-merge-status").exists()).toBe(false);
+      expect(wrapper.text()).not.toContain("Blocked");
     } finally {
       wrapper.unmount();
     }
   });
+  it("re-reads the checks when the merge is refused, and then blocks Merge on the conflict", async () => {
+    const shelf: Shelf = { summary: OPEN_SUMMARY, status: READY };
+    let statusCalls = 0;
+    const base = responder(shelf);
+    const custom: Responder = (call) => {
+      if (call.method === "prs.mergeStatus") {
+        statusCalls += 1;
+        return statusCalls === 1 ? READY : CONFLICT;
+      }
+      if (call.method === "prs.merge") {
+        throw statusRefusal(409, "merge conflict in PR #7")("prs.merge");
+      }
+      return base(call);
+    };
+    const { wrapper } = await mountAs("operator", shelf, custom);
+    try {
+      expect(hub.count("prs.mergeStatus")).toBe(1);
+      expect(mergeButton(wrapper)!.attributes("disabled")).toBeUndefined();
+      await mergeButton(wrapper)!.trigger("click");
+      await settle();
+      // The refusal is surfaced AND the preview re-read: the card now
+      // names the conflict and Merge is disabled with the hint.
+      expect(hub.count("prs.merge")).toBe(1);
+      expect(hub.count("prs.mergeStatus")).toBe(2);
+      const card = wrapper.find(".noa-merge-status");
+      expect(card.text()).toContain("Blocked");
+      expect(card.text()).toContain("src/a.ts");
+      expect(mergeButton(wrapper)!.attributes("disabled")).toBeDefined();
+      expect(mergeButton(wrapper)!.attributes("title")).toBe("Resolve the conflicts in src/a.ts before merging.");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("re-reads the checks after a verdict lands on the discussion tab", async () => {
+    const shelf: Shelf = { summary: OPEN_SUMMARY, status: BLOCKED_APPROVALS };
+    const base = responder(shelf);
+    let reviewed = false;
+    const custom: Responder = (call) => {
+      if (call.method === "prs.review.submit") {
+        reviewed = true;
+        return { author: "ada", verdict: "approved", head: "tree-1", created_us: 2 };
+      }
+      if (call.method === "prs.mergeStatus") return reviewed ? READY : BLOCKED_APPROVALS;
+      return base(call);
+    };
+    const { wrapper } = await mountAs("operator", shelf, custom, "/merge-requests/7?tab=discussion");
+    try {
+      expect(hub.count("prs.mergeStatus")).toBe(1);
+      const approve = wrapper.findAll("button").find((candidate) => candidate.text() === "Approve");
+      expect(approve, "the verdict button exists on the discussion tab").toBeTruthy();
+      await approve!.trigger("click");
+      await settle();
+      expect(hub.count("prs.review.submit")).toBe(1);
+      // The verdict moved the gate: the preview re-reads (the card lives on
+      // the Overview tab, so the count is what this tab can prove; the
+      // Overview render from a ready status is covered by its own test).
+      expect(hub.count("prs.mergeStatus")).toBe(2);
+      expect(hub.count("prs.review.summary")).toBe(2);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
 });

@@ -7875,6 +7875,22 @@ mod tests {
             .unwrap_or_else(|| panic!("missing check '{id}': {result}"))
     }
 
+    /// Row counts of the object tables: (blobs, trees). Used to prove a
+    /// read-only preview -- and a blocked merge -- leaves the store untouched.
+    fn object_row_counts(state: &AppState) -> (u64, u64) {
+        use redb::{ReadableDatabase, ReadableTableMetadata};
+        let txn = state.db.begin_read().expect("object row count read txn");
+        let blobs = match txn.open_table(redb::TableDefinition::<&[u8], &[u8]>::new("blobs")) {
+            Ok(table) => table.len().unwrap_or(0),
+            Err(_) => 0,
+        };
+        let trees = match txn.open_table(redb::TableDefinition::<&[u8], &[u8]>::new("trees")) {
+            Ok(table) => table.len().unwrap_or(0),
+            Err(_) => 0,
+        };
+        (blobs, trees)
+    }
+
     fn check_ids(result: &JsonValue) -> Vec<&str> {
         result["checks"]
             .as_array()
@@ -7949,6 +7965,7 @@ mod tests {
         let number = seed_policy_pr(&state, "[merge]\nrequired_approvals = 1\n", None).await;
         approve_head(&state, number, "bob").await;
 
+        let before_preview = object_row_counts(&state);
         let status = read_merge_status(&app, TOKEN, number).await;
         assert_eq!(status["mergeable"], true, "{status}");
         assert_eq!(status["conflicts"], json!([]));
@@ -7978,9 +7995,55 @@ mod tests {
         let record = state.pr_store.get(number).await.unwrap().unwrap();
         assert_eq!(record.state, "open");
         assert!(record.merge_snapshot.is_none());
-        // A reader previews the same gate.
+        // The preview is READ-ONLY: it buffers the merged tree in memory and
+        // leaves the object tables exactly as they were.
+        let after_preview = object_row_counts(&state);
+        assert_eq!(
+            after_preview, before_preview,
+            "a read-only preview must not write object rows"
+        );
+        // A reader previews the same gate and writes nothing either.
         let reader_status = read_merge_status(&app, &reader, number).await;
         assert_eq!(reader_status, status);
+        assert_eq!(object_row_counts(&state), before_preview);
+
+        // The real merge now flushes the buffered objects and lands the tree:
+        // the preview's flush path works and the merged snapshot points at
+        // objects that exist in the store.
+        let (http, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.merge", json!({ "number": number, "squash": true })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(http, StatusCode::OK, "{body}");
+        assert!(body.get("error").is_none(), "{body}");
+        assert_eq!(body["result"]["state"], "merged", "{body}");
+        let merged = state.pr_store.get(number).await.unwrap().unwrap();
+        let snapshot_id = merged
+            .merge_snapshot
+            .clone()
+            .expect("the merge recorded its snapshot");
+        let snapshot = state
+            .snapshot_store()
+            .unwrap()
+            .get(&crate::snapshot::SnapshotId(snapshot_id))
+            .await
+            .unwrap();
+        assert!(
+            state
+                .object_store()
+                .unwrap()
+                .has_tree(&TreeId(snapshot.tree_hash.clone()))
+                .await
+                .unwrap(),
+            "the merged tree is persisted by the merge, not the preview"
+        );
+        assert!(
+            object_row_counts(&state).1 > before_preview.1,
+            "the merge persisted the merged tree rows"
+        );
     }
 
     /// Conflicts: mergeable false, the colliding path in `conflicts`, the
@@ -7998,6 +8061,7 @@ mod tests {
         let theirs = put_snapshot(&state, &theirs_tree, "feat-x", 2000).await;
         put_workspace(&state, "master", &ours).await;
         put_workspace(&state, "feat-x", &theirs).await;
+        let before = object_row_counts(&state);
 
         let status = read_merge_status(&app, TOKEN, number).await;
         assert_eq!(status["mergeable"], false, "{status}");
@@ -8043,6 +8107,13 @@ mod tests {
             state.pr_store.get(number).await.unwrap().unwrap().state,
             "open"
         );
+        // Neither the conflict preview nor the refused merge wrote an object
+        // row (the conflict is detected against the buffered store).
+        assert_eq!(
+            object_row_counts(&state),
+            before,
+            "a conflict preview and a refused merge write no object rows"
+        );
     }
 
     /// Unmet approvals: the approvals check carries the gate's blocking text
@@ -8052,6 +8123,7 @@ mod tests {
         let (_tmp, app, _reader, state) = fixture().await;
         let number = seed_policy_pr(&state, "[merge]\nrequired_approvals = 1\n", None).await;
 
+        let before = object_row_counts(&state);
         let status = read_merge_status(&app, TOKEN, number).await;
         assert_eq!(status["mergeable"], false, "{status}");
         let approvals = check_entry(&status, "approvals");
@@ -8078,6 +8150,13 @@ mod tests {
             body["error"]["data"]["blocking"],
             json!(["needs 1 more approval"]),
             "{body}"
+        );
+        // A merge refused by the review gate still runs the conflict check,
+        // but writes no merged tree (the buffered store is dropped).
+        assert_eq!(
+            object_row_counts(&state),
+            before,
+            "a review-blocked merge writes no object rows"
         );
     }
 

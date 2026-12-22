@@ -195,6 +195,144 @@ pub trait ObjectStore: Send + Sync {
     async fn has_tree(&self, id: &TreeId) -> Result<bool>;
 }
 
+/// A content-addressed write buffer over any [`ObjectStore`]: puts land in
+/// memory under the same content hashes the real store would compute, reads
+/// fall through to the inner store, and nothing touches the backend until
+/// [`BufferedObjectStore::flush`] copies every buffered object in.
+///
+/// The merge preview (`prs.mergeStatus`) runs `merge_trees_recursive` against
+/// this so a read-only RPC -- and a BLOCKED merge -- leaves the object tables
+/// untouched; `merge_pr` flushes only after every gate passed.
+#[derive(Clone)]
+pub struct BufferedObjectStore<O: ObjectStore + Clone> {
+    inner: O,
+    blobs: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    trees: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+}
+
+impl<O: ObjectStore + Clone> BufferedObjectStore<O> {
+    pub fn new(inner: O) -> Self {
+        BufferedObjectStore {
+            inner,
+            blobs: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            trees: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+
+    /// How many tree rows are buffered (test observability for the dry run).
+    #[must_use]
+    pub fn buffered_tree_count(&self) -> usize {
+        self.trees.lock().map(|map| map.len()).unwrap_or(0)
+    }
+
+    /// Copy every buffered blob and tree into the inner store. A blob or tree
+    /// already present is rewritten with identical bytes (content addressed),
+    /// so a retry is idempotent.
+    pub async fn flush(&self) -> Result<()> {
+        let blobs: Vec<Vec<u8>> = {
+            let map = self
+                .blobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.values().cloned().collect()
+        };
+        for content in blobs {
+            self.inner.put_blob_owned(content).await?;
+        }
+        let trees: Vec<TreeEntries> = {
+            let map = self
+                .trees
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.values()
+                .map(|data| rmp_serde::from_slice::<TreeEntries>(data))
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for entries in trees {
+            self.inner.put_tree(&entries).await?;
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::double_must_use)]
+#[async_trait]
+impl<O: ObjectStore + Clone> ObjectStore for BufferedObjectStore<O> {
+    async fn put_blob(&self, content: &[u8]) -> Result<BlobId> {
+        self.put_blob_owned(content.to_vec()).await
+    }
+
+    async fn put_blob_owned(&self, content: Vec<u8>) -> Result<BlobId> {
+        let hash = sha256_hex(&content);
+        {
+            let mut map = self
+                .blobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.entry(hash.clone()).or_insert(content);
+        }
+        Ok(BlobId(hash))
+    }
+
+    async fn get_blob(&self, id: &BlobId) -> Result<Vec<u8>> {
+        if let Ok(map) = self.blobs.lock() {
+            if let Some(bytes) = map.get(&id.0) {
+                return Ok(bytes.clone());
+            }
+        }
+        self.inner.get_blob(id).await
+    }
+
+    async fn has_blob(&self, id: &BlobId) -> Result<bool> {
+        if let Ok(map) = self.blobs.lock() {
+            if map.contains_key(&id.0) {
+                return Ok(true);
+            }
+        }
+        self.inner.has_blob(id).await
+    }
+
+    async fn blob_len(&self, id: &BlobId) -> Result<Option<usize>> {
+        if let Ok(map) = self.blobs.lock() {
+            if let Some(bytes) = map.get(&id.0) {
+                return Ok(Some(bytes.len()));
+            }
+        }
+        self.inner.blob_len(id).await
+    }
+
+    async fn put_tree(&self, entries: &TreeEntries) -> Result<TreeId> {
+        let data = rmp_serde::to_vec(entries)?;
+        let hash = sha256_hex(&data);
+        {
+            let mut map = self
+                .trees
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.entry(hash.clone()).or_insert(data);
+        }
+        Ok(TreeId(hash))
+    }
+
+    async fn get_tree(&self, id: &TreeId) -> Result<TreeEntries> {
+        if let Ok(map) = self.trees.lock() {
+            if let Some(data) = map.get(&id.0) {
+                return Ok(rmp_serde::from_slice(data)?);
+            }
+        }
+        self.inner.get_tree(id).await
+    }
+
+    async fn has_tree(&self, id: &TreeId) -> Result<bool> {
+        if let Ok(map) = self.trees.lock() {
+            if map.contains_key(&id.0) {
+                return Ok(true);
+            }
+        }
+        self.inner.has_tree(id).await
+    }
+}
+
 pub async fn create_remote_store(
     config: &crate::config::StorageConfig,
 ) -> Result<Box<dyn ObjectStore>> {

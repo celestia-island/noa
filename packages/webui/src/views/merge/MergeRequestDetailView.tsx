@@ -270,6 +270,13 @@ export default defineComponent({
         void mergeStatus.reload();
       } catch (error) {
         actionError.value = toGatewayError(error);
+        // A refused merge (a conflict the snapshot did not see, a gate that
+        // closed since the preview) or a failed one is exactly when the
+        // preview is stale: re-read both the gate summary and the checks so
+        // the card and the disabled state agree with what the server just
+        // answered.
+        void reviewSummary.reload();
+        void mergeStatus.reload();
       } finally {
         busy.value = null;
       }
@@ -285,6 +292,9 @@ export default defineComponent({
         void mergeStatus.reload();
       } catch (error) {
         actionError.value = toGatewayError(error);
+        // The close may have been refused because the request moved on:
+        // refresh the checks so the card stops telling the old story.
+        void mergeStatus.reload();
       } finally {
         busy.value = null;
       }
@@ -438,14 +448,19 @@ export default defineComponent({
           </HkCard>
           <div class="noa-stack">
             {/* The merge gate previewed beside the record it would merge:
-                the same checks the merge enforces, rendered before the click. */}
-            <MrMergeStatus
-              status={mergeStatus.data.value}
-              error={mergeStatus.error.value}
-              onRetry={() => {
-                void mergeStatus.reload();
-              }}
-            />
+                the same checks the merge enforces, rendered before the click.
+                Only an OPEN request has checks to show -- after a merge or a
+                close the request is immutable history and a "Blocked / not
+                open" card would read as a warning about a finished job. */}
+            {record.state === "open" ? (
+              <MrMergeStatus
+                status={mergeStatus.data.value}
+                error={mergeStatus.error.value}
+                onRetry={() => {
+                  void mergeStatus.reload();
+                }}
+              />
+            ) : null}
             <HkCard>
               <div class="noa-facts">
                 {facts.value.map((fact) => (
