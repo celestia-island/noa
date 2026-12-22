@@ -138,10 +138,16 @@ export const MrLabels = defineComponent({
       // page sits open (another tab, a label deleted). Re-read both on open
       // and seed the checklist from FRESH answers, so a save never starts
       // from a stale set and a label the catalog lost is not sent back.
-      try {
-        await Promise.all([catalog.reload(), labels.reload()]);
-      } catch {
-        // A failed read surfaces through the lanes; nothing to seed.
+      await Promise.all([catalog.reload(), labels.reload()]);
+      // `reload()` keeps the previous data and reports the failure in
+      // `error`: a failed read must not seed the checklist from a stale
+      // page answer (a save would drop what the other lane knew).
+      const failed = catalog.error.value ?? labels.error.value;
+      if (failed) {
+        modalError.value = failed;
+        selected.value = new Set();
+        editorReady.value = false;
+        return;
       }
       const known = new Set((catalog.data.value ?? []).map((label) => label.name));
       selected.value = new Set(
@@ -249,23 +255,26 @@ export const MrLabels = defineComponent({
                     message={modalError.value.message || t("error.description")}
                   />
                 ) : null}
-                {catalog.loading.value && items === null ? (
-                  <p class="noa-muted">{t("common.loading")}</p>
-                ) : catalog.error.value && items === null ? (
+                {catalog.error.value ? (
                   <p class="noa-muted">{t("mr.labels.loadError")}</p>
+                ) : catalog.loading.value && items === null ? (
+                  <p class="noa-muted">{t("common.loading")}</p>
                 ) : items && items.length > 0 ? (
                   <div class="noa-label-options">
                     {items.map((label) => (
                       <div class="noa-label-option" data-label={label.name} key={label.name}>
+                        {/* The badge inside the checkbox reaches its
+                            <label>, giving the input the label name as its
+                            accessible name (HkCheckbox has no aria passthrough). */}
                         <HkCheckbox
-                          aria-label={label.name}
                           modelValue={selected.value.has(label.name)}
                           onUpdate:modelValue={(checked: boolean) => {
                             toggle(label.name, checked);
                           }}
                           size="sm"
-                        />
-                        {renderBadge(label)}
+                        >
+                          {renderBadge(label)}
+                        </HkCheckbox>
                         {label.description ? (
                           <span class="noa-muted">{label.description}</span>
                         ) : null}

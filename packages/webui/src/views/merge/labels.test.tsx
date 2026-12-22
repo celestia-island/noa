@@ -379,4 +379,49 @@ describe("merge request labels", () => {
     }
   });
 
+  it("keeps Save disabled and shows the error when opening reads fail", async () => {
+    // The catalog AND the request labels are re-read on open; a failed
+    // request-labels read must not fall back to the page's stale answer.
+    const shelf: Shelf = { catalog: [BUG, DOCS], attached: [BUG] };
+    hub.respond = (call) => {
+      if (call.method === "prs.labels.list") {
+        const count = hub.count("prs.labels.list");
+        if (count > 1) throw statusRefusal(500, "store unavailable")("prs.labels.list");
+        return { labels: shelf.attached };
+      }
+      return responder(shelf)(call);
+    };
+    const { wrapper } = await mountAsOperator();
+    try {
+      await button(wrapper, "Edit")!.trigger("click");
+      await settle(4);
+      // The failure surfaces inside the modal and NOTHING is seeded (the
+      // stale [bug] from the page answer must not become a checked box).
+      expect(wrapper.text()).toContain("store unavailable");
+      const boxes = wrapper.findAll(".noa-label-option input[type=checkbox]");
+      expect(boxes.map((box) => (box.element as HTMLInputElement).checked)).toEqual([false, false]);
+      const save = button(wrapper, "Save labels")!;
+      expect(save.attributes("disabled")).toBeDefined();
+      await save.trigger("click");
+      await settle(2);
+      expect(hub.count("prs.labels.set")).toBe(0);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("gives each label checkbox the label name as its accessible name", async () => {
+    const shelf: Shelf = { catalog: [BUG], attached: [BUG] };
+    hub.respond = responder(shelf);
+    const { wrapper } = await mountAsOperator();
+    try {
+      await openEditor(wrapper);
+      const input = wrapper.find(".noa-label-option input[type=checkbox]");
+      const label = input.element.closest("label");
+      expect(label?.textContent ?? "").toContain("bug");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
 });

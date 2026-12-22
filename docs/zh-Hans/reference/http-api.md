@@ -96,7 +96,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 见下表「对应 REST」列）；另有仓库引用的两个
 只读派生（`repos.refs.list` / `repos.commits`，无 REST 对等端点）与七个只读的浏览/比较端点
 （其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余五个没有）直接读存储，见下文解析规则；
-最后五个是 PR 评审模型（评论、审批与合并闸摘要），同样没有 REST 对等端点，其写方法以**连接身份**为作者；
+随后五个是 PR 评审模型（评论、审批与合并闸摘要），同样没有 REST 对等端点，其写方法以**连接身份**为作者；
 再后面五个是标签（目录与 PR 归属），同样只在 RPC 车道。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
@@ -247,10 +247,10 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
 `pr_labels` 归属，键 `(pr, name)`、值为空）。目录是全局的：`LabelRecord = { name, color, description? }`，
 名称先 trim 再转小写并校验 `^[a-z0-9][a-z0-9-]{0,31}$`（1–32 字符），所以唯一性**大小写不敏感**
 （`Bug` 与 `bug` 是同一个标签）；`color` 必须是 `#rrggbb`（按小写十六进制存储），`description` 可选
-（去首尾空白，空串视为缺省）。未知 PR 一律 404（`-32602` 带 `data.http_status = 404`）：
+（去首尾空白，空串视为缺省；去空白后最多 512 字节，超了 `-32602`）。未知 PR 一律 404（`-32602` 带 `data.http_status = 404`）：
 
 - `labels.list {}`：返回 `{ labels: LabelRecord[] }`，按名称升序（read）。
-- `labels.create { name, color, description? }`（write）：新建目录标签并返回 `LabelRecord`；名称/颜色不合法
+- `labels.create { name, color, description? }`（write）：新建目录标签并返回 `LabelRecord`；名称/颜色/描述不合法
   或重名（大小写不敏感）→ `-32602`，消息给出原因，不写入任何东西。
 - `labels.delete { name }`（write）：删除目录行并**级联**删除每条引用它的 `pr_labels` 行——与目录删除在
   **同一个写事务**里，所以不会留下穿着目录已不认识的标签的 PR；返回 `{ deleted: bool }`
