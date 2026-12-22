@@ -42,6 +42,7 @@ RPC 由 `ctx.auth` 取）盖上的名字，**永远覆盖**客户端在 body 里
 head / base 工作区或快照缺失 → 404。策略只认 `.noa/policy.toml` 这一个确切路径，别处的
 `policy.toml` 不会顶替它。评论与裁决本身只在 RPC 车道（见下文 `prs.comments.*` / `prs.review.*`），
 且 PR 非 open（merged/closed）时拒绝写入（`-32602` "PR is not open"）。
+
 ## users — 用户与角色（admin）
 
 | 方法 | 路径 | 说明 |

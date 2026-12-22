@@ -624,6 +624,40 @@ describe("merge request discussion", () => {
     }
   });
 
+  it("absorbs two Enter presses dispatched in the same tick", async () => {
+    // The disabled control cannot be clicked twice (Vue Test Utils skips a
+    // disabled element), so the guard itself must be pinned: two keydowns
+    // dispatched synchronously on the textarea, before any re-render.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let created = 0;
+    hub.respond = async (call) => {
+      if (call.method === "prs.comments.create") {
+        created += 1;
+        await held;
+        return { seq: 2, author: "ada", body: "twice?", created_us: 2 };
+      }
+      return responder([COMMENT], [], OPEN)(call);
+    };
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      const textarea = wrapper.find("textarea");
+      await textarea.setValue("twice?");
+      const element = textarea.element as HTMLTextAreaElement;
+      element.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      element.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await settle();
+      expect(created).toBe(1);
+      expect(hub.calls("prs.comments.create")).toHaveLength(1);
+      release();
+      await settle();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it("labels the verdict button as submitting while its verdict is in flight", async () => {
     let reviews: PrReview[] = [];
     let release!: () => void;

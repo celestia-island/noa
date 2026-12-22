@@ -268,6 +268,10 @@ pub fn unreadable_reason(message: &str) -> String {
 ///
 /// A store read that fails is an error (the caller maps a missing snapshot
 /// to its typed 404); it is never read as "no policy".
+#[derive(Debug, thiserror::Error)]
+#[error("{0} exists but is not a regular file")]
+struct PolicyNotAFile(&'static str);
+
 pub async fn load_policy_from_noa_tree<O>(store: &O, tree_hash: &str) -> anyhow::Result<PolicyRead>
 where
     O: crate::object::ObjectStore + Clone + 'static,
@@ -277,15 +281,29 @@ where
     let root = TreeId(tree_hash.to_string());
     let found = tokio::task::spawn(async move {
         let tree = store.get_tree(&root).await?;
+        // A file's KIND is the git mode it was imported with: a policy.toml
+        // committed as executable (100755) arrives as `Executable`, and a
+        // loader that only took `Blob` would silently parse a DEFAULT policy
+        // — fail-OPEN on exactly the file the gate exists to read. Both file
+        // kinds are content; `Symlink`/`Gitlink`/`Tree` are not a policy and
+        // leave the file unread (the caller reports Malformed, never default).
+        // A file's KIND is the git mode it was imported with: a policy.toml
+        // committed as executable (100755) arrives as `Executable`, and a
+        // loader that only took `Blob` would silently parse a DEFAULT policy
+        // — fail-OPEN on exactly the file the merge gate exists to read. Both
+        // file kinds are content.
+        let is_file = |e: &crate::object::TreeEntry| {
+            matches!(e.kind, EntryKind::Blob | EntryKind::Executable)
+        };
         // The flat form first: one root entry whose NAME carries the path,
         // and the shape the importer writes, so it is the common case.
-        if let Some(flat) = tree
-            .0
-            .iter()
-            .find(|e| e.kind == EntryKind::Blob && e.name == POLICY_PATH)
-            .map(|e| BlobId(e.id.clone()))
-        {
-            return Ok(Some(store.get_blob(&flat).await?));
+        if let Some(found) = tree.0.iter().find(|e| e.name == POLICY_PATH) {
+            if !is_file(found) {
+                // PRESENT but not a regular file (a symlink, a submodule, a
+                // directory): the gate must hear that, not a default.
+                return Err(PolicyNotAFile(POLICY_PATH).into());
+            }
+            return Ok(Some(store.get_blob(&BlobId(found.id.clone())).await?));
         }
         // The nested form: `.noa` is a tree, `policy.toml` its child.
         let nested = match tree
@@ -295,16 +313,18 @@ where
         {
             Some(dir) => {
                 let children = store.get_tree(&TreeId(dir.id.clone())).await?;
-                children
-                    .0
-                    .iter()
-                    .find(|e| e.kind == EntryKind::Blob && e.name == "policy.toml")
-                    .map(|e| BlobId(e.id.clone()))
+                match children.0.iter().find(|e| e.name == "policy.toml") {
+                    Some(found) if is_file(found) => {
+                        Ok::<Option<String>, anyhow::Error>(Some(found.id.clone()))
+                    }
+                    Some(_) => Err(PolicyNotAFile(".noa/policy.toml").into()),
+                    None => Ok(None),
+                }
             }
-            None => None,
-        };
+            None => Ok(None),
+        }?;
         match nested {
-            Some(id) => Ok::<_, anyhow::Error>(Some(store.get_blob(&id).await?)),
+            Some(id) => Ok::<_, anyhow::Error>(Some(store.get_blob(&BlobId(id)).await?)),
             None => Ok(None),
         }
     })
@@ -358,6 +378,56 @@ mod tests {
 
     async fn read(store: &RedbObjectStore, tree_hash: &str) -> PolicyRead {
         load_policy_from_noa_tree(store, tree_hash).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_executable_policy_still_reads_as_a_policy() {
+        // A policy.toml committed with mode 100755 imports as `Executable`.
+        // Reading only `Blob` would parse a DEFAULT policy (required 0) and
+        // fail OPEN on exactly the file the merge gate depends on.
+        let (_tmp, store) = store().await;
+        let policy = blob(&store, b"[merge]\nrequired_approvals = 3\n").await;
+        let flat = tree(
+            &store,
+            vec![entry(POLICY_PATH, EntryKind::Executable, &policy)],
+        )
+        .await;
+        let PolicyRead::Parsed(parsed) = read(&store, &flat).await else {
+            panic!("an executable policy must parse, not default");
+        };
+        assert_eq!(parsed.merge.unwrap().required_approvals, 3);
+
+        let dir = tree(
+            &store,
+            vec![entry("policy.toml", EntryKind::Executable, &policy)],
+        )
+        .await;
+        let nested = tree(&store, vec![entry(".noa", EntryKind::Tree, &dir)]).await;
+        let PolicyRead::Parsed(parsed) = read(&store, &nested).await else {
+            panic!("an executable policy must parse, not default");
+        };
+        assert_eq!(parsed.merge.unwrap().required_approvals, 3);
+    }
+
+    #[tokio::test]
+    async fn a_symlinked_policy_is_not_followed_and_never_defaults_the_gate() {
+        // A symlink is not a policy file. The read must report Malformed (the
+        // callers fail CLOSED) instead of falling back to the default policy,
+        // which would silently switch both gates off.
+        let (_tmp, store) = store().await;
+        let target = blob(&store, b"/etc/policy.toml").await;
+        let flat = tree(
+            &store,
+            vec![entry(POLICY_PATH, EntryKind::Symlink, &target)],
+        )
+        .await;
+        let error = load_policy_from_noa_tree(&store, &flat)
+            .await
+            .expect_err("a policy symlink must be reported, not defaulted");
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "unexpected error: {error}"
+        );
     }
 
     #[tokio::test]
