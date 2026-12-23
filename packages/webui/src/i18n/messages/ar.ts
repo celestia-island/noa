@@ -124,6 +124,7 @@ const messages: Record<string, string> = {
   "noa::projects.col.defaultBranch": "الفرع الافتراضي",
   "noa::projects.col.origin": "المصدر",
   "noa::projects.col.updated": "تاريخ التسجيل",
+  "noa::projects.col.actions": "الإجراءات",
   "noa::projects.origin.mirror": "مرآة",
   "noa::projects.origin.manual": "يدوي",
   "noa::projects.new.title": "مشروع جديد",
@@ -133,6 +134,11 @@ const messages: Record<string, string> = {
   "noa::projects.new.defaultBranch": "الفرع الافتراضي",
   "noa::projects.new.submit": "تسجيل المشروع",
   "noa::projects.new.creating": "جارٍ التسجيل…",
+  "noa::projects.delete": "حذف",
+  "noa::projects.delete.title": "حذف المشروع",
+  "noa::projects.delete.confirm": "هل تريد حذف المشروع «{name}»؟ ستُحذف سطر الكتالوج والمراجع تحت اسمه (مستودع mirror المحجوز يحتفظ بمراجعه)، ولا يمكن التراجع. يرفض الخادم الحذف ما دامت مهمة مرآة تحمل هذا الاسم موجودة أو ما دامت هناك طلبات دمج مفتوحة — احذف مهمة المرآة أولًا أو أغلق تلك الطلبات أو ادمجها.",
+  "noa::projects.delete.deleting": "جارٍ الحذف…",
+  "noa::projects.delete.done": "حُذف «{name}».",
 
   // ── project overview + code ──────────────────────────────────────
   "noa::project.tab.overview": "نظرة عامة",
