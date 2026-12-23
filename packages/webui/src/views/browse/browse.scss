@@ -71,3 +71,32 @@
 .noa-tree-crumb-sep {
   color: rgb(var(--color-muted));
 }
+
+// The snapshot export card: a bounded form column (a single-line repo input
+// should not stretch across a wide console) and the result block under the
+// action row.
+.noa-snapshot-export {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12, 0.75rem);
+  max-width: 560px;
+}
+
+.noa-snapshot-export-help {
+  margin: 0;
+  font-size: var(--text-sm, 0.875rem);
+  line-height: 1.55;
+}
+
+.noa-snapshot-export-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+}
+
+.noa-snapshot-export-result {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12, 0.75rem);
+}

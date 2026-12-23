@@ -11,11 +11,20 @@
 //! with `git hash-object -t tree`, the commit with `git commit-tree`, and
 //! the result lands on `refs/heads/noa/<workspace>` — inside the heads
 //! namespace the back-flow lane already pushes (`+refs/heads/*`).
+//!
+//! The REST route (`POST /api/v1/repos/{name}/snapshots/{id}/export`) and
+//! the console's RPC method (`snapshots.export`) are ONE implementation:
+//! [export_snapshot_guarded] is the shared body (scratch lookup, snapshot
+//! read, serialization), the REST handler maps its [ExportRefusal] onto the
+//! route's own statuses / bodies, and the RPC lane maps the same variants
+//! onto typed JSON-RPC errors with the same HTTP-status evidence.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::error::Result;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{is_snapshot_not_found, Result};
 use crate::object::{EntryKind, ObjectStore, TreeEntries, TreeId};
 use crate::snapshot::Snapshot;
 
@@ -337,6 +346,77 @@ async fn git_update_ref(scratch: &Path, refname: &str, sha: &str) -> Result<()> 
     Ok(())
 }
 
+/// The answer of one export: the REST body and the `snapshots.export` RPC
+/// result are this one type, so the two lanes cannot drift.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/snapshot_export_result.ts"
+)]
+pub struct SnapshotExportResult {
+    /// The git commit sha the snapshot was serialized into (40 hex chars).
+    pub commit: String,
+    /// The ref inside the scratch that now names the commit:
+    /// `refs/heads/noa/<workspace>`.
+    pub r#ref: String,
+}
+
+/// Why [export_snapshot_guarded] refused. The REST handler maps these onto
+/// the route's exact statuses / bodies; the RPC lane keeps the same status
+/// evidence (404 / 500) on typed JSON-RPC errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportRefusal {
+    /// No mirror scratch directory `<scratch_dir>/<repo>.git`.
+    NoMirroredRepo(String),
+    /// No snapshot record under that id.
+    NoSnapshot(String),
+    /// A store / serialization / git failure; the message is the REST 500
+    /// body's `error` (its exact information level).
+    Storage(String),
+}
+
+/// The shared body of `POST /api/v1/repos/{name}/snapshots/{id}/export` and
+/// RPC `snapshots.export`: serialize one noa snapshot into the mirror
+/// scratch of `repo` as a git commit on `refs/heads/noa/<workspace>`.
+///
+/// `repo` is a mirror job NAME — the `<repo>.git` directory under the
+/// mirror scratch dir is the only check. No catalog row is consulted, which
+/// is exactly the REST route's behaviour (a name whose scratch exists but
+/// has no catalog row still exports).
+pub async fn export_snapshot_guarded(
+    state: &crate::server::AppState,
+    repo: &str,
+    id: &str,
+) -> std::result::Result<SnapshotExportResult, ExportRefusal> {
+    let scratch = state.mirror_config.scratch_dir.join(format!("{repo}.git"));
+    if !scratch.exists() {
+        return Err(ExportRefusal::NoMirroredRepo(repo.to_string()));
+    }
+    let db = std::sync::Arc::clone(&state.db);
+    let obj_store = crate::object::RedbObjectStore::new(db)
+        .map_err(|e| ExportRefusal::Storage(format!("object store: {e}")))?;
+    let snap_store = crate::snapshot::RedbSnapshotStore::new(std::sync::Arc::clone(&state.db))
+        .map_err(|e| ExportRefusal::Storage(format!("snapshot store: {e}")))?;
+    use crate::snapshot::SnapshotStore as _;
+    let snap = snap_store
+        .get(&crate::snapshot::SnapshotId(id.to_string()))
+        .await
+        .map_err(|e| {
+            if is_snapshot_not_found(&e) {
+                ExportRefusal::NoSnapshot(id.to_string())
+            } else {
+                ExportRefusal::Storage(format!("snapshot store: {e}"))
+            }
+        })?;
+    let commit = export_snapshot_to_scratch(&scratch, obj_store, snap_store, &snap)
+        .await
+        .map_err(|e| ExportRefusal::Storage(format!("{e:#}")))?;
+    Ok(SnapshotExportResult {
+        commit,
+        r#ref: format!("refs/heads/noa/{}", snap.workspace),
+    })
+}
+
 /// POST /api/v1/repos/{name}/snapshots/{id}/export — serialize a noa
 /// snapshot into the repo's mirror scratch (refs/heads/noa/<workspace>);
 /// the next wave's back-flow carries it to the origin.
@@ -345,30 +425,16 @@ pub async fn export_handler(
     axum::extract::Path((repo, id)): axum::extract::Path<(String, String)>,
 ) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, axum::Json<serde_json::Value>)>
 {
-    let scratch = state.mirror_config.scratch_dir.join(format!("{repo}.git"));
-    if !scratch.exists() {
-        return Err((
-            axum::http::StatusCode::NOT_FOUND,
-            axum::Json(serde_json::json!({ "error": format!("no mirrored repo '{repo}'") })),
-        ));
+    match export_snapshot_guarded(&state, &repo, &id).await {
+        Ok(result) => Ok(axum::Json(
+            serde_json::to_value(&result).map_err(|e| internal(format!("export result: {e}")))?,
+        )),
+        Err(ExportRefusal::NoMirroredRepo(repo)) => {
+            Err(not_found(format!("no mirrored repo '{repo}'")))
+        }
+        Err(ExportRefusal::NoSnapshot(id)) => Err(not_found(format!("snapshot {id} not found"))),
+        Err(ExportRefusal::Storage(message)) => Err(internal(message)),
     }
-    let db = std::sync::Arc::clone(&state.db);
-    let obj_store = crate::object::RedbObjectStore::new(db)
-        .map_err(|e| internal(format!("object store: {e}")))?;
-    let snap_store = crate::snapshot::RedbSnapshotStore::new(std::sync::Arc::clone(&state.db))
-        .map_err(|e| internal(format!("snapshot store: {e}")))?;
-    use crate::snapshot::SnapshotStore as _;
-    let snap = snap_store
-        .get(&crate::snapshot::SnapshotId(id.clone()))
-        .await
-        .map_err(|_| not_found(format!("snapshot {id} not found")))?;
-    let commit = export_snapshot_to_scratch(&scratch, obj_store, snap_store, &snap)
-        .await
-        .map_err(|e| internal(format!("{e:#}")))?;
-    Ok(axum::Json(serde_json::json!({
-        "commit": commit,
-        "ref": format!("refs/heads/noa/{}", snap.workspace),
-    })))
 }
 
 fn internal(msg: String) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {

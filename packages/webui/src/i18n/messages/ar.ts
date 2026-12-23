@@ -347,6 +347,15 @@ const messages: Record<string, string> = {
   "noa::snapshots.kind.file": "ملف",
 
   "noa::snapshots.kind.gitlink": "وحدة فرعية",
+  "noa::snapshots.export.title": "التصدير إلى نسخة المرآة",
+  "noa::snapshots.export.repo": "مهمة المرآة",
+  "noa::snapshots.export.repoHelp": "مهمة المرآة التي تستقبل الالتزام في نسختها العاملة. تُملأ تلقائيًا عندما تنتمي مساحة العمل هذه إلى مهمة مرآة.",
+  "noa::snapshots.export.button": "تصدير اللقطة",
+  "noa::snapshots.export.busy": "جارٍ التصدير…",
+  "noa::snapshots.export.success": "تم تصدير الالتزام {commit} إلى {ref}",
+  "noa::snapshots.export.ref": "المرجع",
+  "noa::snapshots.export.commit": "الالتزام",
+  "noa::snapshots.export.error": "رفض الخادم تصدير اللقطة.",
 
   // ── users / access ───────────────────────────────────────────────
   "noa::users.title": "المستخدمون",

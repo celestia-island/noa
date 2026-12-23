@@ -349,6 +349,15 @@ const messages: Record<string, string> = {
   "noa::snapshots.kind.file": "File",
 
   "noa::snapshots.kind.gitlink": "submodule",
+  "noa::snapshots.export.title": "Export to mirror scratch",
+  "noa::snapshots.export.repo": "Mirror job",
+  "noa::snapshots.export.repoHelp": "The mirror job whose scratch clone receives the commit. Prefilled when this workspace belongs to a mirror job.",
+  "noa::snapshots.export.button": "Export snapshot",
+  "noa::snapshots.export.busy": "Exporting…",
+  "noa::snapshots.export.success": "Exported {commit} to {ref}",
+  "noa::snapshots.export.ref": "Ref",
+  "noa::snapshots.export.commit": "Commit",
+  "noa::snapshots.export.error": "The server refused the snapshot export.",
 
   // ── users / access ───────────────────────────────────────────────
   "noa::users.title": "Users",

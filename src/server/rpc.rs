@@ -34,6 +34,7 @@
 //! | mirror.jobs.upsert | POST /api/v1/mirror/jobs | write |
 //! | mirror.jobs.delete | DELETE /api/v1/mirror/jobs/{name} | admin |
 //! | mirror.run | POST /api/v1/mirror/run | write |
+//! | snapshots.export | POST /api/v1/repos/{name}/snapshots/{id}/export | write |
 //! | github.config | GET /api/v1/github/config | read |
 //! | github.installations | GET /api/v1/github/installations | read |
 //! | users.list | GET /api/v1/users | admin |
@@ -309,6 +310,25 @@
 //! manifest beside a fresh `noa.redb` that fails the restore drill's
 //! checksum check. Exporting writes no table, so it appends no activity event.
 //!
+//! One snapshot export row (slice 7j): `snapshots.export { repo, id }` is the
+//! write twin of `POST /api/v1/repos/{name}/snapshots/{id}/export`, replaying
+//! the SAME shared guard ([snapshot_export::export_snapshot_guarded]) so both
+//! lanes keep one serializer. `repo` names the mirror scratch
+//! (`<scratch_dir>/<repo>.git`) and is NOT checked against the repository
+//! catalog -- the REST route only checks that the scratch directory exists,
+//! and a name whose scratch exists without a catalog row still exports
+//! (empty or path-separating names are INVALID_PARAMS). `id` is the snapshot
+//! id. The answer is `{ commit, ref }` -- the serialized git commit sha and
+//! `refs/heads/noa/<workspace>` (the workspace comes from the snapshot record
+//! itself). A missing scratch is the typed 404 `no mirrored repo '<repo>'`; a
+//! missing snapshot is the typed 404 `snapshot <id> not found` (both
+//! INVALID_PARAMS carrying `data.http_status = 404`); a storage or git
+//! failure is INTERNAL_ERROR carrying the message the REST 500 body answers
+//! (its exact information level, never the constant internal shape). The
+//! export writes only the user's mirror scratch (git objects and refs), never
+//! a store table, so it appends no activity event and sits on the residual
+//! list beside the other unhooked writes.
+//!
 //! Eight issue rows complete the noa console (slice 4e): the issue tracker,
 //! redb-backed like the review and label stores (tables `issues` keyed by
 //! auto-increment number, `issue_comments` keyed `(issue, seq)`, and
@@ -382,7 +402,9 @@
 //! appends nothing. NOT hooked yet (residuals): `prs.labels.set`,
 //! `issues.labels.set`, `prs.milestone.set`, `repos.register` / `.delete`,
 //! and the mirror job management writes (`mirror.jobs.upsert` /
-//! `mirror.jobs.delete` / `mirror.run` and their REST twins). Account
+//! `mirror.jobs.delete` / `mirror.run` and their REST twins), and
+//! `snapshots.export` (it writes only the user's mirror scratch -- git
+//! objects and refs -- never a store table). Account
 //! events (`user.created` / `user.deleted`) are visible only to a role
 //! that may read `users.list` (admin): the STORE SCAN skips them for
 //! everyone else before the page is counted and before the probe row, and a
@@ -503,6 +525,7 @@ use super::{
     repo_registry::{self, RegisterRepoBody, RepoDeleteError, RepoEntry},
     review_store::{tally, PrComment, PrReview, ReviewGate, ReviewVerdict},
     run_registry::{self, ListRunsParams, RunRecord},
+    snapshot_export::{self, ExportRefusal},
     user_registry::{self, Identity, UserRecord},
 };
 
@@ -570,7 +593,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 66] = [
+pub const METHOD_TABLE: [(&str, Capability); 67] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -597,6 +620,11 @@ pub const METHOD_TABLE: [(&str, Capability); 66] = [
     ("mirror.jobs.upsert", Capability::Write),
     ("mirror.jobs.delete", Capability::Admin),
     ("mirror.run", Capability::Write),
+    // The snapshot export (slice 7j): the write twin of the REST route --
+    // serializes one snapshot into the mirror scratch (`<repo>.git`),
+    // mutating the user's scratch clone's git objects and refs, so Write
+    // (operator or admin) like the REST route's POST gate.
+    ("snapshots.export", Capability::Write),
     ("github.config", Capability::Read),
     ("github.installations", Capability::Read),
     ("users.list", Capability::Admin),
@@ -1657,6 +1685,19 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                 }
             }
         })
+        // The snapshot export (slice 7j): the write twin of the REST route
+        // `POST /api/v1/repos/{name}/snapshots/{id}/export`, replaying the
+        // SAME shared guard ([snapshot_export::export_snapshot_guarded]).
+        .method_ctx("snapshots.export", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: SnapshotExportParams = parse_params(ctx.params)?;
+                    snapshot_export_rpc(&state, params).await
+                }
+            }
+        })
         // The reference resolver (slice 7i): a plain read with no REST twin
         // and no connection identity to read -- the console asks, the
         // stores answer, and the body links only what resolved.
@@ -1839,6 +1880,27 @@ pub struct SnapshotGetParams {
     /// Snapshot id (`noa_<sha256>`, or the `noa_empty` sentinel -- which is
     /// not a stored record and therefore answers the typed 404 like any other
     /// unknown id).
+    pub id: String,
+}
+
+/// snapshots.export params: the repo whose mirror scratch receives the
+/// commit, and the snapshot to serialize. `repo` is a mirror job NAME
+/// (`<repo>.git` under the server's mirror scratch dir); the repository
+/// catalog is NOT consulted -- the REST route only checks that the scratch
+/// directory exists, and this lane keeps that parity (a name whose scratch
+/// exists without a catalog row still exports).
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/snapshot_export_params.ts"
+)]
+pub struct SnapshotExportParams {
+    /// Mirror job name whose scratch clone receives the commit
+    /// (`<scratch_dir>/<repo>.git`); trimmed, must be a non-empty single
+    /// path segment (a `/` or `\` would escape the scratch dir and is
+    /// refused).
+    pub repo: String,
+    /// Snapshot id to serialize; an unknown id is the typed 404.
     pub id: String,
 }
 
@@ -6113,6 +6175,52 @@ async fn run_export(state: AppState, out: String) -> Result<Value, JsonRpcError>
     )
 }
 
+// --- snapshot export (slice 7j) --------------------------------------------
+//
+// `snapshots.export` is the write twin of
+// `POST /api/v1/repos/{name}/snapshots/{id}/export`: both call the SAME
+// shared guard ([snapshot_export::export_snapshot_guarded]), so the scratch
+// lookup, snapshot read and git serializer stay one implementation. `repo`
+// names the mirror scratch (`<scratch_dir>/<repo>.git`); the repository
+// catalog is NOT consulted -- the REST route only checks the scratch
+// directory, and this lane keeps that parity. The export writes only the
+// user's mirror scratch (git objects and refs), never a store table, so it
+// appends no activity event.
+
+/// `snapshots.export`: serialize one noa snapshot into the mirror scratch of
+/// `repo` as a git commit on `refs/heads/noa/<workspace>`. The two 404s keep
+/// the REST messages and HTTP-status evidence; a store / git failure carries
+/// the message the REST 500 body answers (its exact information level).
+async fn snapshot_export_rpc(
+    state: &AppState,
+    params: SnapshotExportParams,
+) -> Result<Value, JsonRpcError> {
+    let repo = params.repo.trim();
+    if repo.is_empty() {
+        return Err(JsonRpcError::invalid_params("repo must not be empty"));
+    }
+    // A repo name is ONE path segment, like the REST route's `{name}`: a
+    // separator would escape the mirror scratch dir before the exists()
+    // check (nothing else vets the name -- the catalog is not consulted).
+    if repo.contains('/') || repo.contains('\\') || repo.contains('\0') {
+        return Err(JsonRpcError::invalid_params(
+            "repo must be one path segment (no path separators)",
+        ));
+    }
+    match snapshot_export::export_snapshot_guarded(state, repo, &params.id).await {
+        Ok(result) => wire_result(&result, "snapshots.export"),
+        Err(ExportRefusal::NoMirroredRepo(repo)) => {
+            Err(not_found_error(format!("no mirrored repo '{repo}'")))
+        }
+        Err(ExportRefusal::NoSnapshot(id)) => {
+            Err(not_found_error(format!("snapshot {id} not found")))
+        }
+        Err(ExportRefusal::Storage(message)) => {
+            Err(typed_error(StatusCode::INTERNAL_SERVER_ERROR, message))
+        }
+    }
+}
+
 // --- references: cross-references inside rendered bodies (slice 7i) -----
 //
 // `refs.resolve` has no REST twin: /api/v1 has no cross-store read, and the
@@ -6662,6 +6770,193 @@ mod tests {
         assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS);
         assert_eq!(body["error"]["data"]["http_status"], 404);
         assert!(body.get("result").is_none(), "{body}");
+    }
+
+    /// A fresh bare git repo at the mirror scratch path the export writes
+    /// to (`<scratch_dir>/<repo>.git`), standing in for a mirrored repo's
+    /// clone. Only the directory matters -- no catalog row is created.
+    fn seed_scratch_repo(state: &AppState, repo: &str) -> std::path::PathBuf {
+        let scratch = state.mirror_config.scratch_dir.join(format!("{repo}.git"));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let out = std::process::Command::new("git")
+            .args(["init", "--bare", "--quiet"])
+            .arg(&scratch)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git init --bare: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        scratch
+    }
+
+    /// `snapshots.export` (Write, slice 7j): a reader is refused before any
+    /// work; an OPERATOR may call it and the happy path serializes a
+    /// noa-native snapshot into the scratch as a real git commit on
+    /// `refs/heads/noa/<workspace>`, answering `{ commit, ref }` (40-hex
+    /// commit; the scratch's ref resolves to it and the file round-trips).
+    /// Unknown repo and unknown snapshot are the typed 404s carrying the
+    /// REST route's own messages and `http_status`; a blank or
+    /// path-separating repo is INVALID_PARAMS.
+    #[tokio::test]
+    async fn snapshots_export_writes_the_scratch_as_a_git_commit_and_maps_refusals() {
+        let (_tmp, app, reader, operator, state) = fixture_with_operator().await;
+        let scratch = seed_scratch_repo(&state, "pilot");
+        let blob = put_blob(&state, b"native content\n".to_vec()).await;
+        let tree = put_tree(&state, vec![blob_entry("native.txt", &blob)]).await;
+        let snap = put_snapshot(&state, &tree, "feature-x", 1_794_077_000_000_000).await;
+        let params = json!({ "repo": "pilot", "id": snap.0.clone() });
+
+        // A reader is refused by the Write guard before the handler runs:
+        // the scratch keeps no noa ref.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("snapshots.export", params.clone()),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::AUTH_ERROR, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("lacks 'write'"),
+            "{body}"
+        );
+        assert!(body.get("result").is_none(), "{body}");
+        let refs = std::process::Command::new("git")
+            .args([
+                "-C",
+                scratch.to_str().unwrap(),
+                "for-each-ref",
+                "refs/heads/noa",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&refs.stdout).trim().is_empty(),
+            "a refused export must write nothing: {}",
+            String::from_utf8_lossy(&refs.stdout)
+        );
+
+        // An operator (Write) exports: the answer is the commit sha plus
+        // the ref the serializer advanced.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("snapshots.export", params.clone()),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("error").is_none(), "{body}");
+        let commit = body["result"]["commit"]
+            .as_str()
+            .unwrap_or_else(|| panic!("commit sha: {body}"))
+            .to_string();
+        assert_eq!(commit.len(), 40, "{commit}");
+        assert!(
+            commit
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "{commit}"
+        );
+        assert_eq!(body["result"]["ref"], "refs/heads/noa/feature-x");
+
+        // The scratch's ref resolves to the very commit, and the snapshot's
+        // content round-trips through git.
+        let out = std::process::Command::new("git")
+            .args([
+                "-C",
+                scratch.to_str().unwrap(),
+                "rev-parse",
+                "refs/heads/noa/feature-x",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), commit);
+        let out = std::process::Command::new("git")
+            .args([
+                "-C",
+                scratch.to_str().unwrap(),
+                "show",
+                &format!("{commit}:native.txt"),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "native content\n");
+
+        // Unknown repo (no scratch): the REST route's own 404 body.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "snapshots.export",
+                json!({ "repo": "ghost", "id": snap.0.clone() }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert_eq!(
+            body["error"]["message"], "no mirrored repo 'ghost'",
+            "{body}"
+        );
+        assert_eq!(body["error"]["data"]["http_status"], 404, "{body}");
+
+        // Unknown snapshot: the REST route's own 404 body.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "snapshots.export",
+                json!({ "repo": "pilot", "id": "noa_missing" }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert_eq!(
+            body["error"]["message"], "snapshot noa_missing not found",
+            "{body}"
+        );
+        assert_eq!(body["error"]["data"]["http_status"], 404, "{body}");
+
+        // A blank repo and a path-separating name are refused as params,
+        // before any scratch lookup (no HTTP-status evidence: a local
+        // precondition, never a replayed handler status).
+        for repo in ["", "  ", "../pilot", "a/b"] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call(
+                    "snapshots.export",
+                    json!({ "repo": repo, "id": snap.0.clone() }),
+                ),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{repo}: {body}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{repo}: {body}"
+            );
+            assert!(
+                body["error"]["data"]["http_status"].is_null(),
+                "{repo}: {body}"
+            );
+        }
     }
 
     /// `tree.list` lists one sorted level, walks `path` segment by segment,
@@ -8159,6 +8454,9 @@ mod tests {
         assert_eq!(required_capability("mirror.jobs.upsert"), Capability::Write);
         assert_eq!(required_capability("mirror.run"), Capability::Write);
         assert_eq!(required_capability("mirror.jobs.delete"), Capability::Admin);
+        // The snapshot export (slice 7j) is the write twin of the REST
+        // export route: an operator reaches it, a reader is refused.
+        assert_eq!(required_capability("snapshots.export"), Capability::Write);
         // The repository catalogue delete (slice 7f) is Admin too, like the
         // destructive REST route it replays.
         assert_eq!(required_capability("repos.delete"), Capability::Admin);
@@ -8219,6 +8517,7 @@ mod tests {
             "issues.labels.set",
             "mirror.jobs.upsert",
             "mirror.run",
+            "snapshots.export",
         ] {
             assert_eq!(required_capability(method), Capability::Write, "{method}");
         }
@@ -8326,6 +8625,7 @@ mod tests {
             "mirror.jobs.upsert",
             "mirror.jobs.delete",
             "mirror.run",
+            "snapshots.export",
             "github.config",
             "github.installations",
             "me",
