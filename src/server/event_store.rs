@@ -64,10 +64,13 @@
 //!
 //! Reading pages newest first through [`EventStore::list`]; an optional
 //! [`EventFilter`] narrows a page to some kind spellings and/or one exact
-//! actor. The filter runs BEFORE paging: the scan walks the table backwards
+//! actor, and says whether account events (`user.*`) are visible to the
+//! caller. Both run BEFORE paging: the scan walks the table backwards
 //! collecting matching rows, so a filter reads and decodes the rows it
 //! skips (an unfiltered page decodes exactly the rows it returns plus the
-//! one probe row that decides `next`).
+//! one probe row that decides `next`); a hidden account row is skipped
+//! before the page is counted and before the probe, and a cursor naming one
+//! is refused as unknown.
 //!
 //! A refusal the store states itself (a malformed or unknown cursor) is an
 //! [`ActivityRefusal`]: the RPC lane maps it to INVALID_PARAMS with this
@@ -803,12 +806,22 @@ mod tests {
     }
 
     /// `EventKind::ALL` is the closed spelling list: every variant named
-    /// once, and every spelling round-trips through `parse_kind`. A variant
-    /// added to the enum without adding it here (or to `as_str`) fails
-    /// here.
+    /// once, every spelling unique. The exhaustive `as_str` match is what
+    /// ties a NEW variant to a spelling (adding one without an arm fails to
+    /// compile); this test ties the SPELLING to the list: the list holds one
+    /// entry per `as_str` arm, so a new arm without a list entry fails here.
     #[test]
     fn the_kind_spelling_list_covers_every_variant() {
-        let manual = [
+        let mut listed: Vec<&str> = EventKind::ALL.iter().map(|kind| kind.as_str()).collect();
+        let unique = {
+            listed.sort_unstable();
+            listed.dedup();
+            listed.len()
+        };
+        assert_eq!(unique, EventKind::ALL.len(), "no spelling is listed twice");
+        // Every variant has a distinct spelling, and every spelling on the
+        // wire is produced by exactly one variant: the list is the enum.
+        let arms: Vec<&str> = [
             EventKind::MergeRequestCreated,
             EventKind::MergeRequestMerged,
             EventKind::MergeRequestClosed,
@@ -827,19 +840,13 @@ mod tests {
             EventKind::ReviewersSet,
             EventKind::UserCreated,
             EventKind::UserDeleted,
-        ];
-        let mut listed: Vec<&str> = EventKind::ALL.iter().map(|kind| kind.as_str()).collect();
-        let mut manual: Vec<&str> = manual.iter().map(|kind| kind.as_str()).collect();
-        listed.sort_unstable();
-        manual.sort_unstable();
-        assert_eq!(listed, manual, "ALL names every variant exactly once");
-        for kind in EventKind::ALL {
-            let matches = EventKind::ALL
-                .iter()
-                .filter(|known| known.as_str() == kind.as_str())
-                .count();
-            assert_eq!(matches, 1, "every spelling maps back to ONE variant");
-        }
+        ]
+        .iter()
+        .map(|kind| kind.as_str())
+        .collect();
+        let mut arms = arms;
+        arms.sort_unstable();
+        assert_eq!(listed, arms, "ALL names every variant exactly once");
     }
 
     #[tokio::test]
@@ -1015,6 +1022,82 @@ mod tests {
             assert!(rows.is_empty(), "{filter:?}");
             assert_eq!(next, None, "{filter:?}");
         }
+    }
+
+    /// A caller that may not see account events gets them skipped BEFORE the
+    /// page is counted and before the probe: a page of visible rows is full
+    /// even when hidden rows are interleaved, its `next` is the last
+    /// RETURNED row (never a hidden one), and a cursor naming a hidden row
+    /// is refused as unknown.
+    #[tokio::test]
+    async fn hidden_account_rows_take_no_page_slot_and_no_probe() {
+        let (_tmp, store) = store().await;
+        // Visible rows v1..v3 interleaved with hidden user rows h1..h3.
+        record_as(&store, EventKind::UserCreated, "bootstrap", "h0", 1).await;
+        record_as(&store, EventKind::IssueCreated, "ada", "v1", 2).await;
+        record_as(&store, EventKind::UserCreated, "bootstrap", "h1", 3).await;
+        record_as(&store, EventKind::IssueCreated, "ada", "v2", 4).await;
+        record_as(&store, EventKind::UserDeleted, "bootstrap", "h2", 5).await;
+        record_as(&store, EventKind::IssueCreated, "ada", "v3", 6).await;
+        record_as(&store, EventKind::UserCreated, "bootstrap", "h3", 7).await;
+        let reader = EventFilter {
+            kinds: None,
+            actor: None,
+            include_user_events: false,
+        };
+        let admin = EventFilter {
+            kinds: None,
+            actor: None,
+            include_user_events: true,
+        };
+
+        // limit 2: the newest two VISIBLE rows fill it (h3 skipped), and
+        // next is v2 -- not the hidden h2 that sits between v2 and v1.
+        let (page, next) = store.list(2, None, &reader).await.unwrap();
+        assert_eq!(titles(&page), ["v3", "v2"]);
+        assert_eq!(next.as_deref(), Some(page[1].id.as_str()), "0:4");
+        assert_eq!(next.as_deref(), Some("0:4"));
+        // A hidden row BETWEEN the page's last row and the next visible one
+        // is not a probe: the cursor walks from v2 and still finds v1 (a
+        // probe that counted h2 would have reported it as the next row).
+        let (older, next) = store.list(2, next.as_deref(), &reader).await.unwrap();
+        assert_eq!(titles(&older), ["v1"]);
+        assert_eq!(
+            next, None,
+            "only the hidden h0 remains: no probe, no cursor"
+        );
+        // THE probe: from v2 (id 0:4) with limit 1 the rows behind are h1
+        // (0:3), v1 (0:2), h0 (0:1). The page fills at v1 (h1 skipped); the
+        // real scan then skips h0 -- a hidden row arriving at a FULL page is
+        // no probe -- reaches the end of the table and answers next=None.
+        // A scan that only skips hidden rows while the page is NOT full lets
+        // h0 say more=true and answers next=v1: a cursor whose page is EMPTY.
+        let (page, next) = store.list(1, Some("0:4"), &reader).await.unwrap();
+        assert_eq!(titles(&page), ["v1"]);
+        assert_eq!(
+            next, None,
+            "a hidden row behind the last visible row is no probe"
+        );
+        let (behind, next) = store.list(1, Some("0:2"), &reader).await.unwrap();
+        assert!(
+            behind.is_empty() && next.is_none(),
+            "nothing visible is stored behind v1"
+        );
+        // The admin sees every row in order.
+        let (all, next) = store.list(10, None, &admin).await.unwrap();
+        assert_eq!(titles(&all), ["h3", "v3", "h2", "v2", "h1", "v1", "h0"]);
+        assert_eq!(next, None);
+
+        // A hidden row (the newest, h3 = day 0 seq 7) is not a position the
+        // reader may page from.
+        let error = store
+            .list(2, Some("0:7"), &reader)
+            .await
+            .expect_err("the h3 cursor is unknown to a reader");
+        assert!(
+            error.to_string().contains("unknown activity cursor"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

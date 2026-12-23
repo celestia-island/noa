@@ -272,9 +272,11 @@
 //! appends nothing. NOT hooked yet (residuals): `prs.labels.set`,
 //! `issues.labels.set`, `prs.milestone.set`, `repos.register`. Account
 //! events (`user.created` / `user.deleted`) are visible only to a role
-//! that may read `users.list` (admin): a reader's page silently drops
-//! them, and that gate is applied AFTER the store read (a reader asking
-//! `kinds: ["user.created"]` gets an empty page with the store's `next`).
+//! that may read `users.list` (admin): the STORE SCAN skips them for
+//! everyone else before the page is counted and before the probe row, and a
+//! cursor naming a hidden row is refused as unknown -- so a reader asking
+//! `kinds: ["user.created"]` gets an empty page with NO `next`, and no
+//! page's cursor can account for hidden rows.
 //! `limit` defaults to [event_store::DEFAULT_ACTIVITY_LIMIT] and caps at
 //! [event_store::MAX_ACTIVITY_LIMIT] (0 or above it is INVALID_PARAMS);
 //! `before` is a cursor id (`<day>:<seq>`, the previous page's `next`)
@@ -5175,9 +5177,10 @@ fn activity_actor_filter(actor: Option<&str>) -> Result<Option<String>, JsonRpcE
 /// exact [EventKind] spellings and `actor` to one exact identity name (see
 /// [activity_kind_filter] / [activity_actor_filter]); the filter runs
 /// BEFORE paging, so matching rows fill the page and `next` walks matching
-/// rows only. The account-event gate still applies AFTER the store read: a
-/// non-admin asking `kinds: ["user.created"]` gets an empty page with the
-/// store's `next`.
+/// rows only. The account-event gate rides the store scan
+/// ([`event_store::EventFilter::include_user_events`]): a non-admin asking
+/// `kinds: ["user.created"]` gets an empty page with no `next`, and a
+/// cursor naming a hidden row is refused as unknown.
 async fn activity_events(
     state: &AppState,
     params: ActivityEventsParams,
@@ -12900,11 +12903,12 @@ mod tests {
         assert_eq!(older["next"], json!(null));
     }
 
-    /// The account-event gate runs AFTER the filtered store read: a reader
-    /// asking for account kinds gets an empty page carrying the store's
-    /// next cursor, while the admin's same request pages the rows.
+    /// The account-event gate rides the store scan: a reader asking for
+    /// account kinds gets an empty page with NO next cursor (hidden rows
+    /// take no page slot and no probe), a cursor naming a hidden row is
+    /// refused as unknown, while the admin's same request pages the rows.
     #[tokio::test]
-    async fn activity_events_gates_account_events_after_the_filtered_read() {
+    async fn activity_events_gates_account_events_inside_the_store_scan() {
         let (_tmp, app, reader, state) = fixture().await;
         for (kind, title, now) in [
             (EventKind::UserCreated, "dana", 1),
