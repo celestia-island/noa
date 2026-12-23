@@ -1,0 +1,34 @@
+// The users page's own anatomy (slice 7a): the create / rotate form, the
+// dialog footers, the row controls and the one-time token block. Tokens
+// only: the shared page rhythm (.noa-page, .noa-stack, .noa-muted,
+// .noa-mono) lives in src/styles/app.scss and is deliberately not copied.
+
+.noa-user-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12, 0.75rem);
+}
+
+.noa-user-dialog-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-8, 0.5rem);
+}
+
+.noa-user-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4, 0.25rem);
+  flex-wrap: wrap;
+}
+
+// The minted token: a 64-character hex string that must stay selectable
+// and whole on screen, so it wraps instead of scrolling away.
+.noa-user-token {
+  display: block;
+  padding: var(--space-8, 0.5rem) var(--space-12, 0.75rem);
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+  overflow-wrap: anywhere;
+  user-select: all;
+}

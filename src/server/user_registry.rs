@@ -28,7 +28,10 @@
 //! `EventHook`, `create` appends `user.created` for a NEW row (a token
 //! rotation of an existing name is not a create) and `delete` appends
 //! `user.deleted`, each in the SAME write transaction as the registry row.
-//! The two REST handlers hand the hook in with the admin identity's name.
+//! The two REST handlers hand the hook in with the admin identity's name;
+//! the RPC twins (`users.create` / `users.delete`, slice 7a) replay the
+//! same two calls with the connection identity, so the event is appended
+//! exactly once, by the registry, whichever lane carried the write.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -52,6 +55,20 @@ use crate::server::pr_store::PeopleCascade;
 const USERS: TableDefinition<&str, &[u8]> = TableDefinition::new("users");
 
 pub const ROLES: [&str; 3] = ["admin", "operator", "reader"];
+
+/// The one-time warning riding every minted token (the REST route's answer
+/// and the RPC `users.create` result say the same words).
+pub const TOKEN_NOTE: &str = "store this token now — it is not retrievable afterwards";
+
+/// What a token mint answers: the stored row, the ONE-TIME raw token, and
+/// whether a NEW row was created -- `false` when the name already existed,
+/// in which case the token was rotated and the role re-applied instead.
+#[derive(Debug, Clone)]
+pub struct MintedUser {
+    pub entry: UserEntry,
+    pub raw_token: String,
+    pub created: bool,
+}
 
 /// The PUBLIC projection of a user row: what the API answers, and what the
 /// generated TypeScript binding declares.
@@ -180,6 +197,20 @@ impl UserRegistry {
         role: &str,
         hook: Option<EventHook>,
     ) -> Result<(UserEntry, String)> {
+        let minted = self.mint(name, role, hook).await?;
+        Ok((minted.entry, minted.raw_token))
+    }
+
+    /// [`UserRegistry::create`] plus the one fact the stored row cannot
+    /// tell afterwards: whether this call CREATED the name or rotated an
+    /// existing one (the RPC `users.create` answer tells both apart, so a
+    /// rotation is never reported as a second create).
+    pub async fn mint(
+        &self,
+        name: &str,
+        role: &str,
+        hook: Option<EventHook>,
+    ) -> Result<MintedUser> {
         validate_name(name)?;
         validate_role(role)?;
         // 32 random bytes → 64 hex chars. getrandom is in the dependency
@@ -191,9 +222,9 @@ impl UserRegistry {
         let entry_name = name.to_string();
         let role = role.to_string();
         let db = Arc::clone(&self.db);
-        let entry = tokio::task::spawn_blocking(move || -> Result<UserEntry> {
+        let (entry, created) = tokio::task::spawn_blocking(move || -> Result<(UserEntry, bool)> {
             let txn = db.begin_write()?;
-            let entry = {
+            let (entry, created) = {
                 let mut table = txn.open_table(USERS)?;
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -229,13 +260,17 @@ impl UserRegistry {
                         )?;
                     }
                 }
-                entry
+                (entry, is_new)
             };
             txn.commit()?;
-            Ok(entry)
+            Ok((entry, created))
         })
         .await??;
-        Ok((entry, raw))
+        Ok(MintedUser {
+            entry,
+            raw_token: raw,
+            created,
+        })
     }
 
     pub async fn get(&self, name: &str) -> Result<Option<UserEntry>> {
@@ -437,7 +472,7 @@ pub async fn create_user(
                 "role": entry.role,
                 "created_us": entry.created_us,
                 "token": raw_token,
-                "note": "store this token now — it is not retrievable afterwards",
+                "note": TOKEN_NOTE,
             })),
         )
             .into_response(),

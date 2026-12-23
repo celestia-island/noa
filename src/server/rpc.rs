@@ -33,6 +33,8 @@
 //! | github.config | GET /api/v1/github/config | read |
 //! | github.installations | GET /api/v1/github/installations | read |
 //! | users.list | GET /api/v1/users | admin |
+//! | users.create | POST /api/v1/users | admin |
+//! | users.delete | DELETE /api/v1/users/{name} | admin |
 //! | me | -- (connection identity) | read |
 //! | snapshots.get | -- | read |
 //! | tree.list | -- | read |
@@ -195,9 +197,32 @@
 //! list) before it paginates, and `prs.assignee.bulk { numbers }` /
 //! `prs.reviewers.bulk { numbers }` read a whole list page's worth under
 //! the milestone.bulk rules. Deleting a user (`DELETE /api/v1/users/{name}`,
-//! REST only) CASCADES: every request naming them loses the assignee field
-//! and drops them from its reviewers in the same transaction as the
-//! registry delete, so the RPC surface can never read a dangling name.
+//! or `users.delete` below) CASCADES: every request naming them loses the
+//! assignee field and drops them from its reviewers in the same
+//! transaction as the registry delete, so the RPC surface can never read a
+//! dangling name.
+//!
+//! Two admin rows complete the account administration (slice 7a): they
+//! replay the registry writes the two REST user handlers own, so an admin
+//! never needs the REST lane for the one write the Users page lacked.
+//! `users.create { name, role }` mints a token for a NEW row and answers
+//! `{ user, token, created: true, note }`; the SAME name again ROTATES the
+//! token and re-applies the given role (`created_us` preserved,
+//! `created: false`). The raw token rides that ONE answer only -- the
+//! registry stores its sha256, never the token, exactly as `note` says.
+//! Because the registry overwrites the role on every create of an existing
+//! name, `role` is a REQUIRED member here: the REST route's reader default
+//! would silently demote a rotated account. A bad name or role, and the
+//! reserved name `bootstrap` (the identity that is never a registry row),
+//! is INVALID_PARAMS naming it and writes nothing. `users.delete { name }`
+//! replays the cascade above and answers `{ deleted: true, cleared: {
+//! assignee, reviewers, verdicts, comments } }` -- the four counts the REST
+//! route's bare 204 drops; an unknown name (and `bootstrap`, which is not a
+//! row) is the typed 404. Both rows are Admin: the guard refuses a reader
+//! AND an operator before any handler runs. Each write appends its event
+//! (`user.created` for a NEW row only -- a rotation appends nothing -- and
+//! `user.deleted`) in the registry's OWN transaction, attributed to the
+//! CONNECTION identity; this lane never double-writes them.
 //!
 //! Eight issue rows complete the noa console (slice 4e): the issue tracker,
 //! redb-backed like the review and label stores (tables `issues` keyed by
@@ -354,11 +379,11 @@ use super::{
     policy::{unreadable_reason, PolicyRead},
     pr_handlers::{self, CreatePrBody, ListPrsParams, MergePrBody},
     pr_people::{self, MAX_REVIEWERS},
-    pr_store::{PrFilters, PrRecord},
+    pr_store::{PeopleCascade, PrFilters, PrRecord},
     repo_registry::{self, RegisterRepoBody, RepoEntry},
     review_store::{tally, PrComment, PrReview, ReviewGate, ReviewVerdict},
     run_registry::{self, ListRunsParams, RunRecord},
-    user_registry::{self, Identity},
+    user_registry::{self, Identity, UserRecord},
 };
 
 use crate::{
@@ -425,7 +450,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 57] = [
+pub const METHOD_TABLE: [(&str, Capability); 59] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -444,6 +469,11 @@ pub const METHOD_TABLE: [(&str, Capability); 57] = [
     ("github.config", Capability::Read),
     ("github.installations", Capability::Read),
     ("users.list", Capability::Admin),
+    // Account administration (slice 7a): the token mint / rotation and the
+    // cascading delete, replaying the registry writes the REST user
+    // handlers own. Admin only, like the list they sit beside.
+    ("users.create", Capability::Admin),
+    ("users.delete", Capability::Admin),
     // The browse/diff group: read-only resolvers over the object, snapshot,
     // workspace and PR stores. Adding a row here is what makes the guard pass
     // a reader (see [required_capability]).
@@ -1379,6 +1409,31 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                 }
             }
         })
+        // The two account writes (slice 7a): admin-only like the list, the
+        // actor is the connection identity, and the registry itself appends
+        // the event in its own transaction (never this lane as well).
+        .method_ctx("users.create", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let actor = connection_name(&ctx)?;
+                    let params: UserCreateParams = parse_params(ctx.params)?;
+                    user_create(&state, params, &actor).await
+                }
+            }
+        })
+        .method_ctx("users.delete", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let actor = connection_name(&ctx)?;
+                    let params: UserDeleteParams = parse_params(ctx.params)?;
+                    user_delete(&state, params, &actor).await
+                }
+            }
+        })
         .build();
 
     let handles = RpcHandles {
@@ -2281,6 +2336,70 @@ pub struct UserHit {
     pub name: String,
     /// `admin` | `operator` | `reader`.
     pub role: String,
+}
+
+// --- users: account administration -----------------------------------------
+
+/// users.create params: the account to mint a token for. `role` is REQUIRED
+/// (no reader default): the registry re-applies the role when an existing
+/// name is rotated, so every call must state the role it means to keep.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/user_create_params.ts"
+)]
+pub struct UserCreateParams {
+    /// Identity name, matching `^[a-z0-9][a-z0-9-]{0,63}$`; `bootstrap` is
+    /// reserved for the identity that is never a registry row.
+    pub name: String,
+    /// `admin` | `operator` | `reader` -- applied on a rotation too.
+    pub role: String,
+}
+
+/// users.create result: the public row plus the ONE-TIME raw token.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/user_create_result.ts"
+)]
+pub struct UserCreateResult {
+    /// The stored row's public projection -- never the token hash.
+    pub user: UserRecord,
+    /// The minted (or rotated) raw token, on the wire ONCE: only its sha256
+    /// is stored, so it cannot be read back afterwards.
+    pub token: String,
+    /// `true` for a NEW row; `false` when an existing name's token was
+    /// rotated and its role re-applied.
+    pub created: bool,
+    /// The REST route's own one-time warning.
+    pub note: String,
+}
+
+/// users.delete params: the account to delete.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/user_delete_params.ts"
+)]
+pub struct UserDeleteParams {
+    /// Identity name, matched exactly.
+    pub name: String,
+}
+
+/// users.delete result: the cascade's four counts ride the answer, where
+/// the REST route's bare 204 drops them, so the console can say what the
+/// delete cleared.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/user_delete_result.ts"
+)]
+pub struct UserDeleteResult {
+    /// Always `true` here: an unknown name is the typed 404, never a
+    /// `false` result (the field names the outcome, like labels.delete).
+    pub deleted: bool,
+    /// What the people cascade cleared, in the same transaction as the row.
+    pub cleared: PeopleCascade,
 }
 
 // --- activity: the server-side log ------------------------------------------
@@ -4555,6 +4674,95 @@ async fn pr_reviewers_bulk(
         .map(|(number, reviewers)| PrReviewersEntry { number, reviewers })
         .collect();
     wire_result(&PrReviewersBulkResult { entries }, "prs.reviewers.bulk")
+}
+
+// --- users: account administration ------------------------------------------
+//
+// The two ADMIN writes behind the Users page (slice 7a). Each replays the
+// registry call the REST user handler owns, hook included, so the two lanes
+// share one implementation and the event is appended exactly once -- by
+// the registry, in its own transaction, attributed to the CONNECTION
+// identity. The conventions above hold: ONE named params object in, a
+// [wire_result]-typed struct out, a stated refusal (a bad name or role, the
+// reserved bootstrap name) as INVALID_PARAMS carrying the message, an
+// unknown name on the delete as the typed 404, a storage fault as the
+// constant internal error.
+
+/// The identity name that is never a registry row: `NOA_API_TOKEN` itself.
+/// Minting a token for it would shadow the bootstrap identity, so the
+/// create refuses the name before the registry is touched.
+const RESERVED_USER_NAME: &str = "bootstrap";
+
+/// `users.create`: mint a token for a new account, or rotate an existing
+/// name's token and re-apply the given role (`created_us` preserved). The
+/// raw token rides this ONE answer. A bad name or role, or the reserved
+/// `bootstrap` name, is INVALID_PARAMS naming it and nothing is written.
+/// The `user.created` event rides the registry's own transaction, so only
+/// a NEW row appends one (a rotation appends nothing).
+async fn user_create(
+    state: &AppState,
+    params: UserCreateParams,
+    actor: &str,
+) -> Result<Value, JsonRpcError> {
+    user_registry::validate_name(&params.name)
+        .map_err(|error| JsonRpcError::invalid_params(&error.to_string()))?;
+    user_registry::validate_role(&params.role)
+        .map_err(|error| JsonRpcError::invalid_params(&error.to_string()))?;
+    if params.name == RESERVED_USER_NAME {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "'{RESERVED_USER_NAME}' is the bootstrap identity, not a user row"
+        )));
+    }
+    let minted = state
+        .user_registry
+        .mint(
+            &params.name,
+            &params.role,
+            Some(EventHook::new(EventKind::UserCreated, actor)),
+        )
+        .await
+        .map_err(|error| internal_error("users.create write", error))?;
+    wire_result(
+        &UserCreateResult {
+            user: UserRecord::from(&minted.entry),
+            token: minted.raw_token,
+            created: minted.created,
+            note: user_registry::TOKEN_NOTE.to_string(),
+        },
+        "users.create",
+    )
+}
+
+/// `users.delete`: delete the account and cascade every record that named
+/// it in one write transaction; the answer carries the four counts. An
+/// unknown name is the typed 404 -- and so is `bootstrap`, which is never a
+/// row. The `user.deleted` event rides the registry's transaction.
+async fn user_delete(
+    state: &AppState,
+    params: UserDeleteParams,
+    actor: &str,
+) -> Result<Value, JsonRpcError> {
+    let cleared = state
+        .user_registry
+        .delete(
+            &params.name,
+            Some(EventHook::new(EventKind::UserDeleted, actor)),
+        )
+        .await
+        .map_err(|error| internal_error("users.delete write", error))?;
+    match cleared {
+        Some(cleared) => wire_result(
+            &UserDeleteResult {
+                deleted: true,
+                cleared,
+            },
+            "users.delete",
+        ),
+        None => Err(not_found_error(format!(
+            "user '{}' not found",
+            bounded(&params.name)
+        ))),
+    }
 }
 
 // --- issues: the issue tracker, comments and label attachments ------------
@@ -7110,6 +7318,11 @@ mod tests {
         assert_eq!(required_capability("prs.list"), Capability::Read);
         assert_eq!(required_capability("prs.create"), Capability::Write);
         assert_eq!(required_capability("users.list"), Capability::Admin);
+        // The account writes are admin-only too: a rotation mints a live
+        // credential and the delete cascades, so neither is a write-tier
+        // method an operator could reach.
+        assert_eq!(required_capability("users.create"), Capability::Admin);
+        assert_eq!(required_capability("users.delete"), Capability::Admin);
         // The browse/diff group is part of the read surface: a reader may
         // browse and diff, which is the whole point of the console's read side.
         for method in [
@@ -7259,6 +7472,8 @@ mod tests {
             "snapshots.list",
             "workspaces.list",
             "users.list",
+            "users.create",
+            "users.delete",
             "runs.list",
             "mirror.jobs.list",
             "github.config",
@@ -12567,10 +12782,301 @@ mod tests {
         );
     }
 
-    /// The user writes are REST-only, and append their events there: a NEW
+    // --- users: account administration over RPC (slice 7a) ---
+
+    /// A NEW account answers `created: true` with a token that RESOLVES to
+    /// that identity (only its hash is stored) and exactly ONE
+    /// `user.created` event, attributed to the connection; the same name
+    /// again is a rotation: `created: false`, a NEW token (the old one stops
+    /// resolving), the given role applied, `created_us` preserved and NO
+    /// further event.
+    #[tokio::test]
+    async fn users_create_mints_a_token_that_resolves_and_appends_one_event() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "users.create",
+                json!({ "name": "dana", "role": "operator" }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("error").is_none(), "{body}");
+        let result = &body["result"];
+        assert_eq!(result["created"], true, "{result}");
+        // The public projection, exactly: name, role, creation time -- and
+        // no fourth field (the token hash never leaves the registry).
+        assert_eq!(
+            result["user"],
+            json!({ "name": "dana", "role": "operator", "created_us": result["user"]["created_us"] }),
+            "{result}"
+        );
+        assert!(result["user"]["created_us"].as_u64().unwrap() > 0);
+        assert_eq!(result["note"], user_registry::TOKEN_NOTE);
+        // The token is asserted on its SHAPE and what it resolves to, never
+        // on its value: it is a live credential, test-only or not.
+        let token = result["token"]
+            .as_str()
+            .expect("the token rides the answer");
+        assert_eq!(token.len(), 64, "32 random bytes as hex");
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+        let identity = state
+            .user_registry
+            .resolve(token)
+            .await
+            .expect("the minted token resolves");
+        assert_eq!(
+            (identity.name.as_str(), identity.role.as_str()),
+            ("dana", "operator")
+        );
+        let stored = state.user_registry.get("dana").await.unwrap().unwrap();
+        assert_eq!(
+            stored.token_sha256,
+            user_registry::hash_token(token),
+            "only the hash is stored"
+        );
+        assert_eq!(
+            triples(&activity_log(&app, TOKEN).await),
+            [(
+                "user.created".to_string(),
+                "bootstrap".to_string(),
+                "user:dana".to_string()
+            )],
+            "one event, attributed to the connection identity"
+        );
+
+        // The same name again: a rotation, not a create.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("users.create", json!({ "name": "dana", "role": "admin" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rotated_result = &body["result"];
+        assert_eq!(rotated_result["created"], false, "{rotated_result}");
+        assert_eq!(rotated_result["user"]["role"], "admin");
+        // created_us means "when this user was first registered": the
+        // rotation preserves it, to the microsecond.
+        assert_eq!(
+            rotated_result["user"]["created_us"].as_u64(),
+            Some(stored.created_us as u64)
+        );
+        let rotated = rotated_result["token"].as_str().expect("a new token");
+        assert_ne!(rotated, token);
+        assert!(
+            state.user_registry.resolve(token).await.is_none(),
+            "the old token is dead"
+        );
+        let identity = state.user_registry.resolve(rotated).await.unwrap();
+        assert_eq!(
+            (identity.name.as_str(), identity.role.as_str()),
+            ("dana", "admin")
+        );
+        assert_eq!(
+            activity_log(&app, TOKEN).await.len(),
+            1,
+            "a rotation appends nothing"
+        );
+    }
+
+    /// A bad name, a bad role, the reserved `bootstrap` name and a missing
+    /// role are each INVALID_PARAMS naming the reason, and each writes
+    /// nothing: no row, no event.
+    #[tokio::test]
+    async fn users_create_refuses_a_bad_name_a_bad_role_and_the_bootstrap_name() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        for (params, named) in [
+            (
+                json!({ "name": "Dana", "role": "reader" }),
+                "user name must match",
+            ),
+            (
+                json!({ "name": "has space", "role": "reader" }),
+                "user name must match",
+            ),
+            (
+                json!({ "name": "dana", "role": "superuser" }),
+                "role must be one of",
+            ),
+            (
+                json!({ "name": "bootstrap", "role": "reader" }),
+                "bootstrap",
+            ),
+            // No reader default on this lane: a rotation re-applies the role.
+            (json!({ "name": "dana" }), "role"),
+        ] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call("users.create", params.clone()),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{params}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{params}"
+            );
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains(named), "{params}: {message}");
+        }
+        for name in ["Dana", "has space", "dana", "bootstrap"] {
+            assert!(
+                state.user_registry.get(name).await.unwrap().is_none(),
+                "{name} was written"
+            );
+        }
+        assert!(
+            activity_log(&app, TOKEN).await.is_empty(),
+            "a refused create appends nothing"
+        );
+    }
+
+    /// `users.delete` answers the four cascade counts the REST route's bare
+    /// 204 drops, leaves no dangling name, kills the token, and appends
+    /// `user.deleted` attributed to the DELETER's connection; an unknown
+    /// name is the typed 404 -- `bootstrap` included, since it is never a
+    /// row -- and a refused delete appends nothing.
+    #[tokio::test]
+    async fn users_delete_reports_the_cascade_and_appends_its_event() {
+        let (_tmp, app, _reader, operator, state) = fixture_with_operator().await;
+        let first = seed_reviewable_pr(&state).await;
+        let second = seed_reviewable_pr(&state).await;
+        for (method, params) in [
+            (
+                "prs.assignee.set",
+                json!({ "number": first, "assignee": "op" }),
+            ),
+            (
+                "prs.reviewers.set",
+                json!({ "number": second, "reviewers": ["op"] }),
+            ),
+        ] {
+            let (status, body) = post(&app, RPC_PATH, call(method, params), Some(&operator)).await;
+            assert_eq!(status, StatusCode::OK, "{method}: {body}");
+        }
+        // A second admin is the deleter, so the event's actor is a
+        // connection identity the registry knows rather than the bootstrap.
+        let admin = state
+            .user_registry
+            .mint("root", "admin", None)
+            .await
+            .unwrap()
+            .raw_token;
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("users.delete", json!({ "name": "op" })),
+            Some(&admin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["result"],
+            json!({
+                "deleted": true,
+                "cleared": { "assignee": 1, "reviewers": 1, "verdicts": 0, "comments": 0 },
+            }),
+            "{body}"
+        );
+        assert!(state.user_registry.get("op").await.unwrap().is_none());
+        assert!(
+            state.user_registry.resolve(&operator).await.is_none(),
+            "the deleted token is dead"
+        );
+        for number in [first, second] {
+            let record = body_get(&app, "prs.get", json!({ "number": number })).await;
+            assert_eq!(record["result"]["assignee"], JsonValue::Null, "{record}");
+            assert_eq!(record["result"]["reviewers"], json!([]), "{record}");
+        }
+        // The two people writes above logged their own events; the delete's
+        // is the newest, attributed to the admin who made the call.
+        let log = activity_log(&app, TOKEN).await;
+        assert_eq!(log.len(), 3, "{log:?}");
+        assert_eq!(
+            triples(&log).pop(),
+            Some((
+                "user.deleted".to_string(),
+                "root".to_string(),
+                "user:op".to_string()
+            ))
+        );
+
+        // Unknown names are the typed 404; the bootstrap identity is not a
+        // row, so deleting it is the same 404 as today.
+        for name in ["op", "bootstrap", "nobody"] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call("users.delete", json!({ "name": name })),
+                Some(&admin),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{name}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{name}: {body}"
+            );
+            assert_eq!(body["error"]["data"]["http_status"], 404, "{name}: {body}");
+            assert!(
+                body["error"]["message"].as_str().unwrap().contains(name),
+                "{name}: {body}"
+            );
+        }
+        assert_eq!(
+            activity_log(&app, TOKEN).await.len(),
+            3,
+            "a refused delete appends nothing"
+        );
+    }
+
+    /// Both account writes are Admin: a reader AND an operator are refused
+    /// by the guard with the auth error before any handler runs, and nothing
+    /// is written -- no row, no event, no delete.
+    #[tokio::test]
+    async fn users_admin_writes_refuse_a_reader_and_an_operator() {
+        let (_tmp, app, reader, operator, state) = fixture_with_operator().await;
+        for token in [&reader, &operator] {
+            for (method, params) in [
+                ("users.create", json!({ "name": "dana", "role": "reader" })),
+                ("users.delete", json!({ "name": "op" })),
+            ] {
+                let (status, body) = post(&app, RPC_PATH, call(method, params), Some(token)).await;
+                assert_eq!(status, StatusCode::OK, "{method}: {body}");
+                assert_eq!(
+                    body["error"]["code"],
+                    error_codes::AUTH_ERROR,
+                    "{method}: {body}"
+                );
+                assert!(body.get("result").is_none(), "{method}: {body}");
+            }
+        }
+        assert!(
+            state.user_registry.get("dana").await.unwrap().is_none(),
+            "no row was minted"
+        );
+        assert!(
+            state.user_registry.get("op").await.unwrap().is_some(),
+            "the operator survives"
+        );
+        assert!(state.user_registry.resolve(&operator).await.is_some());
+        assert!(
+            activity_log(&app, TOKEN).await.is_empty(),
+            "a refused write appends nothing"
+        );
+    }
+
+    /// The REST lane keeps its own behaviour beside the RPC twins: a NEW
     /// account is `user.created`, a token rotation of an existing name is
     /// not, and the delete appends `user.deleted` -- all attributed to the
-    /// admin the middleware resolved.
+    /// admin the middleware resolved, with no change to the route.
     #[tokio::test]
     async fn user_writes_append_their_events_through_the_rest_lane() {
         let (_tmp, app, _reader, _state) = fixture().await;

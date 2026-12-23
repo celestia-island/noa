@@ -58,6 +58,8 @@ describe("rpc gateway adapter", () => {
     await rpc.listSnapshots();
     await rpc.listWorkspaces();
     await rpc.listUsers();
+    await rpc.createUser({ name: "dana", role: "reader" });
+    await rpc.deleteUser("dana");
     await rpc.listRuns("demo");
     await rpc.listMirrorJobs();
     await rpc.getGithubConfig();
@@ -124,6 +126,10 @@ describe("rpc gateway adapter", () => {
       { method: "snapshots.list", params: {} },
       { method: "workspaces.list", params: {} },
       { method: "users.list", params: {} },
+      // Both members always ride the account writes: a rotation re-applies
+      // the role, so the gateway never prunes it.
+      { method: "users.create", params: { name: "dana", role: "reader" } },
+      { method: "users.delete", params: { name: "dana" } },
       { method: "runs.list", params: { repo: "demo" } },
       { method: "mirror.jobs.list", params: {} },
       { method: "github.config", params: {} },
@@ -207,6 +213,28 @@ describe("rpc gateway adapter", () => {
   it("unwraps the server's { users } envelope", async () => {
     hub.respond = canned({ "users.list": { users: [USER] } });
     await expect(createRpcGateway("http://noa.test").listUsers()).resolves.toEqual([USER]);
+  });
+
+  it("passes the account writes through verbatim: the one-time token and the cascade counts", async () => {
+    // A fixture token, never a real one: the pin is the SHAPE (the raw
+    // token rides the answer once, with `created` saying new row or
+    // rotation), not its value.
+    const minted = { user: { ...USER, name: "dana" }, token: "f".repeat(64), created: true, note: "store it now" };
+    const rotated = { ...minted, token: "e".repeat(64), created: false, user: { ...minted.user, role: "admin" } };
+    const removed = { deleted: true, cleared: { assignee: 1, reviewers: 2, verdicts: 0, comments: 3 } };
+    hub.respond = canned({ "users.create": minted, "users.delete": removed }, null);
+    const rpc = createRpcGateway("http://noa.test");
+    await expect(rpc.createUser({ name: "dana", role: "reader" })).resolves.toEqual(minted);
+    // The same name with another role is a rotation: the answer says so.
+    hub.respond = canned({ "users.create": rotated }, null);
+    await expect(rpc.createUser({ name: "dana", role: "admin" })).resolves.toEqual(rotated);
+    hub.respond = canned({ "users.delete": removed }, null);
+    await expect(rpc.deleteUser("dana")).resolves.toEqual(removed);
+    expect(hub.calls("users.create").map((call) => call.params)).toEqual([
+      { name: "dana", role: "reader" },
+      { name: "dana", role: "admin" },
+    ]);
+    expect(hub.calls("users.delete").map((call) => call.params)).toEqual([{ name: "dana" }]);
   });
 
   it("unwraps the review envelopes and passes a verdict and a summary through verbatim", async () => {

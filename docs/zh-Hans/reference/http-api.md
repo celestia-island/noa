@@ -92,7 +92,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 服务面（`plana` 的 JSON-RPC 2.0 方言；本车道跑 **dual** 线模式：老形状与 `kind` 帧都收，
 对声明了 `kind` 的对端才发 `kind` 帧；`PLANA_RPC_WIRE_MODE` 可改为 `legacy`/`strict`，但配错的
 值会让服务**拒绝启动**而不是回落默认）。`op` 延迟通道与事件总线**尚未**挂载——方法表里
-没有会延迟的调用）。方法表里有十六个方法回放 REST 的业务实现——两辆车，一套逻辑（按方法而非位置区分：
+没有会延迟的调用）。方法表里有十八个方法回放 REST 的业务实现——两辆车，一套逻辑（按方法而非位置区分：
 见下表「对应 REST」列）；另有仓库引用的两个
 只读派生（`repos.refs.list` / `repos.commits`，无 REST 对等端点）与七个只读的浏览/比较端点
 （其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余五个没有）直接读存储，见下文解析规则；
@@ -100,7 +100,8 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 再后面六个是标签（目录、PR 归属与列表批量读），同样只在 RPC 车道；
 接着六个是里程碑（目录、PR 的唯一里程碑与列表批量读）与四个人员方法（经办人与评审者），也只在 RPC 车道；
 最后八个是 issue 追踪（issue 列表/详情、创建/更新、关闭/重开、评论与标签），同样只在 RPC 车道；
-收尾的两个是一次搜遍全部可读语料的 `search.query` 与读服务端活动日志的 `activity.events`。
+收尾的是一次搜遍全部可读语料的 `search.query`、读服务端活动日志的 `activity.events`，以及账号管理的两个 **admin** 写方法
+（`users.create` / `users.delete`，回放 REST 用户路由背后的同一次注册表写入，让管理员不必为了页面缺的那一个写操作去走 REST 车道）。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
 （浏览器 WebSocket 唯一可用的承载）。bootstrap token 与用户 token 走同一条判定（常量时间），
@@ -131,6 +132,8 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `github.config` | `GET /api/v1/github/config` | read |
 | `github.installations` | `GET /api/v1/github/installations` | read |
 | `users.list` | `GET /api/v1/users` | **admin** |
+| `users.create` | `POST /api/v1/users` | **admin** |
+| `users.delete` | `DELETE /api/v1/users/{name}` | **admin** |
 | `me` | —（连接身份） | read |
 | `snapshots.get` | — | read |
 | `tree.list` | `GET /api/v1/tree/{hash}`（形状不同） | read |
@@ -171,8 +174,9 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `search.query` | — | read |
 | `activity.events` | — | read |
 
-参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那十六个方法的结果就是对应 REST 响应的 JSON 体
-（例如 `repos.list` 返回 `{"repos": [...]}`）；其余四十一个方法（仓库引用两个、浏览/比较七个、评审六个、标签六个、里程碑六个、人员四个、issue 八个、搜索一个、活动日志一个）的形状见下。
+参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那十八个方法里，十六个的结果就是对应 REST 响应的 JSON 体
+（例如 `repos.list` 返回 `{"repos": [...]}`），两个账号写方法（`users.create` / `users.delete`）回放同一次注册表写入、但带着 REST 答案装不下的字段，形状见下；
+其余四十一个方法（仓库引用两个、浏览/比较七个、评审六个、标签六个、里程碑六个、人员四个、issue 八个、搜索一个、活动日志一个）的形状见下。
 
 浏览/比较七个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`、`diff.file`
 在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
@@ -347,10 +351,19 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   缺省或空串 = 不过滤；过滤发生在存储层、分页之前，所以 `limit` / `offset` 作用于过滤后的集合，并与 `state` / `milestone` 等彼此组合。
 - `prs.create` 多两个可选成员 `assignee` 与 `reviewers`，规则与上面完全相同（注册表检查与创建在**同一个写事务**里）：注册表里没有、创建者自列评审者、
   或超过 10 个评审者 → 400（RPC 侧 `-32602` 带 `data.http_status = 400`，消息点名），不创建任何东西。
-- **删除用户会级联**：`DELETE /api/v1/users/{name}`（仅 REST，admin）在删掉注册表行的**同一个写事务**里，把每一条把 TA 记为 `assignee` 的 PR 清掉该字段、
+- **删除用户会级联**：`DELETE /api/v1/users/{name}`（admin；RPC 车道为下面的 `users.delete`）在删掉注册表行的**同一个写事务**里，把每一条把 TA 记为 `assignee` 的 PR 清掉该字段、
   每一份 `reviewers` 名单去掉 TA，并且**删掉 TA 投下的全部评审裁决与评论**（`pr_reviews` / `pr_comments` 行）——全部与注册表删除在**同一个写事务**里提交（要么都成要么都不成），
   所以已删除评审者的批准不再计数、请求修改不再否决，RPC 这边也不再读到悬空的名字；清掉的是字段本身而不是隐藏——同名用户重建后，任何 PR 都不会重新指回 TA。
   四个计数（作为经办人 / 作为评审者清掉多少条、删掉多少条裁决与评论）是注册表这次删除的返回值；REST 仍是裸 204（204 不带响应体）。
+- `users.create { name, role }`（**admin**）：给**新**账户签发 token，返回 `{ user: UserRecord, token, created: true, note }`——`user` 是公开投影
+  `{ name, role, created_us }`（从不带 token 哈希）；`token` 是原始 token，**只在这一个答案里出现一次**：注册表只存它的 sha256，之后任何车道都读不回来
+  （`note` 就是 REST 路由那句「现在就存好，之后无法取回」的提醒）。**同一个名字再调一次 = 轮换**：签发新 token 并**重新应用给出的 `role`**（`created_us` 保留，`created: false`），
+  旧 token 立即失效——所以轮换也顺带改角色，没有单独的「改角色」方法。正因为注册表每次都会覆盖角色，这里的 `role` 是**必填**成员
+  （REST 路由缺省为 reader；在本车道缺省会在轮换时悄悄降权）。名字或角色不合法、以及保留名 `bootstrap`（引导身份从不是注册表行）→ `-32602` 点名，什么都不写。
+- `users.delete { name }`（**admin**）：回放上面那次级联删除，返回 `{ deleted: true, cleared: { assignee, reviewers, verdicts, comments } }`——REST 的裸 204 丢掉的四个计数在这里；
+  未知名字（以及 `bootstrap`，它不是行）→ 404（`-32602` 带 `data.http_status = 404`）。
+  两个方法都**仅限 admin**：reader 与 operator 一律被守卫以 `-32005` 拒绝，进不到处理器。事件由**注册表**在它自己的写事务里追加、`actor` 为连接身份，本车道从不重复写：
+  新行追加一条 `user.created`，轮换不追加，删除追加一条 `user.deleted`。`github.token` 仍**刻意不暴露**（它会签发活的 GitHub 凭据，影响半径留在 HTTP 车道）。
 issue 八个同样只在 RPC 车道，直接读写 issue 存储（三张 redb 表：`issues` 以自增的 `number` 为键；
 `issue_comments` 键 `(issue, seq)`；`issue_labels` 键 `(issue, name)`、值为空）。`IssueRecord = { number, project, title, body, author, state, created_us, updated_us }`，
 `state` ∈ `open|closed`；`author` 恒为**连接身份**的名字（`me` 的来源），从不是 token。
