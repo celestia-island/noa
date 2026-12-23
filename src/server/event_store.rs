@@ -48,7 +48,7 @@
 //! | `label.created` / `label.deleted` | `LabelStore::create` / `delete` | same transaction |
 //! | `milestone.created` / `updated` / `deleted` | `MilestoneStore::create` / `update` / `delete` | same transaction |
 //! | `assignee.set` / `reviewers.set` | `pr_people::set_assignee` / `set_reviewers` | same transaction |
-//! | `user.created` / `user.deleted` | `UserRegistry::create` / `delete` (REST only) | same transaction |
+//! | `user.created` / `user.deleted` | `UserRegistry::create` / `delete` (REST routes and the RPC `users.create` / `users.delete` twins) | same transaction |
 //!
 //! There is exactly ONE `comment.created`: a merge-request comment and an
 //! issue comment are told apart by the subject (`merge_request:<repo>:<n>`
