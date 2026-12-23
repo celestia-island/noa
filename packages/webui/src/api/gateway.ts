@@ -102,6 +102,8 @@ import type {
   RunsListParams,
   SearchQueryParams,
   SearchResult,
+  SnapshotExportParams,
+  SnapshotExportResult,
   SnapshotGetParams,
   TreeListParams,
   TreeListResult,
@@ -298,6 +300,14 @@ export interface NoaGateway {
   /** One snapshot record by id (`snapshots.get`) -- the typed lookup the
    *  browse tree needs to resolve a snapshot's tree hash. */
   getSnapshot(params: SnapshotGetParams): Promise<SnapshotRecord>;
+  /** Export one snapshot into a mirror scratch as a git commit
+   *  (`snapshots.export`, write): the server serializes the snapshot into
+   *  `<repo>.git` on `refs/heads/noa/<workspace>` and answers the commit sha
+   *  and that ref. `repo` is a mirror job NAME -- the scratch directory is
+   *  the only check, no catalog row is required; an unknown scratch or
+   *  snapshot is the typed 404 carrying the server's own message. The
+   *  snapshot record itself does not change, so the page re-reads nothing. */
+  exportSnapshot(repo: string, id: string): Promise<SnapshotExportResult>;
   /** One name-sorted directory level of a tree (`tree.list`), optionally
    *  after walking a path; every segment must resolve to a tree entry. */
   listTree(params: TreeListParams): Promise<TreeListResult>;
@@ -954,6 +964,10 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
     activityEvents: (params = {}) =>
       invoke<ActivityEventsResult>("activity.events", prune(params satisfies ActivityEventsParams)),
     getSnapshot: (params) => invoke<SnapshotRecord>("snapshots.get", params satisfies SnapshotGetParams),
+    // Both members always ride whole: `repo` names the mirror scratch the
+    // export writes into and `id` the snapshot to serialize.
+    exportSnapshot: (repo, id) =>
+      invoke<SnapshotExportResult>("snapshots.export", { repo, id } satisfies SnapshotExportParams),
     // An absent or empty path lists the root: the server reads a missing
     // member as None, and prune keeps "" out of the request instead.
     listTree: (params) =>

@@ -347,6 +347,15 @@ const messages: Record<string, string> = {
   "noa::snapshots.kind.file": "Fichier",
 
   "noa::snapshots.kind.gitlink": "sous-module",
+  "noa::snapshots.export.title": "Exporter vers le clone miroir",
+  "noa::snapshots.export.repo": "Tâche miroir",
+  "noa::snapshots.export.repoHelp": "La tâche miroir dont le clone de travail reçoit le commit. Préremplie quand cet espace de travail appartient à une tâche miroir.",
+  "noa::snapshots.export.button": "Exporter l’instantané",
+  "noa::snapshots.export.busy": "Exportation…",
+  "noa::snapshots.export.success": "Commit {commit} exporté vers {ref}",
+  "noa::snapshots.export.ref": "Référence",
+  "noa::snapshots.export.commit": "Commit",
+  "noa::snapshots.export.error": "Le serveur a refusé l’export de l’instantané.",
 
   // ── users / access ───────────────────────────────────────────────
   "noa::users.title": "Utilisateurs",

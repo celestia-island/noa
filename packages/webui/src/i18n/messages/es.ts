@@ -347,6 +347,15 @@ const messages: Record<string, string> = {
   "noa::snapshots.kind.file": "Archivo",
 
   "noa::snapshots.kind.gitlink": "submódulo",
+  "noa::snapshots.export.title": "Exportar al clon espejo",
+  "noa::snapshots.export.repo": "Tarea espejo",
+  "noa::snapshots.export.repoHelp": "La tarea espejo cuyo clon de trabajo recibe el commit. Se rellena automáticamente cuando este espacio de trabajo pertenece a una tarea espejo.",
+  "noa::snapshots.export.button": "Exportar instantánea",
+  "noa::snapshots.export.busy": "Exportando…",
+  "noa::snapshots.export.success": "Se exportó el commit {commit} a {ref}",
+  "noa::snapshots.export.ref": "Referencia",
+  "noa::snapshots.export.commit": "Commit",
+  "noa::snapshots.export.error": "El servidor rechazó la exportación de la instantánea.",
 
   // ── users / access ───────────────────────────────────────────────
   "noa::users.title": "Usuarios",

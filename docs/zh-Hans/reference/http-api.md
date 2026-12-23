@@ -92,7 +92,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 服务面（`plana` 的 JSON-RPC 2.0 方言；本车道跑 **dual** 线模式：老形状与 `kind` 帧都收，
 对声明了 `kind` 的对端才发 `kind` 帧；`PLANA_RPC_WIRE_MODE` 可改为 `legacy`/`strict`，但配错的
 值会让服务**拒绝启动**而不是回落默认）。`op` 延迟通道与事件总线**尚未**挂载——方法表里
-没有会延迟的调用）。方法表里有二十三个方法回放 REST 的业务实现——两辆车，一套逻辑（按方法而非位置区分：
+没有会延迟的调用）。方法表里有二十四个方法回放 REST 的业务实现——两辆车，一套逻辑（按方法而非位置区分：
 见下表「对应 REST」列）；另有仓库引用的两个
 只读派生（`repos.refs.list` / `repos.commits`，无 REST 对等端点）与七个只读的浏览/比较端点
 （其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余五个没有）直接读存储，见下文解析规则；
@@ -105,7 +105,8 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 以及镜像任务管理的三个方法（`mirror.jobs.upsert`（write）、`mirror.jobs.delete`（**admin**）、`mirror.run`（write）——回放 REST 镜像路由的同一实现，
 让 Mirror 页的创建、编辑、删除与手动运行不必走 REST 车道），
 以及仓库目录的 **admin** 删除 `repos.delete`（回放 `DELETE /api/v1/repos/{name}` 的同一次守卫删除，让 Projects 页不必走 REST 车道），
-以及备份导出的 **admin** 方法 `admin.export`（回放 `POST /api/v1/admin/export` 的同一次实时导出，让 Settings 页不必走 REST 车道）。
+以及备份导出的 **admin** 方法 `admin.export`（回放 `POST /api/v1/admin/export` 的同一次实时导出，让 Settings 页不必走 REST 车道），
+以及把快照序列化进镜像暂存克隆的 `snapshots.export`（write：回放 `POST /api/v1/repos/{name}/snapshots/{id}/export` 的同一次导出，让快照详情页不必走 REST 车道），
 以及解析正文交叉引用的 `refs.resolve`（read：合并请求与 issue 的编号空间彼此独立，服务端解析、控制台只链接解析得出的引用，见下）。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
@@ -138,6 +139,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `mirror.jobs.upsert` | `POST /api/v1/mirror/jobs` | write |
 | `mirror.jobs.delete` | `DELETE /api/v1/mirror/jobs/{name}` | **admin** |
 | `mirror.run` | `POST /api/v1/mirror/run` | write |
+| `snapshots.export` | `POST /api/v1/repos/{name}/snapshots/{id}/export` | write |
 | `github.config` | `GET /api/v1/github/config` | read |
 | `github.installations` | `GET /api/v1/github/installations` | read |
 | `users.list` | `GET /api/v1/users` | **admin** |
@@ -186,7 +188,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `admin.export` | `POST /api/v1/admin/export` | **admin** |
 | `refs.resolve` | — | read |
 
-参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那二十三个方法里，十八个的结果就是对应 REST 响应的 JSON 体
+参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那二十四个方法里，十九个的结果就是对应 REST 响应的 JSON 体
 （例如 `repos.list` 返回 `{"repos": [...]}`、`mirror.jobs.upsert` 返回保存后的 `MirrorJob`、`mirror.run` 返回 `{"started": true}`），
 两个账号写方法（`users.create` / `users.delete`）回放同一次注册表写入、但带着 REST 答案装不下的字段，
 `mirror.jobs.delete` 回放同一次删除、并在 REST 裸 204 之外带回 `repo_kept`，
@@ -450,7 +452,7 @@ issue 的 `title` + `body` + `project` + `author` + `#number`；标签的 `name`
 `activity.events { limit?, before?, kinds?, actor? }`（read）是控制台活动页的**一次调用**：读服务端的活动日志——一张只追加的 `events` 表
 （键 `(day, seq)`：`day` 为 Unix 天、`seq` 为当天单调递增的序号，所以键按时间排序，保留策略可整天删除）。
 控制台不再在浏览器里对 `repos.list` + `prs.list` + `snapshots.list` + 十个 `runs.list` 扇出再合并。
-每个**被挂钩的**写方法都恰好追加一条事件，`actor` 是处理程序已握有的身份名（RPC 车道为连接身份，REST 车道为中间件解析的身份；没有身份时记 `system`）。**尚未挂钩**（记作残余）：`prs.labels.set`、`issues.labels.set`、`prs.milestone.set`、`repos.register`、`repos.delete`、`mirror.jobs.upsert`、`mirror.jobs.delete`、`mirror.run`。**账号事件**（`user.created` / `user.deleted`）只对能读 `users.list` 的角色（admin）可见：对其他人，存储扫描**在计数分页与探针之前**就跳过这些行——它们不占页位、不参与 `next` 的计算，指针指向被隐藏行时按**未知游标**拒绝（`-32602`），所以非 admin 请求 `kinds: ["user.created"]` 得到空页且 `next: null`，也无法借此推断隐藏行的存在或数量。（仍在文档内的残余：可见的 id 形如 `<day>:<seq>`，号码的空档本身能说明某天有事件被隐去。）
+每个**被挂钩的**写方法都恰好追加一条事件，`actor` 是处理程序已握有的身份名（RPC 车道为连接身份，REST 车道为中间件解析的身份；没有身份时记 `system`）。**尚未挂钩**（记作残余）：`prs.labels.set`、`issues.labels.set`、`prs.milestone.set`、`repos.register`、`repos.delete`、`mirror.jobs.upsert`、`mirror.jobs.delete`、`mirror.run`、`snapshots.export`（只写用户的镜像暂存克隆，不改任何存储表）。**账号事件**（`user.created` / `user.deleted`）只对能读 `users.list` 的角色（admin）可见：对其他人，存储扫描**在计数分页与探针之前**就跳过这些行——它们不占页位、不参与 `next` 的计算，指针指向被隐藏行时按**未知游标**拒绝（`-32602`），所以非 admin 请求 `kinds: ["user.created"]` 得到空页且 `next: null`，也无法借此推断隐藏行的存在或数量。（仍在文档内的残余：可见的 id 形如 `<day>:<seq>`，号码的空档本身能说明某天有事件被隐去。）
 事件的 `kind` 是稳定字符串：`merge_request.created` / `.updated` / `.closed` / `.merged`、`review.submitted`、`comment.created`
 （**只有一种**，由 `subject` 区分是合并请求的评论还是 issue 的评论）、`issue.created` / `.updated` / `.closed` / `.reopened`、
 `label.created` / `.deleted`、`milestone.created` / `.updated` / `.deleted`、`assignee.set`、`reviewers.set`、`user.created` / `.deleted`。
@@ -476,6 +478,7 @@ issue 的 `title` + `body` + `project` + `author` + `#number`；标签的 `name`
 REST 路由的响应体就是这份 manifest 本身（`{ schema, version, files }`，没有 `out`），它是普通 axum 处理器、不受 dispatch 窗口约束；两条车道共用同一次导出实现。
 失败（例如 `out` 不可写、某个 bundle 失败）→ `-32603`，消息是**服务端导出的原始失败原因**（如 `create out dir: ...` / `write manifest: ...`）——admin 排障要的就是这条细节，不是笼统的 `internal server error`；失败的导出可能已在目录里留下部分文件。
 导出不改任何存储表，因此不追加活动事件。
+`snapshots.export { repo, id }`（write；operator 与 admin）是快照详情页的导出动作（切片 7j）：回放 `POST /api/v1/repos/{name}/snapshots/{id}/export` 的同一次导出（两车道共用同一个守卫 `snapshot_export::export_snapshot_guarded`），把 noa 原生快照序列化进镜像暂存克隆 `<repo>.git` 的 `refs/heads/noa/<workspace>`——下一轮回灌据此把提交带回 origin。`repo` 是镜像任务名，**不查仓库目录**：与 REST 路由一致，只检查 `<scratch_dir>/<repo>.git` 是否存在（有暂存目录但没有仓库目录行的名字照样导出）；**两条车道共用同一条名字规则**（`validate_export_repo`）：去首尾空白后必须是一个路径段——空串、含 `/` 或 `\` 或 NUL、含 `:`（Windows 盘符）、以及 `.` / `..` 全部拒绝，且在**任何文件系统查找之前**拒绝（REST 的 `{name}` 是百分号解码后的捕获：`..%2Fpilot`、`%2Ftmp%2Fx` 都会解出分隔符，不拒绝就会逃出暂存目录甚至替换 join 的基路径）→ RPC `-32602`、REST 400（`{ error }`）。`id` 是快照 id。返回 `{ commit, ref }`：`commit` 是新建 git 提交的 SHA-1（40 位十六进制），`ref` 恒为 `refs/heads/noa/<workspace>`（工作区名取自快照记录本身）。暂存目录不存在 → 404 `no mirrored repo '<repo>'`；快照不存在 → 404 `snapshot <id> not found`（两车道消息一致；RPC 侧映射为 `-32602` 并带 `data.http_status = 404`）；**快照存储读故障**（不是「不存在」的那种故障，例如存储损坏）现在两车道都答 500 `snapshot store: …`（此前 REST 把这类故障一并折叠成 404）；序列化或 git 失败 → `-32603`、`data.http_status = 500`，消息就是 REST 500 体里的那条 `{ error }`（保持 REST 的信息量，不是笼统的 `internal server error`）。导出只写暂存克隆的 git 对象与引用，不改任何存储表，因此不追加活动事件。
 `refs.resolve { refs: [{ kind, value }] }`（read）是把正文里的交叉引用变成链接的**服务端一半**（切片 7i）：合并请求与 issue 存在**两个独立的存储、各自自增的编号空间**里，所以裸写的 `#7` 天生有歧义——可能是 issue、合并请求、两者都是或都不存在——控制台**从不猜**：只问服务端，只链接解析得出的结果，解析为空的保持作者写的原文。`refs` 每项为 `{ kind: "number" | "user", value }`：`#N` 与 `!N` 都是 `kind: "number"`（客户端决定问哪种拼写），服务端**同时**查两个存储，答案里 `issue` 与 `merge_request` 各为 `{ number, title }` 或 `null`——所以 `#7` 可能同时解析出两个目标（控制台渲染两个锚点：`#7` 指 issue、紧随的 `!7` 指合并请求，各带自己的标题），`!7` 只认合并请求；`kind: "user"` 是 `@name`，按注册表自己的名称规则**精确、大小写敏感**地匹配（`user_registry::validate_name`，外加引导身份 `bootstrap`——它不是注册表行，却是正文可以提到的身份），拼写不合规则的回答 `user: null` 而不是报错。
 **不泄漏裁决**：用户解析只答 `{ name }`——不带角色、不带 `created_us`、不带任何 token 材料——且本方法是 read，与它装饰的正文同级（`users.list` 仍是 admin）：正文里写了 `@ada`，名字本来就对所有能读该正文的人可见，把它解析成已知身份并不透露新东西。读者能多得到的只是一个精确匹配的存在性探测（某个正文没写过的名字是否存在），每次调用至多 100 个名字、无前缀匹配、无枚举——而这个事实在该账号写过的任何工件上本来就看得见，仅此而已。
 上限与校验：每次调用至多 100 个引用（按**原始输入**计数、去重之前；超了 `-32602` 并给出上限）；`number` 的 `value` 必须是正整数的规范十进制拼写（纯 ASCII 数字、无符号、无前导零；其他形状 `-32602` 并点名该值）；整批先校验再读存储，被拒的调用什么都不读。答案为 `{ refs: [{ kind, value, issue, merge_request, user }] }`——每个输入一条、顺序与输入一致（重复保留），不适用的成员一律为 `null`；空数组答空数组。存储故障是常量内部错误。不写任何东西，因此不追加活动事件。

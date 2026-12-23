@@ -42,6 +42,8 @@ export * from "./mirror_run_result";
 export * from "./user_record";
 export * from "./me_result";
 export * from "./snapshot_get_params";
+export * from "./snapshot_export_params";
+export * from "./snapshot_export_result";
 export * from "./tree_list_params";
 export * from "./tree_list_result";
 export * from "./blob_get_params";

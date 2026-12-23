@@ -347,6 +347,15 @@ const messages: Record<string, string> = {
   "noa::snapshots.kind.file": "Файл",
 
   "noa::snapshots.kind.gitlink": "сабмодуль",
+  "noa::snapshots.export.title": "Экспорт в зеркальный клон",
+  "noa::snapshots.export.repo": "Зеркальная задача",
+  "noa::snapshots.export.repoHelp": "Зеркальная задача, чей рабочий клон получит коммит. Заполняется автоматически, если это рабочее пространство принадлежит зеркальной задаче.",
+  "noa::snapshots.export.button": "Экспортировать снимок",
+  "noa::snapshots.export.busy": "Экспорт…",
+  "noa::snapshots.export.success": "Коммит {commit} экспортирован в {ref}",
+  "noa::snapshots.export.ref": "Ссылка",
+  "noa::snapshots.export.commit": "Коммит",
+  "noa::snapshots.export.error": "Сервер отклонил экспорт снимка.",
 
   // ── users / access ───────────────────────────────────────────────
   "noa::users.title": "Пользователи",

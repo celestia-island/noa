@@ -347,6 +347,15 @@ const messages: Record<string, string> = {
   "noa::snapshots.kind.file": "檔案",
 
   "noa::snapshots.kind.gitlink": "子模組",
+  "noa::snapshots.export.title": "匯出到鏡像暫存複本",
+  "noa::snapshots.export.repo": "鏡像任務",
+  "noa::snapshots.export.repoHelp": "接收該提交的鏡像任務（其暫存複本為 <repo>.git）。工作區屬於某個鏡像任務時會自動預填。",
+  "noa::snapshots.export.button": "匯出快照",
+  "noa::snapshots.export.busy": "正在匯出…",
+  "noa::snapshots.export.success": "已匯出提交 {commit} 到 {ref}",
+  "noa::snapshots.export.ref": "參照",
+  "noa::snapshots.export.commit": "提交",
+  "noa::snapshots.export.error": "伺服器拒絕了這次快照匯出。",
 
   // ── users / access ───────────────────────────────────────────────
   "noa::users.title": "使用者",

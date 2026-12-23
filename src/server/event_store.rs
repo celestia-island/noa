@@ -22,7 +22,9 @@
 //! `issues.labels.set`, `prs.milestone.set`), the repository catalogue writes
 //! (`repos.register` / `repos.delete`, REST twins included) and the
 //! mirror job management writes (`mirror.jobs.upsert` / `mirror.jobs.delete`
-//! / `mirror.run`, REST twins included). The actor is the identity name the
+//! / `mirror.run`, REST twins included) and the snapshot export
+//! (`snapshots.export`, whose REST twin included, writes only the mirror
+//! scratch -- no store table). The actor is the identity name the
 //! handler already has (the connection identity on the RPC lane, the
 //! middleware's identity on REST); [`SYSTEM_ACTOR`] stands in when a write
 //! carries none.
