@@ -385,10 +385,10 @@ issue 的 `title` + `body` + `project` + `author` + `#number`；标签的 `name`
 **用户语料跟随 `users.list` 自己的能力**：方法本身是 read，但只有能调 `users.list` 的身份（admin）会搜账号表；其他身份得到空的 `users` 数组
 且 `users_searchable: false`——不是拒绝，其余六个语料照常应答。用户命中是存储行的公开投影 `{ name, role }`，token 哈希从不离开注册表。
 返回 `{ query, projects: RepoEntry[], merge_requests: PrRecord[], issues: IssueRecord[], labels: LabelRecord[], milestones: MilestoneRecord[], runs: RunRecord[], users: UserHit[], users_searchable: bool }`。
-`activity.events { limit?, before? }`（read）是控制台活动页的**一次调用**：读服务端的活动日志——一张只追加的 `events` 表
+`activity.events { limit?, before?, kinds?, actor? }`（read）是控制台活动页的**一次调用**：读服务端的活动日志——一张只追加的 `events` 表
 （键 `(day, seq)`：`day` 为 Unix 天、`seq` 为当天单调递增的序号，所以键按时间排序，保留策略可整天删除）。
 控制台不再在浏览器里对 `repos.list` + `prs.list` + `snapshots.list` + 十个 `runs.list` 扇出再合并。
-每个**被挂钩的**写方法都恰好追加一条事件，`actor` 是处理程序已握有的身份名（RPC 车道为连接身份，REST 车道为中间件解析的身份；没有身份时记 `system`）。**尚未挂钩**（记作残余）：`prs.labels.set`、`issues.labels.set`、`prs.milestone.set`、`repos.register`。**账号事件**（`user.created` / `user.deleted`）只对能读 `users.list` 的角色（admin）可见：其他角色的活动页会静默过滤掉它们（游标照常前进）。
+每个**被挂钩的**写方法都恰好追加一条事件，`actor` 是处理程序已握有的身份名（RPC 车道为连接身份，REST 车道为中间件解析的身份；没有身份时记 `system`）。**尚未挂钩**（记作残余）：`prs.labels.set`、`issues.labels.set`、`prs.milestone.set`、`repos.register`。**账号事件**（`user.created` / `user.deleted`）只对能读 `users.list` 的角色（admin）可见：其他角色的活动页会静默过滤掉它们（游标照常前进）；这道门槛在**存储读取之后**生效，非 admin 请求 `kinds: ["user.created"]` 得到空页 + 存储给出的 `next`。
 事件的 `kind` 是稳定字符串：`merge_request.created` / `.closed` / `.merged`、`review.submitted`、`comment.created`
 （**只有一种**，由 `subject` 区分是合并请求的评论还是 issue 的评论）、`issue.created` / `.updated` / `.closed` / `.reopened`、
 `label.created` / `.deleted`、`milestone.created` / `.updated` / `.deleted`、`assignee.set`、`reviewers.set`、`user.created` / `.deleted`。
@@ -399,7 +399,9 @@ issue 的 `title` + `body` + `project` + `author` + `#number`；标签的 `name`
 没有改变任何东西的写（重复关闭、同值更新、同一位经办人、已有用户的 token 轮换）不追加事件。
 `limit` 缺省 60、上限 200（0 或超过 200 → `-32602`）；`before` 是上一页 `next` 给出的游标 id，只返回**严格更早**的事件；
 格式不对或指向不存在的行（例如已被保留清理删掉）→ `-32602`。
-返回 `{ events: EventRecord[], next: string | null }`：`next` 是更早一页的起点，没有更早的行时为 `null`——不会出现空的尾页。
+`kinds` 可选地按**精确 kind 拼写**过滤（去重；缺省或空数组 = 全部；未知拼写 → `-32602` 点名该拼写并列出全部已知 kind），`actor` 可选地按**精确身份名**过滤（去首尾空白；空串 = 全部；上限 64 字符，超长 → `-32602`）。
+两个成员彼此之间、以及与 `before` / `limit` 之间都是 **AND** 组合，且**过滤发生在分页之前**：由匹配的行填满一页，扫描会读并解码被跳过的行。
+返回 `{ events: EventRecord[], next: string | null }`：`next` 是**本次返回的最后一行**的 id，只有扫描到表头都没有更早的匹配行时才为 `null`（多读一条匹配行来判断）——不会出现空的尾页。
 **保留策略目前是手动的**：`EventStore::prune_before(day)` 暴露在存储上并有测试，但没有定时器调用它。
 `#[derive(TS)]` 在 `cargo test` 时导出到 `packages/webui/src/bindings/`（每类型一个文件），
 测试还会核对 bindings 目录里的文件与 `#[ts(export_to)]` 声明**完全一致**（无缺、无孤儿）。

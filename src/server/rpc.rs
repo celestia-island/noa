@@ -253,32 +253,42 @@
 //! ([UserHit]); the token hash never leaves the registry.
 //!
 //! One further read row is the console's Activity page (slice 6a):
-//! `activity.events { limit?, before? }` answers the server-side activity
-//! log -- one append-only table every hooked write appends to, so the page
-//! no longer fans out over `repos.list` + `prs.list` + `snapshots.list` +
-//! ten `runs.list` calls and merges in the browser. The kinds are stable
-//! strings (`merge_request.created` / `.closed` / `.merged`,
-//! `review.submitted`, `comment.created` -- ONE kind, the subject says
-//! whether it is a request's or an issue's -- `issue.created` / `.updated`
-//! / `.closed` / `.reopened`, `label.created` / `.deleted`,
-//! `milestone.created` / `.updated` / `.deleted`, `assignee.set`,
-//! `reviewers.set`, `user.created` / `.deleted`); each record is `{ id,
-//! kind, actor, subject, title, created_us }` with the actor the identity
-//! the write was attributed to. The event rides the mutation's OWN write
-//! transaction wherever the store makes that natural (every HOOKED store
-//! write above except `merge_pr` / `close_pr`, which record right after
-//! their last write and only log a failure -- never fail the user's action
-//! over an activity row). A write that changes nothing appends nothing.
-//! NOT hooked yet (residuals): `prs.labels.set`, `issues.labels.set`,
-//! `prs.milestone.set`, `repos.register`. Account events (`user.created` /
-//! `user.deleted`) are visible only to a role that may read `users.list`
-//! (admin): a reader's page silently drops them.
+//! `activity.events { limit?, before?, kinds?, actor? }` answers the
+//! server-side activity log -- one append-only table every hooked write
+//! appends to, so the page no longer fans out over `repos.list` +
+//! `prs.list` + `snapshots.list` + ten `runs.list` calls and merges in
+//! the browser. The kinds are stable strings (`merge_request.created` /
+//! `.closed` / `.merged`, `review.submitted`, `comment.created` -- ONE
+//! kind, the subject says whether it is a request's or an issue's --
+//! `issue.created` / `.updated` / `.closed` / `.reopened`, `label.created`
+//! / `.deleted`, `milestone.created` / `.updated` / `.deleted`,
+//! `assignee.set`, `reviewers.set`, `user.created` / `.deleted`); each
+//! record is `{ id, kind, actor, subject, title, created_us }` with the
+//! actor the identity the write was attributed to. The event rides the
+//! mutation's OWN write transaction wherever the store makes that natural
+//! (every HOOKED store write above except `merge_pr` / `close_pr`, which
+//! record right after their last write and only log a failure -- never fail
+//! the user's action over an activity row). A write that changes nothing
+//! appends nothing. NOT hooked yet (residuals): `prs.labels.set`,
+//! `issues.labels.set`, `prs.milestone.set`, `repos.register`. Account
+//! events (`user.created` / `user.deleted`) are visible only to a role
+//! that may read `users.list` (admin): a reader's page silently drops
+//! them, and that gate is applied AFTER the store read (a reader asking
+//! `kinds: ["user.created"]` gets an empty page with the store's `next`).
 //! `limit` defaults to [event_store::DEFAULT_ACTIVITY_LIMIT] and caps at
 //! [event_store::MAX_ACTIVITY_LIMIT] (0 or above it is INVALID_PARAMS);
 //! `before` is a cursor id (`<day>:<seq>`, the previous page's `next`)
 //! answering only events strictly older, and a malformed or unknown cursor
-//! (one the manual retention prune removed) is INVALID_PARAMS. `next` is
-//! the cursor the older page starts at, `null` once nothing older is
+//! (one the manual retention prune removed) is INVALID_PARAMS. `kinds`
+//! optionally narrows the page to exact kind spellings (deduped; absent or
+//! empty = all; an unknown spelling is INVALID_PARAMS naming it and the
+//! closed [event_store::EventKind::ALL] set) and `actor` to one exact
+//! identity name (trimmed; blank = all; at most
+//! [event_store::MAX_ACTIVITY_ACTOR_CHARS] characters); both combine with
+//! each other and with `before` / `limit` (AND). The filter runs BEFORE
+//! paging: matching rows fill the page and the scan reads the rows it
+//! skips. `next` is the id of the page's last returned row, `null` only
+//! once the scan reached the start of the table with no older matching row
 //! stored -- never an empty trailing page. Retention is manual:
 //! `EventStore::prune_before` is exposed and tested, no timer calls it.
 //!
@@ -2290,6 +2300,18 @@ pub struct ActivityEventsParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub before: Option<String>,
+    /// Optional kind filter: exact kind spellings (see [EventKind::as_str]),
+    /// deduped. Absent or empty = all kinds; an unknown spelling is
+    /// INVALID_PARAMS naming it.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub kinds: Option<Vec<String>>,
+    /// Optional actor filter: one exact identity name, trimmed; blank =
+    /// every actor; at most [event_store::MAX_ACTIVITY_ACTOR_CHARS]
+    /// characters (longer is INVALID_PARAMS).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub actor: Option<String>,
 }
 
 /// activity.events result: one page plus the cursor the older page starts
@@ -5096,10 +5118,66 @@ fn activity_store_error(context: &str, error: anyhow::Error) -> JsonRpcError {
     }
 }
 
+/// Parse the `kinds` filter: exact [EventKind] spellings, deduped in the
+/// caller's order. Absent or empty = every kind (`None`); an unknown
+/// spelling is INVALID_PARAMS naming it and the closed set.
+fn activity_kind_filter(kinds: &[String]) -> Result<Option<Vec<&'static str>>, JsonRpcError> {
+    if kinds.is_empty() {
+        return Ok(None);
+    }
+    let mut selected: Vec<&'static str> = Vec::new();
+    for kind in kinds {
+        let Some(known) = EventKind::ALL
+            .iter()
+            .copied()
+            .find(|known| known.as_str() == kind)
+        else {
+            let spellings: Vec<&str> = EventKind::ALL.iter().map(|kind| kind.as_str()).collect();
+            return Err(JsonRpcError::invalid_params(&format!(
+                "kinds must be any of: {} (unknown kind '{}')",
+                spellings.join(", "),
+                bounded(kind)
+            )));
+        };
+        let spelling = known.as_str();
+        if !selected.contains(&spelling) {
+            selected.push(spelling);
+        }
+    }
+    Ok(Some(selected))
+}
+
+/// Parse the `actor` filter: one exact identity name, trimmed. Absent or
+/// blank = every actor (`None`); longer than
+/// [event_store::MAX_ACTIVITY_ACTOR_CHARS] characters is INVALID_PARAMS.
+fn activity_actor_filter(actor: Option<&str>) -> Result<Option<String>, JsonRpcError> {
+    let Some(actor) = actor else {
+        return Ok(None);
+    };
+    let actor = actor.trim();
+    if actor.is_empty() {
+        return Ok(None);
+    }
+    let chars = actor.chars().count();
+    if chars > event_store::MAX_ACTIVITY_ACTOR_CHARS {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "actor is {chars} characters; at most {} are allowed",
+            event_store::MAX_ACTIVITY_ACTOR_CHARS
+        )));
+    }
+    Ok(Some(actor.to_string()))
+}
+
 /// `activity.events`: the newest events, newest first, one page at a time.
 /// `limit` defaults to [event_store::DEFAULT_ACTIVITY_LIMIT] and must be
 /// 1..=[event_store::MAX_ACTIVITY_LIMIT]; `before` is a cursor id answering
-/// only events strictly older than that row.
+/// only events strictly older than that row. `kinds` narrows the page to
+/// exact [EventKind] spellings and `actor` to one exact identity name (see
+/// [activity_kind_filter] / [activity_actor_filter]); the filter runs
+/// BEFORE paging, so matching rows fill the page and `next` walks matching
+/// rows only. The account-event gate still applies AFTER the store read: a
+/// non-admin asking `kinds: ["user.created"]` gets an empty page with the
+/// store's `next`.
 async fn activity_events(
     state: &AppState,
     params: ActivityEventsParams,
@@ -5112,15 +5190,22 @@ async fn activity_events(
             event_store::MAX_ACTIVITY_LIMIT
         )));
     }
+    let kinds = activity_kind_filter(params.kinds.as_deref().unwrap_or(&[]))?;
+    let actor = activity_actor_filter(params.actor.as_deref())?;
+    let filter = event_store::EventFilter {
+        kinds,
+        actor: actor.as_deref(),
+    };
     let (mut events, next) = state
         .event_store
-        .list(limit, params.before.as_deref())
+        .list(limit, params.before.as_deref(), &filter)
         .await
         .map_err(|error| activity_store_error("activity.events read", error))?;
     // Account events (who was created/deleted, and by which admin) are the
     // same class of fact `users.list` gates: a role that may not list
     // accounts does not read them here either. The page's next cursor is
-    // still the store's -- a short page is honest, the cursor walks on.
+    // still the store's -- a short (even empty) page is honest, the cursor
+    // walks on.
     if !users_admin {
         events.retain(|event| !event.kind.starts_with("user."));
     }
@@ -12630,6 +12715,232 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("unknown activity cursor"));
+    }
+
+    /// The page validates its filter members: an unknown kind spelling is
+    /// INVALID_PARAMS naming it (with the closed spelling set), an actor
+    /// over the cap is refused the same way, and a blank actor or empty
+    /// kinds list is no filter at all rather than a refusal.
+    #[tokio::test]
+    async fn activity_events_validates_its_kinds_and_actor() {
+        let (_tmp, app, _reader, _state) = fixture().await;
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "activity.events",
+                json!({ "kinds": ["merge_request.created", "widgets"] }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("unknown kind 'widgets'"), "{message}");
+        for kind in EventKind::ALL {
+            assert!(message.contains(kind.as_str()), "{kind:?}: {message}");
+        }
+
+        let long = "a".repeat(event_store::MAX_ACTIVITY_ACTOR_CHARS + 1);
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("activity.events", json!({ "actor": long })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(&format!(
+                "at most {} are allowed",
+                event_store::MAX_ACTIVITY_ACTOR_CHARS
+            )),
+            "{message}"
+        );
+
+        // At the cap (after trimming), a blank actor and an empty kinds
+        // list are pages, not refusals: the log is empty, so both answer
+        // the empty page.
+        let at_cap = "a".repeat(event_store::MAX_ACTIVITY_ACTOR_CHARS);
+        for params in [
+            json!({ "actor": format!("  {at_cap}  ") }),
+            json!({ "actor": "   " }),
+            json!({ "kinds": [] }),
+        ] {
+            assert_eq!(
+                activity(&app, TOKEN, params.clone()).await,
+                json!({ "events": [], "next": null }),
+                "{params}"
+            );
+        }
+    }
+
+    /// A filtered page: kinds and actor narrow BEFORE paging, duplicate
+    /// spellings collapse, an empty selection is every row, and the cursor
+    /// walks matching rows only (null once no older matching row is stored).
+    #[tokio::test]
+    async fn activity_events_filters_by_kinds_and_actor_before_paging() {
+        let (_tmp, app, reader, state) = fixture().await;
+        for (kind, actor, subject, title, now) in [
+            (EventKind::LabelCreated, "ada", "label:a", "a", 1),
+            (EventKind::IssueCreated, "bob", "issue:1", "one", 2),
+            (EventKind::LabelCreated, "bob", "label:b", "b", 3),
+            (EventKind::IssueCreated, "ada", "issue:2", "two", 4),
+            (EventKind::LabelCreated, "ada", "label:c", "c", 5),
+        ] {
+            state
+                .event_store
+                .record(kind, actor, subject, title, now)
+                .await
+                .unwrap();
+        }
+
+        // A reader's filtered page: kinds narrows the answer, newest first.
+        let by_kind = activity(&app, &reader, json!({ "kinds": ["label.created"] })).await;
+        assert_eq!(
+            triples(by_kind["events"].as_array().unwrap()),
+            [
+                (
+                    "label.created".to_string(),
+                    "ada".to_string(),
+                    "label:c".to_string()
+                ),
+                (
+                    "label.created".to_string(),
+                    "bob".to_string(),
+                    "label:b".to_string()
+                ),
+                (
+                    "label.created".to_string(),
+                    "ada".to_string(),
+                    "label:a".to_string()
+                ),
+            ],
+            "{by_kind}"
+        );
+        assert_eq!(by_kind["next"], json!(null));
+        // A repeated spelling is the same selection.
+        assert_eq!(
+            activity(
+                &app,
+                &reader,
+                json!({ "kinds": ["label.created", "label.created"] })
+            )
+            .await,
+            by_kind
+        );
+        // An empty kinds list is every kind; a blank actor is every actor.
+        assert_eq!(
+            activity(&app, &reader, json!({ "kinds": [], "actor": "   " })).await,
+            activity(&app, &reader, json!({})).await
+        );
+
+        // The actor is exact, after trimming.
+        let by_actor = activity(&app, &reader, json!({ "actor": "  bob  " })).await;
+        assert_eq!(
+            triples(by_actor["events"].as_array().unwrap()),
+            [
+                (
+                    "label.created".to_string(),
+                    "bob".to_string(),
+                    "label:b".to_string()
+                ),
+                (
+                    "issue.created".to_string(),
+                    "bob".to_string(),
+                    "issue:1".to_string()
+                ),
+            ],
+            "{by_actor}"
+        );
+
+        // Both combine (AND) with limit + before: the page holds one match,
+        // the cursor is that row's id, and it ends once no older row
+        // matches both.
+        let page = activity(
+            &app,
+            &reader,
+            json!({ "kinds": ["label.created"], "actor": "ada", "limit": 1 }),
+        )
+        .await;
+        assert_eq!(
+            triples(page["events"].as_array().unwrap()),
+            [(
+                "label.created".to_string(),
+                "ada".to_string(),
+                "label:c".to_string()
+            )]
+        );
+        let cursor = page["next"].as_str().expect("label:a is still stored");
+        assert_eq!(cursor, page["events"][0]["id"]);
+        let older = activity(
+            &app,
+            &reader,
+            json!({
+                "kinds": ["label.created"],
+                "actor": "ada",
+                "limit": 1,
+                "before": cursor,
+            }),
+        )
+        .await;
+        assert_eq!(
+            triples(older["events"].as_array().unwrap()),
+            [(
+                "label.created".to_string(),
+                "ada".to_string(),
+                "label:a".to_string()
+            )]
+        );
+        assert_eq!(older["next"], json!(null));
+    }
+
+    /// The account-event gate runs AFTER the filtered store read: a reader
+    /// asking for account kinds gets an empty page carrying the store's
+    /// next cursor, while the admin's same request pages the rows.
+    #[tokio::test]
+    async fn activity_events_gates_account_events_after_the_filtered_read() {
+        let (_tmp, app, reader, state) = fixture().await;
+        for (kind, title, now) in [
+            (EventKind::UserCreated, "dana", 1),
+            (EventKind::UserDeleted, "erin", 2),
+            (EventKind::UserCreated, "frank", 3),
+        ] {
+            state
+                .event_store
+                .record(kind, "bootstrap", &format!("user:{title}"), title, now)
+                .await
+                .unwrap();
+        }
+
+        let admin = activity(
+            &app,
+            TOKEN,
+            json!({ "kinds": ["user.created"], "limit": 1 }),
+        )
+        .await;
+        assert_eq!(admin["events"][0]["title"], "frank", "{admin}");
+        assert_eq!(
+            admin["next"],
+            json!(admin["events"][0]["id"]),
+            "the cursor is the page's last RETURNED row: {admin}"
+        );
+
+        let reader_page = activity(
+            &app,
+            &reader,
+            json!({ "kinds": ["user.created"], "limit": 1 }),
+        )
+        .await;
+        assert_eq!(
+            reader_page,
+            json!({ "events": [], "next": admin["events"][0]["id"] }),
+            "the gate empties the page but keeps the store's cursor"
+        );
     }
 
     /// Binding files the `ts(export_to = ...)` attribute declares into the

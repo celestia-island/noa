@@ -106,6 +106,8 @@ describe("rpc gateway adapter", () => {
     await rpc.activityEvents();
     await rpc.activityEvents({ before: "0:60" });
     await rpc.activityEvents({ limit: 20, before: "0:60" });
+    await rpc.activityEvents({ kinds: ["label.created", "user.created"], actor: "ada" });
+    await rpc.activityEvents({ kinds: [], actor: "" });
     expect(hub.latest.calls).toEqual([
       { method: "system.health", params: {} },
       { method: "repos.list", params: {} },
@@ -175,6 +177,9 @@ describe("rpc gateway adapter", () => {
       { method: "activity.events", params: {} },
       { method: "activity.events", params: { before: "0:60" } },
       { method: "activity.events", params: { limit: 20, before: "0:60" } },
+      { method: "activity.events", params: { kinds: ["label.created", "user.created"], actor: "ada" } },
+      // An empty kinds list and a blank actor mean "no filter": neither rides.
+      { method: "activity.events", params: {} },
     ]);
     expect(hub.clients).toHaveLength(1);
   });

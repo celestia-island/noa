@@ -62,10 +62,17 @@
 //! is refused as unknown (`-32602`); the console offers a Reload from the
 //! top for it (nothing here retries on its own).
 //!
+//! Reading pages newest first through [`EventStore::list`]; an optional
+//! [`EventFilter`] narrows a page to some kind spellings and/or one exact
+//! actor. The filter runs BEFORE paging: the scan walks the table backwards
+//! collecting matching rows, so a filter reads and decodes the rows it
+//! skips (an unfiltered page decodes every row it returns and no more).
+//!
 //! A refusal the store states itself (a malformed or unknown cursor) is an
 //! [`ActivityRefusal`]: the RPC lane maps it to INVALID_PARAMS with this
 //! message, never to an opaque 500.
 
+use std::ops::Bound;
 use std::sync::Arc;
 
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
@@ -92,6 +99,10 @@ pub const DEFAULT_ACTIVITY_LIMIT: usize = 60;
 /// refused).
 pub const MAX_ACTIVITY_LIMIT: usize = 200;
 
+/// The longest `actor` filter `activity.events` accepts, in characters
+/// (after trimming).
+pub const MAX_ACTIVITY_ACTOR_CHARS: usize = 64;
+
 /// Every event kind the server writes. The wire spells the string, and it
 /// is stable: the console localizes on it and an unknown one is shown raw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +128,30 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    /// Every kind the server writes, in the order the docs list them: the
+    /// ONE spelling list `activity.events` validates a `kinds` filter
+    /// against (and names in its unknown-kind refusal).
+    pub const ALL: [EventKind; 18] = [
+        EventKind::MergeRequestCreated,
+        EventKind::MergeRequestMerged,
+        EventKind::MergeRequestClosed,
+        EventKind::ReviewSubmitted,
+        EventKind::CommentCreated,
+        EventKind::IssueCreated,
+        EventKind::IssueUpdated,
+        EventKind::IssueClosed,
+        EventKind::IssueReopened,
+        EventKind::LabelCreated,
+        EventKind::LabelDeleted,
+        EventKind::MilestoneCreated,
+        EventKind::MilestoneUpdated,
+        EventKind::MilestoneDeleted,
+        EventKind::AssigneeSet,
+        EventKind::ReviewersSet,
+        EventKind::UserCreated,
+        EventKind::UserDeleted,
+    ];
+
     /// The stable wire spelling.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -244,6 +279,20 @@ fn parse_cursor(raw: &str) -> Option<(u64, u64)> {
     Some((day.parse().ok()?, seq.parse().ok()?))
 }
 
+/// A filter for [`EventStore::list`]: the kind spellings a row must be one
+/// of and the exact actor name it must carry. Both set combine (AND) with
+/// each other and with the page cursor. A filter makes the scan read and
+/// decode the rows it skips: a selective filter over a long log costs more
+/// than an unfiltered page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventFilter<'a> {
+    /// Kind spellings (see [`EventKind::as_str`]); `None` = every kind, and
+    /// `Some(vec![])` matches nothing. Matched exactly, case-sensitively.
+    pub kinds: Option<Vec<&'a str>>,
+    /// Exact actor name; `None` = every actor.
+    pub actor: Option<&'a str>,
+}
+
 /// The Unix day a timestamp falls in.
 pub(crate) fn day_of(now_us: i64) -> u64 {
     now_us.div_euclid(DAY_US) as u64
@@ -321,60 +370,82 @@ impl EventStore {
         .await?
     }
 
-    /// The newest events, newest first, at most `limit` of them. `before`
-    /// is a cursor id: the answer holds only events strictly OLDER than
-    /// that row. The second element is the cursor the next page starts
-    /// at -- `None` once nothing older is stored, so a caller never
-    /// receives an empty trailing page.
+    /// The newest events, newest first, at most `limit` of them that match
+    /// `filter`. `before` is a cursor id: the answer holds only events
+    /// strictly OLDER than that row. The filter runs BEFORE paging: the
+    /// scan walks the table backwards from the cursor (or the newest row)
+    /// and collects matching rows until the page is full, reading ONE
+    /// MATCHING row past it -- so a filter reads and decodes the rows it
+    /// skips, and a filter that matches nothing answers empty. The second
+    /// element is the cursor the next page starts at: the id of the last
+    /// RETURNED row, and `None` only when the scan reached the start of the
+    /// table with no older matching row left (so a caller never receives
+    /// an empty trailing page).
     pub async fn list(
         &self,
         limit: usize,
         before: Option<&str>,
+        filter: &EventFilter<'_>,
     ) -> Result<(Vec<EventRecord>, Option<String>)> {
         let before = before.map(str::to_string);
+        let kinds: Option<Vec<String>> = filter
+            .kinds
+            .as_ref()
+            .map(|kinds| kinds.iter().map(|kind| (*kind).to_string()).collect());
+        let actor = filter.actor.map(str::to_string);
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || {
             let txn = db.begin_read()?;
             let table = txn.open_table(EVENTS)?;
-            // One row PAST the page is read: it says whether more is stored.
-            let page = limit.saturating_add(1);
-            let bytes: Vec<Vec<u8>> = match before.as_deref().map(parse_cursor) {
-                // A cursor that is not `<day>:<seq>` never reaches the table.
+            // A cursor that is not `<day>:<seq>` never reaches the table.
+            let cursor = match before.as_deref().map(parse_cursor) {
                 Some(None) => {
                     return Err(refuse(ActivityRefusal::MalformedCursor(echo(
                         before.as_deref().unwrap_or_default(),
                     ))))
                 }
                 // A well-formed cursor must name a stored row: one the
-                // retention prune removed is unknown, not a position.
+                // retention prune removed is a position nowhere, not an
+                // empty page.
                 Some(Some(key)) => {
                     if table.get(key)?.is_none() {
                         return Err(refuse(ActivityRefusal::UnknownCursor(echo(
                             before.as_deref().unwrap_or_default(),
                         ))));
                     }
-                    table
-                        .range(..key)?
-                        .rev()
-                        .take(page)
-                        .map(|entry| entry.map(|(_, value)| value.value().to_vec()))
-                        .collect::<std::result::Result<Vec<_>, _>>()?
+                    Some(key)
                 }
-                None => table
-                    .iter()?
-                    .rev()
-                    .take(page)
-                    .map(|entry| entry.map(|(_, value)| value.value().to_vec()))
-                    .collect::<std::result::Result<Vec<_>, _>>()?,
+                None => None,
             };
-            let mut records: Vec<EventRecord> = bytes
-                .iter()
-                .map(|data| rmp_serde::from_slice(data))
-                .collect::<std::result::Result<_, _>>()?;
-            // One row past the page says whether more is stored; that row
-            // is dropped and the page's last row becomes the next cursor.
-            let next = if records.len() > limit {
-                records.truncate(limit);
+            // Walk backwards from the cursor (or the newest row). A filtered
+            // scan reads and decodes the rows it skips; one matching row
+            // past the page says whether an older matching row is stored.
+            let end = match cursor {
+                Some(key) => Bound::Excluded(key),
+                None => Bound::Unbounded,
+            };
+            let mut records: Vec<EventRecord> = Vec::new();
+            let mut more = false;
+            for entry in table.range((Bound::Unbounded, end))?.rev() {
+                let (_, value) = entry?;
+                let record: EventRecord = rmp_serde::from_slice(value.value())?;
+                if let Some(kinds) = &kinds {
+                    if !kinds.contains(&record.kind) {
+                        continue;
+                    }
+                }
+                if let Some(actor) = &actor {
+                    if &record.actor != actor {
+                        continue;
+                    }
+                }
+                if records.len() == limit {
+                    more = true;
+                    break;
+                }
+                records.push(record);
+            }
+            let next = if more {
                 records.last().map(|record| record.id.clone())
             } else {
                 None
@@ -430,12 +501,41 @@ mod tests {
             .unwrap()
     }
 
-    /// Every row of a list, paging until the server says there is no more.
+    async fn record_as(
+        store: &EventStore,
+        kind: EventKind,
+        actor: &str,
+        title: &str,
+        now_us: i64,
+    ) -> EventRecord {
+        store
+            .record(kind, actor, "issue:1", title, now_us)
+            .await
+            .unwrap()
+    }
+
+    /// The titles of a page, in the order the store returned them.
+    fn titles(records: &[EventRecord]) -> Vec<&str> {
+        records.iter().map(|record| record.title.as_str()).collect()
+    }
+
+    /// Every row of an unfiltered list, paging until the server says there
+    /// is no more.
     async fn drain(store: &EventStore, page: usize) -> Vec<EventRecord> {
+        drain_filtered(store, page, &EventFilter::default()).await
+    }
+
+    /// Every row of a filtered list, paging until the server says there is
+    /// no more.
+    async fn drain_filtered(
+        store: &EventStore,
+        page: usize,
+        filter: &EventFilter<'_>,
+    ) -> Vec<EventRecord> {
         let mut all = Vec::new();
         let mut before = None;
         loop {
-            let (rows, next) = store.list(page, before.as_deref()).await.unwrap();
+            let (rows, next) = store.list(page, before.as_deref(), filter).await.unwrap();
             all.extend(rows);
             match next {
                 Some(cursor) => before = Some(cursor),
@@ -457,7 +557,7 @@ mod tests {
         assert_eq!(first.subject, "issue:1");
         assert_eq!(first.kind, "issue.created");
 
-        let (rows, next) = store.list(10, None).await.unwrap();
+        let (rows, next) = store.list(10, None, &EventFilter::default()).await.unwrap();
         assert_eq!(next, None, "everything fit in one page");
         assert_eq!(rows, vec![next_day, second, first], "newest first");
     }
@@ -475,7 +575,7 @@ mod tests {
             .await;
         }
 
-        let (page, next) = store.list(2, None).await.unwrap();
+        let (page, next) = store.list(2, None, &EventFilter::default()).await.unwrap();
         let titles: Vec<&str> = page.iter().map(|row| row.title.as_str()).collect();
         assert_eq!(titles, ["issue 5", "issue 4"]);
         let cursor = next.expect("three rows are still stored");
@@ -485,7 +585,10 @@ mod tests {
             "the cursor is the page's last row"
         );
 
-        let (older, next) = store.list(2, Some(&cursor)).await.unwrap();
+        let (older, next) = store
+            .list(2, Some(&cursor), &EventFilter::default())
+            .await
+            .unwrap();
         let titles: Vec<&str> = older.iter().map(|row| row.title.as_str()).collect();
         assert_eq!(
             titles,
@@ -494,7 +597,10 @@ mod tests {
         );
         let cursor = next.expect("one row is still stored");
 
-        let (oldest, next) = store.list(2, Some(&cursor)).await.unwrap();
+        let (oldest, next) = store
+            .list(2, Some(&cursor), &EventFilter::default())
+            .await
+            .unwrap();
         assert_eq!(oldest.len(), 1, "a partial page");
         assert_eq!(oldest[0].title, "issue 1");
         assert_eq!(next, None, "nothing older is stored");
@@ -508,7 +614,10 @@ mod tests {
         );
 
         // The OLDEST row as a cursor is an empty page, not an error.
-        let (none, next) = store.list(2, Some("0:1")).await.unwrap();
+        let (none, next) = store
+            .list(2, Some("0:1"), &EventFilter::default())
+            .await
+            .unwrap();
         assert!(none.is_empty());
         assert_eq!(next, None);
     }
@@ -519,12 +628,12 @@ mod tests {
         record(&store, EventKind::IssueCreated, "one", 1).await;
         record(&store, EventKind::IssueCreated, "two", 2).await;
         // Exactly the page size, nothing behind it: no trailing empty page.
-        let (rows, next) = store.list(2, None).await.unwrap();
+        let (rows, next) = store.list(2, None, &EventFilter::default()).await.unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(next, None);
 
         record(&store, EventKind::IssueCreated, "three", 3).await;
-        let (rows, next) = store.list(2, None).await.unwrap();
+        let (rows, next) = store.list(2, None, &EventFilter::default()).await.unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(next.as_deref(), Some("0:2"));
     }
@@ -534,7 +643,10 @@ mod tests {
         let (_tmp, store) = store().await;
         record(&store, EventKind::IssueCreated, "one", 1).await;
         for malformed in ["", "0", "0:", ":1", "a:1", "0:b", "0:1:2", " 0:1", "-1:0"] {
-            let error = store.list(10, Some(malformed)).await.unwrap_err();
+            let error = store
+                .list(10, Some(malformed), &EventFilter::default())
+                .await
+                .unwrap_err();
             assert_eq!(
                 refusal_message(&error),
                 Some(ActivityRefusal::MalformedCursor(echo(malformed)).to_string()),
@@ -543,7 +655,10 @@ mod tests {
         }
         // Well-formed but never written (or pruned): unknown, not empty.
         for unknown in ["0:0", "9:9", "1:1"] {
-            let error = store.list(10, Some(unknown)).await.unwrap_err();
+            let error = store
+                .list(10, Some(unknown), &EventFilter::default())
+                .await
+                .unwrap_err();
             assert_eq!(
                 refusal_message(&error),
                 Some(ActivityRefusal::UnknownCursor(unknown.to_string()).to_string()),
@@ -571,7 +686,10 @@ mod tests {
         // The retained rows keep their ids and sequence numbers.
         assert_eq!(all[1].id, "3:1");
         // A pruned cursor is now unknown.
-        let error = store.list(10, Some("1:1")).await.unwrap_err();
+        let error = store
+            .list(10, Some("1:1"), &EventFilter::default())
+            .await
+            .unwrap_err();
         assert_eq!(
             refusal_message(&error),
             Some(ActivityRefusal::UnknownCursor("1:1".to_string()).to_string())
@@ -609,7 +727,7 @@ mod tests {
             .await
             .unwrap();
         }
-        let (rows, next) = store.list(10, None).await.unwrap();
+        let (rows, next) = store.list(10, None, &EventFilter::default()).await.unwrap();
         assert_eq!(next, None);
         assert_eq!(rows.len(), 1, "an aborted transaction writes no event");
         assert_eq!(rows[0].title, "bug");
@@ -646,9 +764,12 @@ mod tests {
             vec!["day11-2", "day11-1", "day10-3", "day10-2", "day10-1"]
         );
         // A two-row page holds one row on each side of the boundary.
-        let (page, next) = store.list(2, None).await.unwrap();
+        let (page, next) = store.list(2, None, &EventFilter::default()).await.unwrap();
         assert_eq!(page[1].title, "day11-1");
-        let (older, _) = store.list(2, next.as_deref()).await.unwrap();
+        let (older, _) = store
+            .list(2, next.as_deref(), &EventFilter::default())
+            .await
+            .unwrap();
         assert_eq!(
             older[0].title, "day10-3",
             "the day boundary is crossed cleanly"
@@ -673,5 +794,185 @@ mod tests {
         let (_tmp, store) = store().await;
         let record = record(&store, EventKind::CommentCreated, &"x".repeat(500), 1).await;
         assert_eq!(record.title.chars().count(), MAX_EVENT_TITLE_CHARS);
+    }
+
+    #[test]
+    fn event_kind_all_lists_every_spelling_once() {
+        let spellings: Vec<&str> = EventKind::ALL.iter().map(|kind| kind.as_str()).collect();
+        assert_eq!(
+            spellings,
+            vec![
+                "merge_request.created",
+                "merge_request.merged",
+                "merge_request.closed",
+                "review.submitted",
+                "comment.created",
+                "issue.created",
+                "issue.updated",
+                "issue.closed",
+                "issue.reopened",
+                "label.created",
+                "label.deleted",
+                "milestone.created",
+                "milestone.updated",
+                "milestone.deleted",
+                "assignee.set",
+                "reviewers.set",
+                "user.created",
+                "user.deleted",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_filter_narrows_by_kind_by_actor_or_by_both() {
+        let (_tmp, store) = store().await;
+        record_as(&store, EventKind::IssueCreated, "ada", "issue-ada", 1).await;
+        record_as(&store, EventKind::CommentCreated, "ada", "comment-ada", 2).await;
+        record_as(&store, EventKind::CommentCreated, "bob", "comment-bob", 3).await;
+        record_as(&store, EventKind::LabelCreated, "bob", "label-bob", 4).await;
+
+        // Kinds: any of the listed spellings, newest first.
+        let by_kind = EventFilter {
+            kinds: Some(vec!["comment.created"]),
+            actor: None,
+        };
+        let (rows, next) = store.list(10, None, &by_kind).await.unwrap();
+        assert_eq!(titles(&rows), ["comment-bob", "comment-ada"]);
+        assert_eq!(next, None, "no older matching row is stored");
+
+        // Actor: the exact name only.
+        let by_actor = EventFilter {
+            kinds: None,
+            actor: Some("bob"),
+        };
+        let (rows, next) = store.list(10, None, &by_actor).await.unwrap();
+        assert_eq!(titles(&rows), ["label-bob", "comment-bob"]);
+        assert_eq!(next, None);
+
+        // Both set: AND.
+        let both = EventFilter {
+            kinds: Some(vec!["comment.created", "issue.created"]),
+            actor: Some("bob"),
+        };
+        let (rows, next) = store.list(10, None, &both).await.unwrap();
+        assert_eq!(titles(&rows), ["comment-bob"]);
+        assert_eq!(next, None);
+
+        // An explicit empty kinds list matches nothing (the RPC layer reads
+        // a request's empty list as None = all before it reaches the store).
+        let none = EventFilter {
+            kinds: Some(vec![]),
+            actor: None,
+        };
+        let (rows, next) = store.list(10, None, &none).await.unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(next, None);
+    }
+
+    #[tokio::test]
+    async fn a_filtered_page_skips_non_matching_rows_without_gaps_or_repeats() {
+        let (_tmp, store) = store().await;
+        // 17 rows; every third one (3, 6, 9, 12, 15) is an issue.created.
+        // The newest two (16, 17) and the oldest two (1, 2) do NOT match, so
+        // the scan must look past matches at both ends of the table.
+        for index in 1..=17u64 {
+            let kind = if index % 3 == 0 {
+                EventKind::IssueCreated
+            } else {
+                EventKind::CommentCreated
+            };
+            record(&store, kind, &format!("row {index}"), index as i64).await;
+        }
+        let filter = EventFilter {
+            kinds: Some(vec!["issue.created"]),
+            actor: None,
+        };
+
+        let (first, next) = store.list(2, None, &filter).await.unwrap();
+        assert_eq!(titles(&first), ["row 15", "row 12"]);
+        let cursor = next.expect("row 9 is still stored");
+        assert_eq!(cursor, first[1].id, "next is the last RETURNED row");
+
+        let (second, next) = store.list(2, Some(&cursor), &filter).await.unwrap();
+        assert_eq!(titles(&second), ["row 9", "row 6"]);
+        let cursor = next.expect("row 3 is still stored");
+
+        let (third, next) = store.list(2, Some(&cursor), &filter).await.unwrap();
+        assert_eq!(titles(&third), ["row 3"]);
+        assert_eq!(
+            next, None,
+            "rows 2 and 1 are older but do not match: no empty trailing page"
+        );
+
+        // The whole filtered log walks out with neither a repeat nor a gap.
+        let all = drain_filtered(&store, 2, &filter).await;
+        assert_eq!(
+            titles(&all),
+            ["row 15", "row 12", "row 9", "row 6", "row 3"]
+        );
+        // A page size that divides the match count exactly ends cleanly too.
+        let all = drain_filtered(&store, 5, &filter).await;
+        assert_eq!(
+            titles(&all),
+            ["row 15", "row 12", "row 9", "row 6", "row 3"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_filter_matching_nothing_answers_empty_with_no_next() {
+        let (_tmp, store) = store().await;
+        record(&store, EventKind::IssueCreated, "one", 1).await;
+        record(&store, EventKind::IssueCreated, "two", 2).await;
+        for filter in [
+            EventFilter {
+                kinds: Some(vec!["label.created"]),
+                actor: None,
+            },
+            EventFilter {
+                kinds: None,
+                actor: Some("nobody"),
+            },
+            EventFilter {
+                kinds: Some(vec!["issue.created"]),
+                actor: Some("bob"),
+            },
+        ] {
+            let (rows, next) = store.list(10, None, &filter).await.unwrap();
+            assert!(rows.is_empty(), "{filter:?}");
+            assert_eq!(next, None, "{filter:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_filter_combines_with_the_before_cursor() {
+        let (_tmp, store) = store().await;
+        // Mixed rows: 1 issue/ada, 2 label/bob, 3 issue/bob, 4 label/ada.
+        record_as(&store, EventKind::IssueCreated, "ada", "issue-ada", 1).await;
+        record_as(&store, EventKind::LabelCreated, "bob", "label-bob", 2).await;
+        record_as(&store, EventKind::IssueCreated, "bob", "issue-bob", 3).await;
+        record_as(&store, EventKind::LabelCreated, "ada", "label-ada", 4).await;
+
+        let filter = EventFilter {
+            kinds: Some(vec!["issue.created"]),
+            actor: Some("bob"),
+        };
+        // The cursor may name a row the filter itself excludes: it is still
+        // a position in the table.
+        let (rows, next) = store.list(10, Some("0:4"), &filter).await.unwrap();
+        assert_eq!(titles(&rows), ["issue-bob"]);
+        assert_eq!(next, None, "no older row matches both members");
+
+        // A cursor inside the matching set counts only strictly older rows.
+        let (rows, next) = store.list(10, Some("0:3"), &filter).await.unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(next, None);
+
+        // An unknown cursor is still refused with a filter set.
+        let error = store.list(10, Some("0:9"), &filter).await.unwrap_err();
+        assert_eq!(
+            refusal_message(&error),
+            Some(ActivityRefusal::UnknownCursor("0:9".to_string()).to_string())
+        );
     }
 }
