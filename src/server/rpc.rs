@@ -80,6 +80,7 @@
 //! | search.query | -- | read |
 //! | activity.events | -- | read |
 //! | admin.export | POST /api/v1/admin/export | admin |
+//! | refs.resolve | -- | read |
 //!
 //! Deliberately NOT exposed: github.token (it mints a live GitHub
 //! credential; that blast radius stays on the HTTP lane).
@@ -420,6 +421,38 @@
 //! exist. An unknown repo or ref is the typed 404; a dangling tip snapshot is
 //! the typed 404 too, while a missing ancestor ends that branch of the walk.
 //!
+//! One read row resolves the references a rendered body carries (slice
+//! 7i): `refs.resolve { refs: [{ kind, value }] }` is the server-side half
+//! of turning `#7`, `!7` and `@name` in a description or a comment into
+//! links. Merge requests and issues live in SEPARATE stores with
+//! INDEPENDENT number spaces, so a bare `#7` is ambiguous -- an issue, a
+//! merge request, both or neither -- and the console never guesses: it asks
+//! here and links only what resolved. Both `#N` and `!N` are `kind:
+//! "number"` (the client decides which spelling it asks about); the answer
+//! carries the issue AND the merge request stored under that number, each as
+//! `{ number, title }` or `null`, so `#7` may resolve to two targets (the
+//! console then renders two anchors) and `!7` to the merge request alone. A
+//! `kind: "user"` entry is matched EXACTLY (case-sensitive) against the
+//! registry's own name rule (`user_registry::validate_name`, plus the
+//! bootstrap identity, which is never a row but is an identity a body may
+//! name); a badly spelled name answers `user: null`, never an error. The
+//! no-leak decision: a user resolution is `{ name }` and nothing else -- no
+//! role, no creation time, no token material -- and the row is a Read like
+//! the bodies it decorates (`users.list` stays Admin): a comment already
+//! shows the name, so resolving it to a known identity reveals nothing the
+//! body did not. What a reader does gain is an exact-match existence probe
+//! (a name a body never showed), bounded to [MAX_RESOLVE_REFS] names per
+//! call with no prefix or listing -- the same fact every artifact that
+//! account authored already shows, and no more. At most [MAX_RESOLVE_REFS]
+//! refs per call (counted raw, before duplicates collapse; more is
+//! INVALID_PARAMS stating the cap); a `number` value must be the canonical
+//! decimal spelling of a positive integer (ASCII digits, no sign, no leading
+//! zero; anything else is INVALID_PARAMS naming the value); the answer is
+//! one `{ kind, value, issue, merge_request, user }` per input, in the input's
+//! order, with every target `null` for the members that do not apply. A store
+//! fault is the constant internal error; nothing is written, so no event is
+//! appended.
+//!
 //! Auth: the same two credentials the REST lane accepts, carried either as
 //! Authorization: Bearer <token> or as the token query parameter -- a browser
 //! WebSocket cannot set a header, and the fleet client appends the token to
@@ -537,7 +570,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 65] = [
+pub const METHOD_TABLE: [(&str, Capability); 66] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -648,6 +681,10 @@ pub const METHOD_TABLE: [(&str, Capability); 65] = [
     // route -- a live state snapshot copied onto the SERVER's filesystem,
     // which is the blast radius that keeps it Admin.
     ("admin.export", Capability::Admin),
+    // The reference resolver (slice 7i): the server-side half of linking
+    // `#N` / `!N` / `@name` inside a rendered body. A read, like the
+    // issues and requests it resolves and like the bodies it decorates.
+    ("refs.resolve", Capability::Read),
 ];
 
 /// The capability a method requires. TOTAL by construction: an unknown name
@@ -1617,6 +1654,19 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                     // the export settles off the dispatch path.
                     let out = export_out_dir(params.out.as_deref());
                     ctx.defer(move |_handle| async move { run_export(state, out).await })
+                }
+            }
+        })
+        // The reference resolver (slice 7i): a plain read with no REST twin
+        // and no connection identity to read -- the console asks, the
+        // stores answer, and the body links only what resolved.
+        .method_ctx("refs.resolve", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: RefsResolveParams = parse_params(ctx.params)?;
+                    refs_resolve(&state, params).await
                 }
             }
         })
@@ -3129,6 +3179,104 @@ pub struct AdminExportResult {
     /// Every artifact written: `noa.redb` first, then one bundle per
     /// mirror scratch.
     pub files: Vec<AdminExportFile>,
+}
+
+// --- references: cross-references inside rendered bodies (slice 7i) -----
+
+/// What a reference in a rendered body points at. Both `#N` and `!N` are
+/// `number` references -- the console decides which spelling it asks about
+/// and the server answers BOTH number spaces; a `user` reference is an
+/// `@name` mention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(rename_all = "snake_case")]
+#[ts(export, export_to = "../packages/webui/src/bindings/ref_kind.ts")]
+pub enum RefKind {
+    /// `#N` or `!N`: resolved against the issue AND the merge-request store.
+    Number,
+    /// `@name`: resolved against the user registry.
+    User,
+}
+
+/// One reference to resolve, exactly as a body spells it.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/ref_input.ts")]
+pub struct RefInput {
+    /// `number` | `user`.
+    pub kind: RefKind,
+    /// A number: the canonical decimal spelling of a positive integer (ASCII
+    /// digits, no sign, no leading zero, at most 20 of them -- anything else
+    /// is INVALID_PARAMS naming it). A user: a registry name, matched
+    /// EXACTLY (case-sensitive) -- any other spelling answers `none`.
+    pub value: String,
+}
+
+/// refs.resolve params: the batch one rendered body carries.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/refs_resolve_params.ts"
+)]
+pub struct RefsResolveParams {
+    /// At most [MAX_RESOLVE_REFS] entries; the answer carries one entry per
+    /// input, in the same order.
+    pub refs: Vec<RefInput>,
+}
+
+/// The projection of the issue or the merge request a number reference
+/// resolved to: its number and its title, nothing else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/ref_number_target.ts"
+)]
+pub struct RefNumberTarget {
+    /// The issue's or the request's number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// Its stored title.
+    pub title: String,
+}
+
+/// The projection of a known identity a mention resolved to: the name
+/// alone. The registry row's role and creation time are NOT part of it (the
+/// no-leak decision, see [refs_resolve]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/ref_user_target.ts"
+)]
+pub struct RefUserTarget {
+    /// The identity name (`^[a-z0-9][a-z0-9-]{0,63}$`, or `bootstrap`).
+    pub name: String,
+}
+
+/// One resolved reference: the input echoed, plus every target it resolved
+/// to (`null` where nothing is stored under it).
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/ref_resolution.ts")]
+pub struct RefResolution {
+    /// The input's kind.
+    pub kind: RefKind,
+    /// The input's value.
+    pub value: String,
+    /// For a number: the ISSUE stored under it, or `null`.
+    pub issue: Option<RefNumberTarget>,
+    /// For a number: the MERGE REQUEST stored under it, or `null`.
+    pub merge_request: Option<RefNumberTarget>,
+    /// For a user: the known identity, or `null`.
+    pub user: Option<RefUserTarget>,
+}
+
+/// refs.resolve result: one entry per input, in the input's order.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/refs_resolve_result.ts"
+)]
+pub struct RefsResolveResult {
+    /// The resolutions, one per input, same order.
+    pub refs: Vec<RefResolution>,
 }
 
 /// The manifest `export_state` returns, deserialized into the same file
@@ -5965,6 +6113,141 @@ async fn run_export(state: AppState, out: String) -> Result<Value, JsonRpcError>
     )
 }
 
+// --- references: cross-references inside rendered bodies (slice 7i) -----
+//
+// `refs.resolve` has no REST twin: /api/v1 has no cross-store read, and the
+// console used to leave `#7` / `!7` / `@name` in a body as plain text. A
+// merge request and an issue are numbered INDEPENDENTLY (two stores, two
+// counters), so a bare `#7` is ambiguous by construction and the console
+// must never guess which one the author meant: the SERVER states what is
+// stored under a number -- the issue, the request, both or neither -- and the
+// console links exactly that. The conventions above still hold -- ONE named
+// params object in, a [wire_result]-typed struct out -- with this lane's
+// usual shapes: a malformed batch is a bare INVALID_PARAMS (there is no store
+// to state it), and a store fault is the constant internal error.
+//
+// The user half is a deliberate LEAK BOUNDARY. `users.list` is Admin: the
+// account list carries roles and creation times and enumerates every row. A
+// body that mentions `@ada` already shows the name to everyone who may read
+// the body, so resolving the mention to a KNOWN identity (so the console can
+// mark it) reveals nothing new -- on two conditions, both kept here: the
+// answer is the name ALONE (never the role, never `created_us`, never token
+// material), and a lookup is an EXACT, case-sensitive match with no prefix,
+// no listing and a per-call cap. What remains is an existence probe for a
+// name no body showed (does `@x` exist?), at most [MAX_RESOLVE_REFS] guesses
+// per call -- a fact every artifact that account authored already shows, and
+// no more. The row is therefore a Read, like the bodies it decorates.
+
+/// The most references one `refs.resolve` call carries, counted on the RAW
+/// input before duplicates collapse, like every cap in this lane.
+pub const MAX_RESOLVE_REFS: usize = 100;
+
+/// The canonical decimal spelling of a positive u64: ASCII digits only, no
+/// sign, no leading zero, at most 20 of them (a longer run could only be a
+/// u64 that does not exist). `None` for every other shape.
+fn positive_number(value: &str) -> Option<u64> {
+    let bytes = value.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 20
+        || bytes[0] == b'0'
+        || !bytes.iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    value.parse::<u64>().ok()
+}
+
+/// Whether `name` is an identity a body may mention: the bootstrap identity
+/// (never a registry row, but the name every request may carry), else a row
+/// the registry holds. The spelling is the registry's OWN rule
+/// ([user_registry::validate_name], case-sensitive), so a mention can never
+/// spell a name the registry would refuse; a badly spelled one answers
+/// `false` rather than an error (the body simply does not name anyone).
+async fn known_identity(state: &AppState, name: &str) -> Result<bool, JsonRpcError> {
+    if name == pr_people::BOOTSTRAP_IDENTITY {
+        return Ok(true);
+    }
+    if user_registry::validate_name(name).is_err() {
+        return Ok(false);
+    }
+    state
+        .user_registry
+        .get(name)
+        .await
+        .map(|entry| entry.is_some())
+        .map_err(|error| internal_error("refs.resolve user read", error))
+}
+
+/// `refs.resolve`: one [RefResolution] per input, in the input's order. A
+/// number is looked up in BOTH stores (the issue and the merge request
+/// stored under it, each projected to its number and title); a user is an
+/// exact registry match. The whole batch is validated BEFORE any store is
+/// read, so a refused call reads nothing. Nothing is written.
+async fn refs_resolve(state: &AppState, params: RefsResolveParams) -> Result<Value, JsonRpcError> {
+    if params.refs.len() > MAX_RESOLVE_REFS {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "at most {MAX_RESOLVE_REFS} references are allowed per call; {} were given",
+            params.refs.len()
+        )));
+    }
+    let numbers: Vec<Option<u64>> = params
+        .refs
+        .iter()
+        .map(|input| match input.kind {
+            RefKind::Number => positive_number(&input.value).map(Some).ok_or_else(|| {
+                JsonRpcError::invalid_params(&format!(
+                    "a number reference must be a positive integer, got '{}'",
+                    bounded(&input.value)
+                ))
+            }),
+            RefKind::User => Ok(None),
+        })
+        .collect::<Result<_, _>>()?;
+
+    let mut resolved = Vec::with_capacity(numbers.len());
+    for (input, number) in params.refs.into_iter().zip(numbers) {
+        let (issue, merge_request, user) = match number {
+            Some(number) => {
+                let issue = state
+                    .issue_store
+                    .get(number)
+                    .await
+                    .map_err(|error| internal_error("refs.resolve issue read", error))?
+                    .map(|issue| RefNumberTarget {
+                        number: issue.number,
+                        title: issue.title,
+                    });
+                let merge_request = state
+                    .pr_store
+                    .get(number)
+                    .await
+                    .map_err(|error| internal_error("refs.resolve merge request read", error))?
+                    .map(|request| RefNumberTarget {
+                        number: request.number,
+                        title: request.title,
+                    });
+                (issue, merge_request, None)
+            }
+            None => {
+                let user = known_identity(state, &input.value)
+                    .await?
+                    .then(|| RefUserTarget {
+                        name: input.value.clone(),
+                    });
+                (None, None, user)
+            }
+        };
+        resolved.push(RefResolution {
+            kind: input.kind,
+            value: input.value,
+            issue,
+            merge_request,
+            user,
+        });
+    }
+    wire_result(&RefsResolveResult { refs: resolved }, "refs.resolve")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7909,6 +8192,7 @@ mod tests {
             "repos.commits",
             "search.query",
             "activity.events",
+            "refs.resolve",
         ] {
             assert_eq!(required_capability(method), Capability::Read, "{method}");
         }
@@ -8087,6 +8371,7 @@ mod tests {
             "repos.commits",
             "activity.events",
             "admin.export",
+            "refs.resolve",
         ];
         expected.sort_unstable();
         assert_eq!(names, expected);
@@ -15217,6 +15502,279 @@ mod tests {
             "the dispatch answers an op handle: {body}"
         );
         handle
+    }
+
+    // --- references: cross-references inside rendered bodies (slice 7i) ---
+
+    /// `refs.resolve` is the typed result of `wire_result` (never a bare
+    /// `json!`), so the helper reads `result.refs`.
+    async fn resolve_refs(app: &Router, token: &str, refs: JsonValue) -> JsonValue {
+        let (status, body) = post(
+            app,
+            RPC_PATH,
+            call("refs.resolve", json!({ "refs": refs })),
+            Some(token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("error").is_none(), "{body}");
+        body["result"]["refs"].clone()
+    }
+
+    /// A number resolves against BOTH stores: an issue alone, a merge
+    /// request alone, both under one number, and neither -- each answered in
+    /// the input's order, with the targets projected to number and title.
+    #[tokio::test]
+    async fn refs_resolve_answers_every_number_shape_in_input_order() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        // Issue #1 and request !1 share a number; request !2 has no issue.
+        state
+            .issue_store
+            .create("demo", "Broken button", "the body", "ada", 1, None)
+            .await
+            .unwrap();
+        let first = put_pr(&state, "noa_base", "feat-x", "open", None).await;
+        let second = put_pr(&state, "noa_base", "feat-y", "open", None).await;
+        assert_eq!((first, second), (1, 2));
+
+        let refs = resolve_refs(
+            &app,
+            TOKEN,
+            json!([
+                { "kind": "number", "value": "2" },
+                { "kind": "number", "value": "3" },
+                { "kind": "number", "value": "1" },
+                { "kind": "number", "value": "1" },
+            ]),
+        )
+        .await;
+        assert_eq!(
+            refs,
+            json!([
+                {
+                    "kind": "number",
+                    "value": "2",
+                    "issue": null,
+                    "merge_request": { "number": 2, "title": "diff fixture" },
+                    "user": null,
+                },
+                { "kind": "number", "value": "3", "issue": null, "merge_request": null, "user": null },
+                {
+                    "kind": "number",
+                    "value": "1",
+                    "issue": { "number": 1, "title": "Broken button" },
+                    "merge_request": { "number": 1, "title": "diff fixture" },
+                    "user": null,
+                },
+                {
+                    "kind": "number",
+                    "value": "1",
+                    "issue": { "number": 1, "title": "Broken button" },
+                    "merge_request": { "number": 1, "title": "diff fixture" },
+                    "user": null,
+                },
+            ]),
+            "one entry per input, same order, duplicates kept: {refs}"
+        );
+
+        // An empty batch is an empty answer, not an error.
+        assert_eq!(resolve_refs(&app, TOKEN, json!([])).await, json!([]));
+    }
+
+    /// A user reference is an EXACT, case-sensitive registry match answered
+    /// by the name ALONE -- never the role or the creation time -- and the
+    /// bootstrap identity resolves although it is never a row; an unknown
+    /// or badly spelled name answers `null`, not an error.
+    #[tokio::test]
+    async fn refs_resolve_names_a_known_user_by_name_alone() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        state
+            .user_registry
+            .create("ada", "operator", None)
+            .await
+            .unwrap();
+
+        let refs = resolve_refs(
+            &app,
+            TOKEN,
+            json!([
+                { "kind": "user", "value": "ada" },
+                { "kind": "user", "value": "bootstrap" },
+                { "kind": "user", "value": "nobody" },
+                { "kind": "user", "value": "Bad-Name" },
+                { "kind": "user", "value": "ADA" },
+                { "kind": "user", "value": "" },
+            ]),
+        )
+        .await;
+        assert_eq!(refs[0]["user"], json!({ "name": "ada" }), "{refs}");
+        assert_eq!(refs[0]["issue"], json!(null), "{refs}");
+        assert_eq!(refs[0]["merge_request"], json!(null), "{refs}");
+        // The projection is the name and nothing else: no role, no created_us.
+        assert_eq!(refs[0]["user"].as_object().unwrap().len(), 1, "{refs}");
+        assert_eq!(refs[1]["user"], json!({ "name": "bootstrap" }), "{refs}");
+        for index in 2..6 {
+            assert_eq!(refs[index]["user"], json!(null), "{refs}");
+            assert_eq!(
+                refs[index]["value"],
+                json!(["nobody", "Bad-Name", "ADA", ""][index - 2]),
+                "{refs}"
+            );
+        }
+    }
+
+    /// More than [MAX_RESOLVE_REFS] refs is INVALID_PARAMS stating the cap,
+    /// and a number that is not the canonical spelling of a positive integer
+    /// is INVALID_PARAMS naming the value -- checked before any store is
+    /// read, so nothing about a well-formed neighbour leaks from a refused
+    /// batch.
+    #[tokio::test]
+    async fn refs_resolve_refuses_an_oversized_or_malformed_batch() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        state
+            .issue_store
+            .create("demo", "Broken button", "", "ada", 1, None)
+            .await
+            .unwrap();
+        let number = |value: &str| json!({ "kind": "number", "value": value });
+
+        let over: Vec<JsonValue> = (0..=MAX_RESOLVE_REFS)
+            .map(|n| number(&n.to_string()))
+            .collect();
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("refs.resolve", json!({ "refs": over })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(&format!("at most {MAX_RESOLVE_REFS} references")),
+            "{body}"
+        );
+        // Exactly the cap is a fine batch (every number answered `none`).
+        let at_cap: Vec<JsonValue> = (1..=MAX_RESOLVE_REFS as u64)
+            .map(|n| number(&n.to_string()))
+            .collect();
+        let refs = resolve_refs(&app, TOKEN, json!(at_cap)).await;
+        assert_eq!(refs.as_array().unwrap().len(), MAX_RESOLVE_REFS);
+        assert_eq!(refs[0]["issue"]["title"], "Broken button", "{refs}");
+        assert_eq!(refs[0]["merge_request"], json!(null), "{refs}");
+        assert_eq!(refs[MAX_RESOLVE_REFS - 1]["value"], "100", "{refs}");
+        assert_eq!(refs[MAX_RESOLVE_REFS - 1]["issue"], json!(null), "{refs}");
+
+        for bad in ["0", "-1", "+7", " 7", "7 ", "07", "7a", "seven", "", "١٢"] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call(
+                    "refs.resolve",
+                    json!({ "refs": [number("1"), number(bad)] }),
+                ),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{bad}: {body}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{bad}: {body}"
+            );
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("positive integer"), "{bad}: {message}");
+            assert!(message.contains(&format!("'{bad}'")), "{bad}: {message}");
+            assert!(body.get("result").is_none(), "{bad}: {body}");
+        }
+        // An unknown kind is a params error too (the enum is closed).
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "refs.resolve",
+                json!({ "refs": [{ "kind": "pull", "value": "1" }] }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+
+        // A 20-digit value past u64 is refused as a number, not wrapped.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "refs.resolve",
+                json!({ "refs": [number("99999999999999999999")] }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+    }
+
+    /// The row is a READ: a reader may call it (the bodies it decorates are
+    /// readable by the same role), and the call writes nothing -- no
+    /// activity event is appended and no record changes.
+    #[tokio::test]
+    async fn refs_resolve_is_a_read_a_reader_may_call_and_appends_no_event() {
+        let (_tmp, app, reader, state) = fixture().await;
+        let issue = state
+            .issue_store
+            .create("demo", "Broken button", "the body", "viewer", 1, None)
+            .await
+            .unwrap();
+        let before = activity_log(&app, TOKEN).await.len();
+
+        let refs = resolve_refs(
+            &app,
+            &reader,
+            json!([
+                { "kind": "number", "value": issue.number.to_string() },
+                { "kind": "user", "value": "viewer" },
+                { "kind": "user", "value": "bootstrap" },
+            ]),
+        )
+        .await;
+        assert_eq!(refs[0]["issue"]["title"], "Broken button", "{refs}");
+        assert_eq!(refs[1]["user"], json!({ "name": "viewer" }), "{refs}");
+        // A reader resolves a name to the same bare projection an admin gets.
+        assert_eq!(refs[1]["user"].as_object().unwrap().len(), 1, "{refs}");
+        assert_eq!(refs[2]["user"], json!({ "name": "bootstrap" }), "{refs}");
+        assert_eq!(activity_log(&app, TOKEN).await.len(), before);
+        assert_eq!(
+            state.issue_store.get(issue.number).await.unwrap(),
+            Some(issue)
+        );
+    }
+
+    #[test]
+    fn positive_number_accepts_exactly_the_canonical_spelling() {
+        assert_eq!(positive_number("1"), Some(1));
+        assert_eq!(positive_number("18446744073709551615"), Some(u64::MAX));
+        for bad in [
+            "",
+            "0",
+            "01",
+            "-1",
+            "+1",
+            " 1",
+            "1 ",
+            "1.0",
+            "1e3",
+            "１２",
+            "١٢",
+            "18446744073709551616",
+            "99999999999999999999",
+        ] {
+            assert_eq!(positive_number(bad), None, "{bad}");
+        }
     }
 
     /// Binding files the `ts(export_to = ...)` attribute declares into the
