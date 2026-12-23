@@ -79,11 +79,10 @@
 //! | issues.labels.set | -- | write |
 //! | search.query | -- | read |
 //! | activity.events | -- | read |
+//! | admin.export | POST /api/v1/admin/export | admin |
 //!
 //! Deliberately NOT exposed: github.token (it mints a live GitHub
-//! credential; that blast radius stays on the HTTP lane) and admin.export
-//! (its deferred-op UX is undecided, and the profile forbids pretending a
-//! minutes-long copy fits a dispatch window).
+//! credential; that blast radius stays on the HTTP lane).
 //!
 //! Five of the browse/diff rows have NO REST twin (`me`, `snapshots.get`,
 //! `diff.pr`, `diff.snapshots`, `diff.file`); `blob.get` and `tree.list` do
@@ -286,6 +285,29 @@
 //! failure is the constant internal error. A delete appends no activity
 //! event (`repos.delete` sits on the residual list beside `repos.register`).
 //!
+//! One backup row (slice 7g): `admin.export { out? }` is ADMIN, the twin of
+//! `POST /api/v1/admin/export`, and runs the SAME live export
+//! ([backup::export_state]) the REST handler owns -- the database copied
+//! under a brief write lock, one `git bundle` per mirror scratch, then
+//! `manifest.json` with each artifact's sha256. `out` is trimmed; absent or
+//! blank lands in the REST route's own default `noa-backup`. It is a path on
+//! the SERVER (the export creates it and overwrites files inside it), the
+//! REST route's blast radius -- which is why the row is Admin.
+//!
+//! The export is a DEFERRED operation, never a dispatch: the copy plus the
+//! bundles routinely outlive the dispatch stall limit (seconds, a liveness
+//! guard and never an upstream budget), so the handler answers at once with
+//! the op handle `{ op_id, expires_in }` and the work settles through the
+//! op registry. A settled op carries `{ schema, version, out, files: [{ name,
+//! sha256, bytes }] }` -- the REST manifest plus the resolved `out` it
+//! echoes -- or the failure as INTERNAL_ERROR carrying the export's OWN
+//! message (the detail is the admin's diagnostic), never the constant
+//! internal shape. A dispatch-window timeout would have been worse than a
+//! late answer: the database copy finishes, the bundles keep running and
+//! `manifest.json` is never rewritten, so a repeated export leaves a STALE
+//! manifest beside a fresh `noa.redb` that fails the restore drill's
+//! checksum check. Exporting writes no table, so it appends no activity event.
+//!
 //! Eight issue rows complete the noa console (slice 4e): the issue tracker,
 //! redb-backed like the review and label stores (tables `issues` keyed by
 //! auto-increment number, `issue_comments` keyed `(issue, seq)`, and
@@ -431,7 +453,7 @@ use plana_rpc_server::{
 };
 
 use super::{
-    constant_time_eq,
+    backup, constant_time_eq,
     event_store::{self, EventHook, EventKind, EventRecord},
     github_broker,
     handlers::{self, AppState, PaginationParams},
@@ -515,7 +537,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 64] = [
+pub const METHOD_TABLE: [(&str, Capability); 65] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -622,6 +644,10 @@ pub const METHOD_TABLE: [(&str, Capability); 64] = [
     // The activity row (slice 6a): the server-side log the Activity page
     // reads newest first, one call, instead of a client-side fan-out.
     ("activity.events", Capability::Read),
+    // The backup export (slice 7g): the admin twin of the REST export
+    // route -- a live state snapshot copied onto the SERVER's filesystem,
+    // which is the blast radius that keeps it Admin.
+    ("admin.export", Capability::Admin),
 ];
 
 /// The capability a method requires. TOTAL by construction: an unknown name
@@ -1573,6 +1599,24 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                     let actor = connection_name(&ctx)?;
                     let params: UserDeleteParams = parse_params(ctx.params)?;
                     user_delete(&state, params, &actor).await
+                }
+            }
+        })
+        // The backup export (slice 7g): admin-only like the REST route, and
+        // the same shared [backup::export_state] call; the typed result
+        // adds the resolved `out` the manifest itself does not carry.
+        .method_ctx("admin.export", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    // The params are read by value; `ctx` stays whole for
+                    // the deferred hand-off below.
+                    let params: AdminExportParams = parse_params(ctx.params.clone())?;
+                    // Deferred: the dispatch answers the op handle now and
+                    // the export settles off the dispatch path.
+                    let out = export_out_dir(params.out.as_deref());
+                    ctx.defer(move |_handle| async move { run_export(state, out).await })
                 }
             }
         })
@@ -3028,6 +3072,72 @@ pub struct RepoCommitsResult {
     pub commits: Vec<CommitView>,
     /// True when more commits are reachable than this page returned.
     pub truncated: bool,
+}
+
+// --- backup export (slice 7g) ----------------------------------------------
+
+/// admin.export params: where on the SERVER to write the export. Absent or
+/// blank uses the REST route's own default (`noa-backup`, relative to the
+/// server process's working directory).
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/admin_export_params.ts"
+)]
+pub struct AdminExportParams {
+    /// Output directory path on the SERVER (never the browser's machine):
+    /// the export creates it, copies the database into it, bundles every
+    /// mirror scratch, and writes `manifest.json` there. Trimmed; absent,
+    /// `null` or blank = `noa-backup`. The REST route reads the same
+    /// directory from its body's `out` member.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub out: Option<String>,
+}
+
+/// One artifact an export wrote: the REST manifest row verbatim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/admin_export_file.ts"
+)]
+pub struct AdminExportFile {
+    /// File name inside the output directory (`noa.redb`, `<job>.bundle`).
+    pub name: String,
+    /// SHA-256 of the artifact, lowercase hex.
+    pub sha256: String,
+    /// Artifact size in bytes.
+    #[ts(type = "number")]
+    pub bytes: u64,
+}
+
+/// admin.export result: the REST route's manifest plus the resolved `out`
+/// directory it was written to.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/admin_export_result.ts"
+)]
+pub struct AdminExportResult {
+    /// Always `noa.backup/1` (the schema [backup::import_state] checks).
+    pub schema: String,
+    /// Server version that produced the backup (the package version).
+    pub version: String,
+    /// The directory on the server the export wrote (the trimmed `out`
+    /// echo; the REST manifest itself does not carry it).
+    pub out: String,
+    /// Every artifact written: `noa.redb` first, then one bundle per
+    /// mirror scratch.
+    pub files: Vec<AdminExportFile>,
+}
+
+/// The manifest `export_state` returns, deserialized into the same file
+/// struct; the RPC answer adds `out` on top of it.
+#[derive(Deserialize)]
+struct ExportManifest {
+    schema: String,
+    version: String,
+    files: Vec<AdminExportFile>,
 }
 
 /// The token query parameter, when present and non-empty.
@@ -5810,6 +5920,51 @@ async fn activity_events(
     wire_result(&ActivityEventsResult { events, next }, "activity.events")
 }
 
+// --- backup export (slice 7g) ----------------------------------------------
+//
+// `admin.export` is the RPC twin of `POST /api/v1/admin/export`: it calls
+// the SAME live export ([backup::export_state]) the REST handler owns, so
+// the copy / bundle / manifest sequence stays one implementation. Admin
+// only -- `out` names a directory on the SERVER and the export writes (and
+// overwrites) files there, the REST route's blast radius. `out` is trimmed;
+// absent or blank lands in the REST route's own default `noa-backup`. The
+// export runs as a DEFERRED operation: the dispatch answers the op handle
+// and the worker settles the typed [AdminExportResult] (the REST manifest
+// plus the resolved `out` it echoes; the REST response shape stays the
+// manifest itself). A failed export settles as the 500 mapping
+// ([status_rpc_error]) carrying the export's OWN message -- for an admin
+// fixing a backup, the message IS the diagnostic -- never the constant
+// internal error, whose message would hide the reason. Dispatch-window
+// cancellation would have left a stale manifest beside a fresh copy.
+
+/// The output directory an export writes: the request's `out` trimmed, or
+/// the REST route's own `noa-backup` default when absent or blank.
+fn export_out_dir(out: Option<&str>) -> String {
+    out.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("noa-backup")
+        .to_owned()
+}
+
+/// The settled outcome of one export: the typed manifest plus the resolved
+/// `out`, or the 500 mapping carrying the export's OWN message.
+async fn run_export(state: AppState, out: String) -> Result<Value, JsonRpcError> {
+    let manifest = backup::export_state(&state, std::path::Path::new(&out))
+        .await
+        .map_err(|message| typed_error(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let manifest: ExportManifest = serde_json::from_value(manifest)
+        .map_err(|error| internal_error("admin.export manifest", error))?;
+    wire_result(
+        &AdminExportResult {
+            schema: manifest.schema,
+            version: manifest.version,
+            out,
+            files: manifest.files,
+        },
+        "admin.export",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5842,16 +5997,14 @@ mod tests {
     async fn fixture() -> (tempfile::TempDir, Router, String, AppState) {
         let _ = tracing_subscriber::fmt().try_init();
         let tmp = tempfile::TempDir::new().unwrap();
-        let db = Arc::new(
-            redb::Database::builder()
-                .create(tmp.path().join("rpc.redb"))
-                .unwrap(),
-        );
+        let db_file = tmp.path().join("rpc.redb");
+        let db = Arc::new(redb::Database::builder().create(&db_file).unwrap());
         // A scratch dir under the test's own TempDir: mirror.jobs.delete
         // removes `<scratch_dir>/<name>.git`, and the default is the
         // RELATIVE `mirror-cache` -- a test must never touch the CWD.
         let scratch = tmp.path().join("mirror-scratch");
         let state = AppState::new(db)
+            .with_db_path(db_file.to_string_lossy().to_string())
             .with_api_token(TOKEN.to_string())
             .with_mirror_config(crate::server::mirror::MirrorConfig {
                 scratch_dir: scratch,
@@ -7702,9 +7855,8 @@ mod tests {
         let unique = names.len();
         names.dedup();
         assert_eq!(names.len(), unique, "duplicate method in METHOD_TABLE");
-        // The two methods with a documented blast radius stay out.
+        // The one method with a documented blast radius stays out.
         assert!(!names.contains(&"github.token"));
-        assert!(!names.contains(&"admin.export"));
         // Unknown names -- including the framework's own built-ins -- require
         // the most restricted capability.
         for method in ["op.status", "event.subscribe", "prs.lete", ""] {
@@ -7727,6 +7879,9 @@ mod tests {
         // The repository catalogue delete (slice 7f) is Admin too, like the
         // destructive REST route it replays.
         assert_eq!(required_capability("repos.delete"), Capability::Admin);
+        // The backup export (slice 7g) is Admin too: it writes to a path on
+        // the server's filesystem, the REST route's blast radius.
+        assert_eq!(required_capability("admin.export"), Capability::Admin);
         // The browse/diff group is part of the read surface: a reader may
         // browse and diff, which is the whole point of the console's read side.
         for method in [
@@ -7931,6 +8086,7 @@ mod tests {
             "repos.refs.list",
             "repos.commits",
             "activity.events",
+            "admin.export",
         ];
         expected.sort_unstable();
         assert_eq!(names, expected);
@@ -14897,6 +15053,170 @@ mod tests {
         )
         .await;
         assert_eq!(admin_older["events"][0]["title"], "dana", "{admin_older}");
+    }
+
+    // --- backup export (slice 7g) ---------------------------------------
+
+    /// `admin.export` resolves the REST route's default when `out` is
+    /// absent or blank, and trims a real path (the REST handler's own
+    /// absent-member default is the same `noa-backup`).
+    #[test]
+    fn admin_export_resolves_absent_or_blank_out_to_noa_backup() {
+        assert_eq!(export_out_dir(None), "noa-backup");
+        assert_eq!(export_out_dir(Some("")), "noa-backup");
+        assert_eq!(export_out_dir(Some("   ")), "noa-backup");
+        assert_eq!(
+            export_out_dir(Some("  /srv/noa-backup  ")),
+            "/srv/noa-backup"
+        );
+    }
+
+    /// Poll `op.status` until the op settles (the registry settles the
+    /// handle on its own task; a few polls is plenty for a tiny database).
+    async fn settle_op(app: &Router, op_id: &str) -> JsonValue {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let (status, body) = post(
+                app,
+                RPC_PATH,
+                call("op.status", json!({ "op_id": op_id })),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.get("error").is_none(), "{body}");
+            let outcome = &body["result"];
+            if outcome["status"] != "pending" || std::time::Instant::now() > deadline {
+                return outcome.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// `admin.export` is ADMIN like the REST route it replays, and it is a
+    /// DEFERRED operation: the dispatch answers the op handle at once (the
+    /// export would otherwise be cut off by the dispatch stall limit,
+    /// leaving a stale manifest beside a fresh database copy), and the
+    /// settled op carries the typed manifest -- exporting into a TempDir
+    /// answers the schema / version / resolved `out`, at least `noa.redb`
+    /// with a 64-hex sha256 and a positive byte count, and a `manifest.json`
+    /// on disk in that directory; a second export over the same dir
+    /// succeeds; an invalid `out` (a path under a regular file) settles as
+    /// the 500 mapping carrying the export's own message, not a panic; a
+    /// reader and an operator are refused before any op is created.
+    #[tokio::test]
+    async fn admin_export_is_admin_only_and_defers_to_the_typed_manifest() {
+        let (tmp, app, reader, operator, state) = fixture_with_operator().await;
+        let out_dir = tmp.path().join("backup");
+        let out = out_dir.to_string_lossy().to_string();
+
+        // A reader and an operator are refused by the guard, before the
+        // handler runs: nothing is created in the requested directory.
+        for token in [&reader, &operator] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call("admin.export", json!({ "out": out })),
+                Some(token),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["error"]["code"], error_codes::AUTH_ERROR, "{body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("lacks 'admin'"),
+                "{body}"
+            );
+            assert!(body.get("result").is_none(), "{body}");
+        }
+        assert!(!out_dir.exists(), "a refused export must create nothing");
+
+        // Start one export: the dispatch answers the op handle AT ONCE and
+        // nothing has been written yet (the work has not run).
+        let started = start_export(&app, &out).await;
+        assert!(started["expires_in"].as_u64().unwrap_or(0) > 0, "{started}");
+        // The settled op carries the typed manifest: the REST fields plus
+        // the resolved `out`.
+        let outcome = settle_op(&app, started["op_id"].as_str().unwrap()).await;
+        assert_eq!(outcome["status"], "completed", "{outcome}");
+        assert_eq!(outcome["method"], "admin.export", "{outcome}");
+        let result = &outcome["result"];
+        assert_eq!(result["schema"], "noa.backup/1", "{outcome}");
+        assert_eq!(result["version"], env!("CARGO_PKG_VERSION"), "{outcome}");
+        assert_eq!(result["out"], out, "{outcome}");
+        let files = result["files"]
+            .as_array()
+            .unwrap_or_else(|| panic!("files array: {outcome}"));
+        let redb = files
+            .iter()
+            .find(|file| file["name"] == "noa.redb")
+            .unwrap_or_else(|| panic!("noa.redb missing: {outcome}"));
+        let sha = redb["sha256"].as_str().unwrap_or_default();
+        assert_eq!(sha.len(), 64, "{outcome}");
+        assert!(
+            sha.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "sha256 must be lowercase hex: {sha}"
+        );
+        assert!(redb["bytes"].as_u64().unwrap_or(0) > 0, "{outcome}");
+        assert!(out_dir.join("noa.redb").exists());
+        assert!(out_dir.join("manifest.json").exists());
+
+        // A second export over the same dir succeeds and keeps the shape.
+        let again = start_export(&app, &out).await;
+        let outcome = settle_op(&app, again["op_id"].as_str().unwrap()).await;
+        assert_eq!(outcome["status"], "completed", "{outcome}");
+        assert_eq!(outcome["result"]["schema"], "noa.backup/1", "{outcome}");
+        assert_eq!(outcome["result"]["out"], out, "{outcome}");
+        assert!(outcome["result"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["name"] == "noa.redb"));
+
+        // An invalid out (a path under a regular file) SETTLES as the 500
+        // mapping carrying the export's own message -- not a panic, not a
+        // stalled dispatch, and not the constant internal error shape.
+        let blocker = tmp.path().join("not-a-dir");
+        std::fs::write(&blocker, b"file").unwrap();
+        let invalid = blocker.join("backup").to_string_lossy().to_string();
+        let expected = backup::export_state(&state, std::path::Path::new(&invalid))
+            .await
+            .expect_err("a path under a regular file must fail");
+        assert!(expected.starts_with("create out dir:"), "{expected}");
+        let failed = start_export(&app, &invalid).await;
+        let outcome = settle_op(&app, failed["op_id"].as_str().unwrap()).await;
+        assert_eq!(outcome["status"], "failed", "{outcome}");
+        let error = &outcome["error"];
+        assert_eq!(error["code"], error_codes::INTERNAL_ERROR, "{outcome}");
+        assert_eq!(
+            error["message"].as_str(),
+            Some(expected.as_str()),
+            "{outcome}"
+        );
+        assert_eq!(error["data"]["http_status"], 500, "{outcome}");
+        assert!(outcome.get("result").is_none(), "{outcome}");
+    }
+
+    /// POST `admin.export` and return the op handle the dispatch answers.
+    async fn start_export(app: &Router, out: &str) -> JsonValue {
+        let (status, body) = post(
+            app,
+            RPC_PATH,
+            call("admin.export", json!({ "out": out })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("error").is_none(), "{body}");
+        let handle = body["result"].clone();
+        assert!(
+            handle["op_id"].as_str().is_some_and(|id| !id.is_empty()),
+            "the dispatch answers an op handle: {body}"
+        );
+        handle
     }
 
     /// Binding files the `ts(export_to = ...)` attribute declares into the

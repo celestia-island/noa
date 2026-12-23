@@ -33,3 +33,31 @@
   font-size: var(--text-sm, 0.875rem);
   line-height: 1.55;
 }
+
+// The admin backup card: the success block under the export button — the
+// notice, the manifest facts and the artifact table.
+.noa-backup-result {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12, 0.75rem);
+}
+
+.noa-backup-files {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm, 0.875rem);
+
+  th,
+  td {
+    padding: var(--space-4, 0.25rem) var(--space-8, 0.5rem) var(--space-4, 0.25rem) 0;
+    text-align: left;
+    vertical-align: top;
+    overflow-wrap: anywhere;
+  }
+
+  th {
+    color: rgb(var(--color-muted));
+    font-weight: 600;
+    border-bottom: 1px solid var(--border-input);
+  }
+}

@@ -119,3 +119,6 @@ export * from "./user_create_result";
 export * from "./user_delete_params";
 export * from "./user_delete_result";
 export * from "./people_cascade";
+export * from "./admin_export_params";
+export * from "./admin_export_file";
+export * from "./admin_export_result";
