@@ -55,6 +55,20 @@ describe("rpc gateway adapter", () => {
   });
 
   it("sends each gateway call to its method with the named params the server parses", async () => {
+    // The one deferred method in the sweep: admin.export answers an op
+    // handle and op.status settles it at once, so the sweep never waits.
+    let ops = 0;
+    hub.respond = (call) => {
+      if (call.method === "admin.export") {
+        ops += 1;
+        return { op_id: "op-" + ops, expires_in: 1800 };
+      }
+      if (call.method === "op.status") {
+        const opId = (call.params as { op_id: string }).op_id;
+        return { op_id: opId, status: "completed", method: "admin.export", result: {} };
+      }
+      return null;
+    };
     const rpc = createRpcGateway("http://noa.test");
     await rpc.probe();
     await rpc.listProjects();
@@ -158,9 +172,13 @@ describe("rpc gateway adapter", () => {
       { method: "users.delete", params: { name: "dana" } },
       // Absent and blank out mean the server's noa-backup default: the
       // member is pruned; a real path rides trimmed.
+      // Deferred: each export is followed by its op.status collection.
       { method: "admin.export", params: {} },
+      { method: "op.status", params: { op_id: "op-1" } },
       { method: "admin.export", params: { out: "/srv/noa-backup" } },
+      { method: "op.status", params: { op_id: "op-2" } },
       { method: "admin.export", params: {} },
+      { method: "op.status", params: { op_id: "op-3" } },
       { method: "runs.list", params: { repo: "demo" } },
       { method: "mirror.jobs.list", params: {} },
       // The whole job record rides the upsert; delete names the job.
@@ -320,7 +338,31 @@ describe("rpc gateway adapter", () => {
         { name: "pilot.bundle", sha256: "0123456789abcdef".repeat(4), bytes: 1024 },
       ],
     };
-    hub.respond = canned({ "admin.export": exported });
+    // The server DEFERS the export: admin.export answers an op handle and
+    // the gateway collects the outcome through op.status. A settled
+    // failure is rethrown with the server's own message and http status.
+    let ops = 0;
+    const outcomes = new Map<string, unknown>();
+    const failed = new Map<string, string>();
+    hub.respond = (call) => {
+      if (call.method === "admin.export") {
+        ops += 1;
+        const opId = "op-" + ops;
+        if (call.params && typeof call.params === "object" && "out" in call.params && (call.params as { out: string }).out === "/blocked") {
+          failed.set(opId, "create out dir: Not a directory (os error 20)");
+        } else {
+          outcomes.set(opId, exported);
+        }
+        return { op_id: opId, expires_in: 1800 };
+      }
+      if (call.method === "op.status") {
+        const opId = (call.params as { op_id: string }).op_id;
+        const message = failed.get(opId);
+        if (message) return { op_id: opId, status: "failed", method: "admin.export", error: { code: -32603, message, data: { http_status: 500 } } };
+        return { op_id: opId, status: "completed", method: "admin.export", result: outcomes.get(opId) };
+      }
+      return null;
+    };
     const rpc = createRpcGateway("http://noa.test");
     await expect(rpc.exportBackup("/srv/noa-backup")).resolves.toEqual(exported);
     await expect(rpc.exportBackup()).resolves.toEqual(exported);
@@ -328,6 +370,12 @@ describe("rpc gateway adapter", () => {
       { out: "/srv/noa-backup" },
       {},
     ]);
+    expect(hub.calls("op.status").map((call) => call.params)).toEqual([{ op_id: "op-1" }, { op_id: "op-2" }]);
+    // A refusal that settles on the op reads like any method's refusal.
+    await expect(rpc.exportBackup("/blocked")).rejects.toMatchObject({
+      message: "create out dir: Not a directory (os error 20)",
+      status: 500,
+    });
   });
 
   it("unwraps the review envelopes and passes a verdict and a summary through verbatim", async () => {

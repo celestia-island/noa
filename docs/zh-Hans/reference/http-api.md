@@ -464,11 +464,14 @@ issue 的 `title` + `body` + `project` + `author` + `#number`；标签的 `name`
 返回 `{ events: EventRecord[], next: string | null }`：`next` 是**本次返回的最后一行**的 id，只有扫描到表头都没有更早的匹配行时才为 `null`（多读一条匹配行来判断）——不会出现空的尾页。
 **保留策略目前是手动的**：`EventStore::prune_before(day)` 暴露在存储上并有测试，但没有定时器调用它。
 备份导出在两条车道都提供：RPC 侧的 `admin.export { out? }`（**admin**，与 REST 的 `POST /api/v1/admin/export` 是同一次实时导出 `backup::export_state`，让 Settings 页不必走 REST 车道）。
-`out` 去首尾空白；缺省、`null` 或空白 → `noa-backup`（相对路径按**服务器进程**的工作目录解析）。⚠️ `out` 是**服务器上**的目录路径（不是浏览器机器）：
+`out` 去首尾空白（**仅 RPC 侧**；REST 原样使用请求体里的 `out`）；缺省、`null` 或空白 → `noa-backup`（相对路径按**服务器进程**的工作目录解析）。⚠️ `out` 是**服务器上**的目录路径（不是浏览器机器）：
 服务端会在那里创建目录、写入数据库文件副本、对每个镜像暂存克隆做 `git bundle` 并写 `manifest.json`，与 REST 路由完全相同的影响半径——所以本方法仅限 admin。
 导出期间短暂持有数据库写事务（读者照常可用，MVCC），产物逐个计算 sha256；同一目录可重复导出（覆盖同名产物与 `manifest.json`）。
 返回 `{ schema, version, out, files: [{ name, sha256, bytes }] }`：`schema` 恒为 `noa.backup/1`，`version` 是服务端版本，`out` 回显实际写入的目录（去首尾空白后的解析结果），`files` 至少含 `noa.redb`（其后每个镜像暂存克隆一个 `<job>.bundle`），`sha256` 为 64 位小写十六进制、`bytes` 为字节数。
-REST 路由的响应体就是这份 manifest 本身（`{ schema, version, files }`，没有 `out`）；两条车道共用同一次导出实现。
+**本方法是延迟操作（deferred）**：dispatch 立即返回操作句柄 `{ op_id, expires_in }`，导出（数据库拷贝 + 每个暂存克隆一个 `git bundle` + 写 manifest）在 dispatch 路径之外运行，结果通过内建的 `op.status` 收集。
+为什么不能同步：RPC 车道的 dispatch 在数秒处就会被**活性守卫**取消（它是活性守卫，从来不是上游预算）——同步导出会在数据库拷完后被掐断、bundle 还在跑、`manifest.json` 不会被重写，再次导出就会在新的 `noa.redb` 旁留下**过期的 manifest**，恢复演练的校验和会失败。
+成功结算为 `completed`，`result` 即上面的 manifest；失败结算为 `failed`，`error` 带 `INTERNAL_ERROR`（`-32603`，`data.http_status = 500`）与导出自己的消息（管理员修备份要看的就是这条）。
+REST 路由的响应体就是这份 manifest 本身（`{ schema, version, files }`，没有 `out`），它是普通 axum 处理器、不受 dispatch 窗口约束；两条车道共用同一次导出实现。
 失败（例如 `out` 不可写、某个 bundle 失败）→ `-32603`，消息是**服务端导出的原始失败原因**（如 `create out dir: ...` / `write manifest: ...`）——admin 排障要的就是这条细节，不是笼统的 `internal server error`；失败的导出可能已在目录里留下部分文件。
 导出不改任何存储表，因此不追加活动事件。
 `#[derive(TS)]` 在 `cargo test` 时导出到 `packages/webui/src/bindings/`（每类型一个文件），

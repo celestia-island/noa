@@ -333,6 +333,14 @@ export interface NoaGateway {
    *  the server's `noa-backup` default (the REST route's own default). The
    *  answer is the manifest plus the resolved `out` the REST body does not
    *  carry; a failure carries the server's own export message. */
+  /** Export a server backup (`admin.export`, admin only): the database
+   *  copied under a brief write lock, one git bundle per mirror scratch, and
+   *  `manifest.json`. Absent or blank `out` uses the server's `noa-backup`
+   *  default. The export is a DEFERRED operation: the server answers an op
+   *  handle at once (a synchronous copy would be cut off by the dispatch
+   *  stall limit), and this call polls the built-in `op.status` until the op
+   *  settles -- resolving with the manifest plus the resolved `out`, or
+   *  rejecting with the server's own export message. */
   exportBackup(out?: string): Promise<AdminExportResult>;
   listRuns(repo: string): Promise<RunRecord[]>;
   /** A repo's branches and tags, derived from the shared ref namespace
@@ -361,6 +369,11 @@ export interface NoaGateway {
   getGithubConfig(): Promise<{ configured: boolean }>;
   listGithubInstallations(): Promise<unknown[]>;
 }
+
+/** How long the console waits for a deferred backup export to settle: the
+ *  copy plus one bundle per mirror scratch is seconds at family scale, and the
+ *  server's op window is minutes -- this sits well inside it. */
+export const BACKUP_EXPORT_DEADLINE_MS = 10 * 60_000;
 
 const SERVER_KEY = "noa.server_base_url";
 const TOKEN_KEY = "noa.server_token";
@@ -664,6 +677,64 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
     }
   }
 
+  /** One op's outcome as `op.status` answers it: `pending` until the worker
+   *  settles, then exactly one of `result` / `error`. */
+  interface OpOutcomeLike {
+    op_id?: string;
+    status?: string;
+    result?: unknown;
+    error?: { code?: number; message?: string; data?: Record<string, unknown> };
+  }
+
+  function opOutcome(value: unknown): OpOutcomeLike {
+    return value !== null && typeof value === "object" ? (value as OpOutcomeLike) : {};
+  }
+
+  function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  /** Call a method whose handler DEFERS its work: the dispatch answers an op
+   *  handle `{ op_id, expires_in }` at once, and the real outcome settles
+   *  later. Collected through the built-in `op.status`, which every transport
+   *  speaks like any call -- no op channel needed. A settled failure is
+   *  rethrown as the GatewayError the caller's handler already expects (the
+   *  server's own message, the `data.http_status`), so a deferred method's
+   *  refusals read exactly like a synchronous method's. */
+  async function awaitDeferred<T>(
+    method: string,
+    params: unknown,
+    deadlineMs: number,
+    pollMs = 500,
+  ): Promise<T> {
+    const accepted = opOutcome(await invoke<unknown>(method, params));
+    const opId = accepted.op_id;
+    if (typeof opId !== "string" || opId === "") {
+      throw new GatewayError(`${method} answered no op handle`, "unknown", 0);
+    }
+    const deadline = Date.now() + deadlineMs;
+    for (;;) {
+      // The first read is immediate: a small export may already have
+      // settled, and there is no reason to make it wait a poll interval.
+      const outcome = opOutcome(await invoke<unknown>("op.status", { op_id: opId }));
+      if (outcome.status === "completed") return outcome.result as T;
+      if (outcome.status === "failed") {
+        const error = outcome.error;
+        const data = error?.data ?? {};
+        const status = typeof data["http_status"] === "number" ? data["http_status"] : 0;
+        throw new GatewayError(
+          error?.message || `${method} failed`,
+          status === 404 ? "notFound" : status === 403 ? "forbidden" : "server",
+          status,
+        );
+      }
+      if (Date.now() >= deadline) {
+        throw new GatewayError(`${method} did not settle in time`, "server", 0);
+      }
+      await sleep(pollMs);
+    }
+  }
+
   return {
     client: () => client,
     rebind: bind,
@@ -890,12 +961,15 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
     deleteUser: (name) => invoke<UserDeleteResult>("users.delete", { name } satisfies UserDeleteParams),
     // An absent or blank out lands in the server's default `noa-backup`:
     // the member is pruned rather than sent blank, and a value rides
-    // trimmed (the server trims too).
+    // trimmed (the server trims too). The server DEFERS the export (its
+    // dispatch answers an op handle); the outcome is collected through the
+    // built-in `op.status`, which every transport speaks like any call.
     exportBackup: (out) => {
       const trimmed = out?.trim() ?? "";
-      return invoke<AdminExportResult>(
+      return awaitDeferred<AdminExportResult>(
         "admin.export",
         trimmed ? ({ out: trimmed } satisfies AdminExportParams) : {},
+        BACKUP_EXPORT_DEADLINE_MS,
       );
     },
     listRuns: (repo) => invoke<RunRecord[]>("runs.list", { repo } satisfies RunsListParams),
