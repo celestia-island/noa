@@ -62,6 +62,10 @@ import { useLocale, useT } from "@/i18n";
 
 import { bodyReferences, indexResolutions, linkReferences, refKey, retitleReferences, type RefLabels } from "./refs";
 
+/** The server's per-call cap on references (`refs.resolve`): a batch over it
+ *  is refused whole, so the console never sends one. */
+export const REF_BATCH_CAP = 100;
+
 export const ProseBody = defineComponent({
   name: "ProseBody",
   props: {
@@ -124,17 +128,27 @@ export const ProseBody = defineComponent({
       observe();
     }
 
-    /** The answers for `refs`, asking the server ONCE for every ref this
-     *  body has not asked about yet. */
+    /** The server refuses a batch over its cap whole, so a body with more
+     *  distinct references than that (a tracking issue) is asked in chunks,
+     *  each within it. One chunk per call; every ref of the body is still
+     *  asked exactly once. */
+    function chunk<T>(items: T[], size: number): T[][] {
+      const out: T[][] = [];
+      for (let index = 0; index < items.length; index += size) out.push(items.slice(index, index + size));
+      return out;
+    }
+
+    /** The answers for `refs`, asking the server for every ref this body has
+     *  not asked about yet, in chunks of the server's cap. */
     async function resolveBatch(refs: RefInput[]): Promise<Map<string, RefResolution>> {
       const fresh = refs.filter((ref) => !resolutions.has(refKey(ref.kind, ref.value)));
-      if (fresh.length > 0) {
+      for (const part of chunk(fresh, REF_BATCH_CAP)) {
         // A refusal or a transport failure resolves to nothing: every
         // reference of the batch then stays the text the author wrote.
         const pending: Promise<Map<string, RefResolution>> = gateway
-          .resolveRefs(fresh)
+          .resolveRefs(part)
           .then(indexResolutions, () => new Map<string, RefResolution>());
-        for (const ref of fresh) {
+        for (const ref of part) {
           const key = refKey(ref.kind, ref.value);
           resolutions.set(key, pending.then((byKey) => byKey.get(key) ?? null));
         }

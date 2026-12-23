@@ -350,3 +350,101 @@ describe("cross-references inside a rendered body", () => {
     expect(body.querySelectorAll(".noa-ref")).toHaveLength(2);
   });
 });
+
+describe("the reference pass across chunk boundaries, late answers and unmount", () => {
+  let hub: FakeRpcHub;
+
+  beforeAll(warmProse, PROSE_WARM_UP_MS);
+
+  beforeEach(() => {
+    installNoaI18n();
+    window.localStorage.setItem("noa.server_base_url", "http://noa.test");
+    window.localStorage.setItem("noa.server_token", "test-token");
+    hub = new FakeRpcHub();
+    setRpcClientFactory(hub.factory);
+  });
+
+  it("asks a body with more references than the server cap in chunks, and links every one", async () => {
+    // The server refuses a batch over 100 whole; a tracking issue names
+    // more than that, and an un-chunked call left ALL of them plain text.
+    const table: Parameters<typeof refResolver>[0] = {};
+    const numbers: string[] = [];
+    for (let n = 1; n <= 205; n += 1) {
+      const value = String(n);
+      numbers.push(value);
+      table["number:" + value] = { issue: { number: n, title: "Issue " + value } };
+    }
+    hub.respond = refResolver(table);
+    const { wrapper } = mountProse("lead-in\n\n" + numbers.map((n) => "#" + n).join(" "));
+    try {
+      await settleProse(wrapper.element);
+      await waitForProse(() => wrapper.findAll(".noa-ref").length === 205, "all 205 references");
+      const calls = hub.calls("refs.resolve");
+      expect(calls).toHaveLength(3);
+      expect(calls.map((call) => (call.params as { refs: unknown[] }).refs.length)).toEqual([100, 100, 5]);
+      // Chunked, not repeated: every ref asked exactly once.
+      const asked = calls.flatMap((call) => (call.params as { refs: { value: string }[] }).refs).map((ref) => ref.value);
+      expect(new Set(asked).size).toBe(205);
+      expect(wrapper.findAll(".noa-ref-issue")).toHaveLength(205);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("drops a late answer that described a previous body", async () => {
+    // #7 is asked for the FIRST body; the answer is held; the body is
+    // replaced by one that asks #8 and gets it at once; the held #7
+    // answer lands last and must not wrap #7 on the new body -- which
+    // does not contain it -- nor overwrite the applied answers.
+    const base = refResolver({
+      "number:7": { issue: ISSUE },
+      "number:8": { issue: { number: 8, title: "Eighth" } },
+    });
+    const releases: (() => void)[] = [];
+    hub.respond = async (call) => {
+      if (call.method === "refs.resolve") {
+        // EVERY call is held until the test releases it, in call order.
+        await new Promise<void>((resolve) => releases.push(resolve));
+      }
+      return base(call);
+    };
+    const { wrapper, set } = mountProse("lead-in\n\n#7");
+    try {
+      await settleProse(wrapper.element);
+      await waitForProse(() => releases.length === 1, "the first call");
+      // Scan A (#7) is held. Replace the body: the renderer rewrites the
+      // SAME element, so scan B (#8) is a newer scan of the same node --
+      // the one case the body-identity guard cannot tell apart.
+      set("lead-in\n\n#8");
+      await settleProse(wrapper.element);
+      await waitForProse(() => releases.length === 2, "the second call");
+      // Answer B first: it is applied, #8 is linked.
+      releases[1]!();
+      await waitForProse(() => wrapper.findAll(".noa-ref").length === 1, "the new body's reference");
+      // NOW answer A, the stale one, while the component is still mounted.
+      releases[0]!();
+      await settleProse(wrapper.element);
+      // Only #8 is linked; #7 -- which this body never spelled -- is
+      // not. The stale answer must not have replaced the applied ones
+      // either: a language switch re-titles from what the NEWEST scan
+      // applied, and #8 keeps its own title (a stale `applied` would
+      // leave #8's title untranslated, or re-translate it with #7's).
+      expect(refsUnder(wrapper)).toEqual([["/issues/8", "#8", "Issue #8: Eighth"]]);
+      setNoaLocale("zh-Hans");
+      await settleProse(wrapper.element);
+      expect(refsUnder(wrapper)[0]![2]).toBe("议题 #8：Eighth");
+    } finally {
+      wrapper.unmount();
+      setNoaLocale("en");
+    }
+  });
+
+  it("disconnects its observer on unmount", () => {
+    const disconnect = vi.spyOn(MutationObserver.prototype, "disconnect");
+    const { wrapper } = mountProse("lead-in\n\n#7");
+    const before = disconnect.mock.calls.length;
+    wrapper.unmount();
+    expect(disconnect.mock.calls.length).toBeGreaterThan(before);
+    disconnect.mockRestore();
+  });
+});
