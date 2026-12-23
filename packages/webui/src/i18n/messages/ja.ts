@@ -347,6 +347,15 @@ const messages: Record<string, string> = {
   "noa::snapshots.kind.file": "ファイル",
 
   "noa::snapshots.kind.gitlink": "サブモジュール",
+  "noa::snapshots.export.title": "ミラーのスクラッチへエクスポート",
+  "noa::snapshots.export.repo": "ミラージョブ",
+  "noa::snapshots.export.repoHelp": "コミットを受け取るミラージョブ（スクラッチクローンは <repo>.git）。このワークスペースがミラージョブに属する場合は自動で入力されます。",
+  "noa::snapshots.export.button": "スナップショットをエクスポート",
+  "noa::snapshots.export.busy": "エクスポート中…",
+  "noa::snapshots.export.success": "{commit} を {ref} へエクスポートしました",
+  "noa::snapshots.export.ref": "参照",
+  "noa::snapshots.export.commit": "コミット",
+  "noa::snapshots.export.error": "サーバーがスナップショットのエクスポートを拒否しました。",
 
   // ── users / access ───────────────────────────────────────────────
   "noa::users.title": "ユーザー",

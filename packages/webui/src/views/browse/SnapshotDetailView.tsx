@@ -8,17 +8,22 @@
 // `blob.get` -- the tree walk happened in the listing already.
 // A listing the reader has already left (a deeper directory answering after
 // the root crumb) lands nowhere: `useAsyncData` keeps only the newest read.
+// Operators and admins (never a reader) also get a compact export card: it
+// serializes this snapshot into a mirror job's scratch clone as a git commit
+// (`snapshots.export`) and shows the returned ref and commit inline. Export
+// changes nothing in the snapshot record, so the page re-reads nothing.
 
 import { computed, defineComponent, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 
-import { HkCard, HkPageHeader, HkTable, formatDateTime } from "@celestia-island/hikari";
+import { HkAlert, HkButton, HkCard, HkInput, HkPageHeader, HkTable, formatDateTime } from "@celestia-island/hikari";
 
-import type { TreeListResult } from "@/bindings";
+import type { SnapshotExportResult, TreeListResult } from "@/bindings";
 import { gateway } from "@/api/gateway";
 import { PageState } from "@/components/PageState";
-import { useAsyncData } from "@/composables/useAsyncData";
+import { toGatewayError, useAsyncData } from "@/composables/useAsyncData";
 import { useT } from "@/i18n";
+import { useSessionStore } from "@/stores/session";
 
 import { FileViewerDialog } from "./FileViewerDialog";
 import { TreeCrumbs } from "./TreeCrumbs";
@@ -34,13 +39,32 @@ interface SnapshotFact {
   mono: boolean;
 }
 
+/**
+ * The mirror job whose scratch a snapshot's workspace belongs to, or "" when
+ * the workspace is not a mirror workspace. src/server/mirror.rs names mirror
+ * workspaces `mirror.<job>.<branch>` (tags `mirror.<job>.tag.<tag>`, PR
+ * heads `mirror.<job>.pr.<N>`) and restricts the job name to
+ * `^[a-z0-9][a-z0-9-]{0,63}$`, so the first dot after `mirror.` always ends
+ * the job name and any other workspace prefills nothing.
+ */
+export function mirrorRepoForWorkspace(workspace: string): string {
+  const match = /^mirror\.([a-z0-9][a-z0-9-]{0,63})\.(.+)$/.exec(workspace);
+  return match ? match[1] : "";
+}
+
 export default defineComponent({
   name: "SnapshotDetailView",
   setup() {
     const route = useRoute();
     const { t } = useT();
+    const session = useSessionStore();
 
     const id = computed(() => String(route.params["id"] ?? ""));
+
+    // Operator or admin only (the REST route is a POST / write and the RPC
+    // twin requires the same capability): a reader gets no card, no controls
+    // and sends no call.
+    const canExport = computed(() => session.identity?.role !== "reader");
 
     const snapshot = useAsyncData(() => gateway.getSnapshot({ id: id.value }), { poll: false });
 
@@ -66,14 +90,64 @@ export default defineComponent({
       { immediate: true },
     );
 
+    // ── export to the mirror scratch (slice 7j) ──────────────────────
+    const repo = ref("");
+    // Monotonic export token: a new snapshot id bumps it, so a late answer
+    // (or refusal) from the previous snapshot is dropped.
+    let exportToken = 0;
+    const exporting = ref(false);
+    const exportError = ref("");
+    const exported = ref<SnapshotExportResult | null>(null);
     // A new id is a new resource: drop the old facts and return to its root.
+    // An export still in flight for the old id is abandoned: its token is
+    // stale, so neither its result nor its refusal may land on the new card.
     watch(id, () => {
+      exportToken += 1;
+      exporting.value = false;
       snapshot.data.value = null;
       tree.data.value = null;
       path.value = "";
       viewer.reset();
       void snapshot.reload();
     });
+
+
+    // A new snapshot record (first load, a retry that succeeded, a new route
+    // id) resets the export outcome and prefills the repo from the snapshot's
+    // workspace -- only when that workspace is a mirror workspace. The
+    // snapshot record itself never changes on export, so nothing re-reads.
+    watch(
+      () => snapshot.data.value?.id,
+      () => {
+        exported.value = null;
+        exportError.value = "";
+        repo.value = mirrorRepoForWorkspace(snapshot.data.value?.workspace ?? "");
+      },
+    );
+
+    async function exportSnapshot(): Promise<void> {
+      const target = repo.value.trim();
+      if (exporting.value || target.length === 0) return;
+      const token = ++exportToken;
+      exporting.value = true;
+      exportError.value = "";
+      exported.value = null;
+      try {
+        const result = await gateway.exportSnapshot(target, id.value);
+        // The page moved to another snapshot while the export ran: the
+        // answer describes the old one and lands nowhere.
+        if (token !== exportToken) return;
+        exported.value = result;
+      } catch (caught) {
+        if (token !== exportToken) return;
+        // The server's own message (no mirrored repo / snapshot not found /
+        // git failure) IS the diagnostic; the fallback covers a message-less
+        // failure only.
+        exportError.value = toGatewayError(caught).message || t("snapshots.export.error");
+      } finally {
+        if (token === exportToken) exporting.value = false;
+      }
+    }
 
     const rows = computed<TreeRow[]>(() => treeRows(tree.data.value?.entries ?? []));
 
@@ -207,6 +281,57 @@ export default defineComponent({
                         </div>
                       </HkCard>
                     </div>
+                    {canExport.value ? (
+                      <HkCard title={t("snapshots.export.title")}>
+                        <div class="noa-snapshot-export">
+                          <HkInput
+                            modelValue={repo.value}
+                            onUpdate:modelValue={(value: string) => { repo.value = value; }}
+                            label={t("snapshots.export.repo")}
+                            placeholder="pilot"
+                            disabled={exporting.value}
+                            submitOnEnter={() => void exportSnapshot()}
+                          />
+                          <p class="noa-muted noa-snapshot-export-help">{t("snapshots.export.repoHelp")}</p>
+                          {exportError.value ? <HkAlert variant="error" message={exportError.value} /> : null}
+                          <div class="noa-snapshot-export-actions">
+                            <HkButton
+                              variant="primary"
+                              loading={exporting.value}
+                              disabled={exporting.value || repo.value.trim().length === 0}
+                              onClick={() => void exportSnapshot()}
+                            >
+                              {exporting.value ? t("snapshots.export.busy") : t("snapshots.export.button")}
+                            </HkButton>
+                          </div>
+                          {exported.value ? (
+                            <div class="noa-snapshot-export-result">
+                              <HkAlert
+                                variant="info"
+                                message={t("snapshots.export.success", {
+                                  ref: exported.value.ref,
+                                  commit: exported.value.commit,
+                                })}
+                              />
+                              <div class="noa-facts">
+                                <div class="noa-fact">
+                                  <span class="noa-fact-label">{t("snapshots.export.ref")}</span>
+                                  <span class="noa-mono noa-truncate" title={exported.value.ref}>
+                                    {exported.value.ref}
+                                  </span>
+                                </div>
+                                <div class="noa-fact">
+                                  <span class="noa-fact-label">{t("snapshots.export.commit")}</span>
+                                  <span class="noa-mono noa-truncate" title={exported.value.commit}>
+                                    {exported.value.commit}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+                          ) : null}
+                        </div>
+                      </HkCard>
+                    ) : null}
                   </div>
                 ) : null,
             }}

@@ -347,6 +347,15 @@ const messages: Record<string, string> = {
   "noa::snapshots.kind.file": "파일",
 
   "noa::snapshots.kind.gitlink": "서브모듈",
+  "noa::snapshots.export.title": "미러 스크래치로 내보내기",
+  "noa::snapshots.export.repo": "미러 작업",
+  "noa::snapshots.export.repoHelp": "커밋을 받는 미러 작업(스크래치 클론은 <repo>.git)입니다. 이 작업 공간이 미러 작업에 속하면 자동으로 채워집니다.",
+  "noa::snapshots.export.button": "스냅샷 내보내기",
+  "noa::snapshots.export.busy": "내보내는 중…",
+  "noa::snapshots.export.success": "{commit}을(를) {ref}에 내보냈습니다",
+  "noa::snapshots.export.ref": "참조",
+  "noa::snapshots.export.commit": "커밋",
+  "noa::snapshots.export.error": "서버가 스냅샷 내보내기를 거부했습니다.",
 
   // ── users / access ───────────────────────────────────────────────
   "noa::users.title": "사용자",

@@ -101,6 +101,7 @@ describe("rpc gateway adapter", () => {
     await rpc.listGithubInstallations();
     await rpc.me();
     await rpc.getSnapshot({ id: "noa_snap1" });
+    await rpc.exportSnapshot("pilot", "noa_snap1");
     // The root listing carries no path member at all (the server reads an
     // absent member and an empty string alike as the root, so the member is
     // pruned rather than sent empty).
@@ -192,6 +193,7 @@ describe("rpc gateway adapter", () => {
       { method: "github.installations", params: {} },
       { method: "me", params: {} },
       { method: "snapshots.get", params: { id: "noa_snap1" } },
+      { method: "snapshots.export", params: { repo: "pilot", id: "noa_snap1" } },
       { method: "tree.list", params: { hash: "tree-1" } },
       { method: "tree.list", params: { hash: "tree-1" } },
       { method: "tree.list", params: { hash: "tree-1", path: "src" } },
@@ -398,6 +400,26 @@ describe("rpc gateway adapter", () => {
     await expect(rpc.exportBackup("/blocked")).rejects.toMatchObject({
       message: "create out dir: Not a directory (os error 20)",
       status: 500,
+    });
+  });
+
+  it("passes the snapshot export answer through verbatim and keeps the server's 404 message", async () => {
+    const exported = { commit: "a".repeat(40), ref: "refs/heads/noa/feature-x" };
+    hub.respond = canned({ "snapshots.export": exported });
+    const rpc = createRpcGateway("http://noa.test");
+    await expect(rpc.exportSnapshot("pilot", "noa_snap1")).resolves.toEqual(exported);
+    expect(hub.calls("snapshots.export").map((call) => call.params)).toEqual([
+      { repo: "pilot", id: "noa_snap1" },
+    ]);
+    // The two 404 refusals (no scratch / no snapshot) keep the server's own
+    // message and the status as evidence, never a fabricated success.
+    hub.respond = () => {
+      throw statusRefusal(404, "no mirrored repo 'ghost'")("snapshots.export");
+    };
+    await expect(rpc.exportSnapshot("ghost", "noa_snap1")).rejects.toMatchObject({
+      kind: "notFound",
+      status: 404,
+      message: "no mirrored repo 'ghost'",
     });
   });
 

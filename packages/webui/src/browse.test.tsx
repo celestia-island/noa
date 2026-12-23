@@ -12,7 +12,7 @@ import { installNoaI18n } from "./i18n";
 import { router } from "./router";
 import { useSessionStore } from "./stores/session";
 import { PROSE_WARM_UP_MS, warmProse } from "@/test/prose";
-import SnapshotDetailView from "./views/browse/SnapshotDetailView";
+import SnapshotDetailView, { mirrorRepoForWorkspace } from "./views/browse/SnapshotDetailView";
 import SnapshotsView from "./views/browse/SnapshotsView";
 import MergeRequestDetailView from "./views/merge/MergeRequestDetailView";
 import { MAX_TEXT_BYTES, decodeBlobText } from "./views/browse/blobText";
@@ -1333,6 +1333,192 @@ describe("snapshot browser", () => {
     } finally {
       wrapper.unmount();
     }
+  });
+});
+
+describe("snapshot export card", () => {
+  let hub: FakeRpcHub;
+
+  const EXPORTED = { commit: "b".repeat(40), ref: "refs/heads/noa/feature-x" };
+  const MIRROR_SNAPSHOT = { ...SNAPSHOT, workspace: "mirror.pilot.feature-x" };
+
+  /** `snapshots.get` answers the given record, `tree.list` the root, and
+   *  `snapshots.export` the given outcome (an Error entry is thrown, the
+   *  refusal a fake RPC call wears). */
+  function responderFor(snapshot: typeof SNAPSHOT, exportOutcome: unknown = EXPORTED): Responder {
+    return (call) => {
+      switch (call.method) {
+        case "snapshots.get":
+          return snapshot;
+        case "tree.list":
+          return { path: "", entries: [] };
+        case "snapshots.export":
+          if (exportOutcome instanceof Error) throw exportOutcome;
+          return exportOutcome;
+        default:
+          return [];
+      }
+    };
+  }
+
+  /** A fresh pinia carrying the identity the page gates its export card on. */
+  function piniaWithRole(role: "admin" | "operator" | "reader") {
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    useSessionStore().identity = { name: "ada", role };
+    return pinia;
+  }
+
+  const exportButton = (root: ReturnType<typeof mount>) =>
+    root.findAll("button").find((candidate) => candidate.text() === "Export snapshot");
+
+  beforeEach(() => {
+    installNoaI18n();
+    window.localStorage.setItem("noa.server_base_url", "http://noa.test");
+    window.localStorage.setItem("noa.server_token", "test-token");
+    hub = new FakeRpcHub();
+    setRpcClientFactory(hub.factory);
+  });
+
+  it("shows the export card to an operator and an admin, prefilling the mirror job", async () => {
+    for (const role of ["operator", "admin"] as const) {
+      hub.respond = responderFor(MIRROR_SNAPSHOT);
+      const { wrapper } = await mountPage(SnapshotDetailView, "/snapshots/noa_snap1", piniaWithRole(role));
+      try {
+        expect(wrapper.text(), role).toContain("Export to mirror scratch");
+        const input = wrapper.find('input[placeholder="pilot"]');
+        expect(input.exists(), role).toBe(true);
+        expect((input.element as HTMLInputElement).value, role).toBe("pilot");
+        expect(exportButton(wrapper), role).toBeDefined();
+        expect(hub.count("snapshots.export"), role).toBe(0);
+      } finally {
+        wrapper.unmount();
+      }
+    }
+  });
+
+  it("shows no export card to a reader and sends no export call", async () => {
+    hub.respond = responderFor(MIRROR_SNAPSHOT);
+    const { wrapper } = await mountPage(SnapshotDetailView, "/snapshots/noa_snap1", piniaWithRole("reader"));
+    try {
+      expect(wrapper.text()).not.toContain("Export to mirror scratch");
+      expect(wrapper.find('input[placeholder="pilot"]').exists()).toBe(false);
+      expect(exportButton(wrapper)).toBeUndefined();
+      expect(hub.count("snapshots.export")).toBe(0);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("holds Export disabled while the repo is blank, then sends repo + id and renders ref + commit", async () => {
+    // A non-mirror workspace prefills nothing: the field starts blank.
+    hub.respond = responderFor({ ...SNAPSHOT, workspace: "work" });
+    const { wrapper } = await mountPage(SnapshotDetailView, "/snapshots/noa_snap1", piniaWithRole("operator"));
+    try {
+      const input = wrapper.find('input[placeholder="pilot"]');
+      expect((input.element as HTMLInputElement).value).toBe("");
+      expect(exportButton(wrapper)!.attributes("disabled")).toBeDefined();
+      await exportButton(wrapper)!.trigger("click");
+      await settle();
+      expect(hub.count("snapshots.export")).toBe(0);
+
+      await input.setValue("  pilot  ");
+      await settle(2);
+      expect(exportButton(wrapper)!.attributes("disabled")).toBeUndefined();
+      await exportButton(wrapper)!.trigger("click");
+      await settle(4);
+      expect(hub.calls("snapshots.export").map((call) => call.params)).toEqual([
+        { repo: "pilot", id: "noa_snap1" },
+      ]);
+      // The answer renders inline: the notice names the ref and commit, and
+      // both facts stay inspectable in full (title).
+      const notice = wrapper.find(".hk-alert-info").text();
+      expect(notice).toContain(EXPORTED.ref);
+      expect(notice).toContain(EXPORTED.commit);
+      expect(wrapper.find('[title="' + EXPORTED.commit + '"]').exists()).toBe(true);
+      expect(wrapper.find('[title="' + EXPORTED.ref + '"]').exists()).toBe(true);
+      // Exporting changed nothing in the snapshot record: never re-read it.
+      expect(hub.count("snapshots.get")).toBe(1);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("shows the server refusal inline and keeps the form", async () => {
+    const message = "no mirrored repo 'ghost'";
+    hub.respond = responderFor({ ...SNAPSHOT, workspace: "work" }, statusRefusal(404, message)("snapshots.export"));
+    const { wrapper } = await mountPage(SnapshotDetailView, "/snapshots/noa_snap1", piniaWithRole("admin"));
+    try {
+      await wrapper.find('input[placeholder="pilot"]').setValue("ghost");
+      await settle(2);
+      await exportButton(wrapper)!.trigger("click");
+      await settle(4);
+      expect(hub.calls("snapshots.export").map((call) => call.params)).toEqual([
+        { repo: "ghost", id: "noa_snap1" },
+      ]);
+      expect(wrapper.find(".hk-alert-error").text()).toContain(message);
+      expect(wrapper.find('input[placeholder="pilot"]').exists()).toBe(true);
+      expect(exportButton(wrapper)).toBeDefined();
+      expect(wrapper.find(".hk-alert-info").exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("drops an export answer or refusal that lands after the snapshot id changed", async () => {
+    // `statusRefusal(...)` is a factory: call it so the refusal really throws.
+    for (const late of [EXPORTED, statusRefusal(404, "no mirrored repo 'pilot'")("snapshots.export")] as const) {
+      const A = { ...SNAPSHOT, id: "noa_a", workspace: "mirror.pilot.branch-a" };
+      const B = { ...SNAPSHOT, id: "noa_b", workspace: "mirror.other.branch-b" };
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      hub.respond = async (call) => {
+        if (call.method === "snapshots.get") {
+          return (call.params as { id: string }).id === "noa_a" ? A : B;
+        }
+        if (call.method === "tree.list") return { path: "", entries: [] };
+        if (call.method === "snapshots.export") {
+          await held;
+          if (late instanceof Error) throw late;
+          return late;
+        }
+        return [];
+      };
+      const { wrapper, pageRouter } = await mountPage(SnapshotDetailView, "/snapshots/noa_a", piniaWithRole("operator"));
+      try {
+        const before = hub.count("snapshots.export");
+        await exportButton(wrapper)!.trigger("click");
+        await settle(2);
+        expect(hub.count("snapshots.export")).toBe(before + 1);
+        // The page moves to another snapshot while the export is in flight.
+        await pageRouter.push("/snapshots/noa_b");
+        await settle(4);
+        // The late answer (or refusal) describes the old snapshot: it must
+        // not paint the new card, and the new card is not stuck exporting.
+        release();
+        await settle(4);
+        expect(wrapper.find(".hk-alert-info").exists()).toBe(false);
+        expect(wrapper.find(".hk-alert-error").exists()).toBe(false);
+        expect(exportButton(wrapper)).toBeDefined();
+        expect((wrapper.find('input[placeholder="pilot"]').element as HTMLInputElement).value).toBe("other");
+      } finally {
+        wrapper.unmount();
+      }
+    }
+  });
+
+  it("prefills the mirror job from a mirror workspace and nothing from any other", () => {
+    expect(mirrorRepoForWorkspace("mirror.pilot.feature-x")).toBe("pilot");
+    expect(mirrorRepoForWorkspace("mirror.pilot-2.release__1.0")).toBe("pilot-2");
+    // Tags and PR heads share the job prefix and the same scratch clone.
+    expect(mirrorRepoForWorkspace("mirror.pilot.tag.v1")).toBe("pilot");
+    expect(mirrorRepoForWorkspace("mirror.pilot.pr.42")).toBe("pilot");
+    expect(mirrorRepoForWorkspace("work")).toBe("");
+    expect(mirrorRepoForWorkspace("mirror.pilot")).toBe("");
+    expect(mirrorRepoForWorkspace("mirror.")).toBe("");
+    expect(mirrorRepoForWorkspace("mirror.Pilot.master")).toBe("");
   });
 });
 
