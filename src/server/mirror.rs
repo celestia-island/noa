@@ -1483,65 +1483,97 @@ pub async fn upsert_job(
     Ok((StatusCode::CREATED, Json(saved)))
 }
 
+/// Outcome of deleting one mirror job row (see [delete_job_guarded]): the
+/// job row was removed, and `repo_kept` says the repository catalog row
+/// was KEPT because open PRs still reference the name (or the open-PR
+/// listing could not be read -- fail-closed). The REST route only logs the
+/// warning; the RPC twin surfaces the flag in its answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteOutcome {
+    /// The job row existed and was removed.
+    pub deleted: bool,
+    /// True exactly when the repo catalog row survived the delete because
+    /// open PRs still reference the job name (fail-closed: an unreadable
+    /// open-PR listing keeps the row too). A repo-row delete FAILURE is
+    /// logged and does not flip this flag.
+    pub repo_kept: bool,
+}
+
+/// Delete one mirror job row and run the cleanup both transports share:
+/// the open-PR guard that keeps the repository catalog row (warning when
+/// it does), the repo-row delete, and the scratch clone cleanup. `Ok(None)`
+/// = no such job (the caller answers its own 404). One implementation for
+/// `DELETE /api/v1/mirror/jobs/{name}` and `mirror.jobs.delete`.
+pub async fn delete_job_guarded(
+    state: &crate::server::AppState,
+    name: &str,
+) -> anyhow::Result<Option<DeleteOutcome>> {
+    let store = MirrorJobStore::new(Arc::clone(&state.db))?;
+    if !store.delete(name).await? {
+        return Ok(None);
+    }
+    // Remove the scratch clone so a job name reused with a different
+    // remote cannot inherit the dead clone's origin (R2 S1 trap);
+    // noa-side refs/snapshots stay as replica data (R2 S2 scope).
+    // Lockstep: the repo catalog entry goes with the job, otherwise
+    // the next upsert re-registers it (R2 S2 delete asymmetry).
+    // NOT ATOMIC (same as the /repos guard): the open-PR listing and
+    // the row delete are separate transactions; this narrows, not
+    // closes, the orphan path. Fail-closed: an unreadable PR store
+    // also keeps the row.
+    // EXCEPT when open PRs still reference the name: job deletion
+    // must never be blocked, but dropping the row would leave those
+    // tickets addressable only through the flat route. Keep the row
+    // (and say so) — DELETE /api/v1/repos/{name} is the guarded path.
+    let has_open = match state
+        .pr_store
+        .list(crate::server::pr_store::PrFilters {
+            repo: Some(name),
+            state: Some("open"),
+            ..crate::server::pr_store::PrFilters::default()
+        })
+        .await
+    {
+        Ok(prs) => !prs.is_empty(),
+        // Fail CLOSED (keep the row) when open PRs cannot be
+        // enumerated: dropping the row on an unknown is exactly the
+        // orphaning this guard exists to prevent. Job deletion itself
+        // still succeeds either way.
+        Err(e) => {
+            tracing::warn!(
+                "pr store unavailable during job delete ({e}); \
+                 keeping the repo catalog row"
+            );
+            true
+        }
+    };
+    if has_open {
+        tracing::warn!(
+            "mirror job {name} deleted but its repo catalog row is kept: \
+             open PRs still reference it"
+        );
+    } else if let Err(e) = state.repo_registry.delete(name).await {
+        tracing::warn!("repo catalog delete for {name} failed: {e}");
+    }
+    let scratch = state.mirror_config.scratch_dir.join(format!("{name}.git"));
+    if let Err(e) = std::fs::remove_dir_all(&scratch) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!("mirror: scratch cleanup for {name} failed: {e}");
+        }
+    }
+    Ok(Some(DeleteOutcome {
+        deleted: true,
+        repo_kept: has_open,
+    }))
+}
+
 pub async fn delete_job(
     State(state): State<crate::server::AppState>,
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
-    let store = MirrorJobStore::new(Arc::clone(&state.db)).map_err(err_json)?;
-    match store.delete(&name).await.map_err(err_json)? {
-        true => {
-            // Remove the scratch clone so a job name reused with a different
-            // remote cannot inherit the dead clone's origin (R2 S1 trap);
-            // noa-side refs/snapshots stay as replica data (R2 S2 scope).
-            // Lockstep: the repo catalog entry goes with the job, otherwise
-            // the next upsert re-registers it (R2 S2 delete asymmetry).
-            // NOT ATOMIC (same as the /repos guard): the open-PR listing and
-            // the row delete are separate transactions; this narrows, not
-            // closes, the orphan path. Fail-closed: an unreadable PR store
-            // also keeps the row.
-            // EXCEPT when open PRs still reference the name: job deletion
-            // must never be blocked, but dropping the row would leave those
-            // tickets addressable only through the flat route. Keep the row
-            // (and say so) — DELETE /api/v1/repos/{name} is the guarded path.
-            let has_open = match state
-                .pr_store
-                .list(crate::server::pr_store::PrFilters {
-                    repo: Some(&name),
-                    state: Some("open"),
-                    ..crate::server::pr_store::PrFilters::default()
-                })
-                .await
-            {
-                Ok(prs) => !prs.is_empty(),
-                // Fail CLOSED (keep the row) when open PRs cannot be
-                // enumerated: dropping the row on an unknown is exactly the
-                // orphaning this guard exists to prevent. Job deletion itself
-                // still succeeds either way.
-                Err(e) => {
-                    tracing::warn!(
-                        "pr store unavailable during job delete ({e}); \
-                         keeping the repo catalog row"
-                    );
-                    true
-                }
-            };
-            if has_open {
-                tracing::warn!(
-                    "mirror job {name} deleted but its repo catalog row is kept: \
-                     open PRs still reference it"
-                );
-            } else if let Err(e) = state.repo_registry.delete(&name).await {
-                tracing::warn!("repo catalog delete for {name} failed: {e}");
-            }
-            let scratch = state.mirror_config.scratch_dir.join(format!("{name}.git"));
-            if let Err(e) = std::fs::remove_dir_all(&scratch) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!("mirror: scratch cleanup for {name} failed: {e}");
-                }
-            }
-            Ok(StatusCode::NO_CONTENT)
-        }
-        false => Err((
+    match delete_job_guarded(&state, &name).await.map_err(err_json)? {
+        Some(_) => Ok(StatusCode::NO_CONTENT),
+        None => Err((
             StatusCode::NOT_FOUND,
             Json(ApiError {
                 error: "mirror job not found".to_string(),
@@ -1550,13 +1582,15 @@ pub async fn delete_job(
     }
 }
 
-pub async fn run_jobs(
-    State(state): State<crate::server::AppState>,
-    Json(req): Json<RunRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
+/// Spawn one mirror run wave under [RUN_LOCK]: `Some(name)` runs that one
+/// job and `None` runs every enabled job. Returns at once (the REST route
+/// answers 202, `mirror.run` `{ started: true }`); the task reports its
+/// outcome through the job rows' `last_*` fields and the log. A job name
+/// that does not exist is NOT refused here: the wave starts and the engine
+/// records the failed run -- one behaviour with the REST route.
+pub fn spawn_run(state: &crate::server::AppState, job: Option<String>) {
     let db = Arc::clone(&state.db);
     let cfg = state.mirror_config.clone();
-    let job = req.job;
     tokio::spawn(async move {
         let _guard = RUN_LOCK.lock().await;
         let engine = MirrorEngine::new(db, cfg);
@@ -1573,6 +1607,13 @@ pub async fn run_jobs(
             }
         }
     });
+}
+
+pub async fn run_jobs(
+    State(state): State<crate::server::AppState>,
+    Json(req): Json<RunRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    spawn_run(&state, req.job);
     (
         StatusCode::ACCEPTED,
         Json(serde_json::json!({ "started": true })),

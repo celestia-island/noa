@@ -30,6 +30,9 @@
 //! | workspaces.list | GET /api/v1/workspaces | read |
 //! | runs.list | GET /api/v1/repos/{name}/runs | read |
 //! | mirror.jobs.list | GET /api/v1/mirror/jobs | read |
+//! | mirror.jobs.upsert | POST /api/v1/mirror/jobs | write |
+//! | mirror.jobs.delete | DELETE /api/v1/mirror/jobs/{name} | admin |
+//! | mirror.run | POST /api/v1/mirror/run | write |
 //! | github.config | GET /api/v1/github/config | read |
 //! | github.installations | GET /api/v1/github/installations | read |
 //! | users.list | GET /api/v1/users | admin |
@@ -224,6 +227,31 @@
 //! `user.deleted`) in the registry's OWN transaction, attributed to the
 //! CONNECTION identity; this lane never double-writes them.
 //!
+//! Three mirror job management rows (slice 7b) replay the mirror REST
+//! handlers so the console's Mirror page never needs the REST lane for its
+//! writes. `mirror.jobs.upsert { job: MirrorJob }` (write: operator or
+//! admin) replays `POST /api/v1/mirror/jobs` -- the same store validation
+//! (a bad name / `remote_url` / `github_slug` / branch list is
+//! INVALID_PARAMS carrying the store's own message and writes nothing), the
+//! same bookkeeping preservation (an update that omits `last_*` keeps the
+//! stored values) and the same repo-catalog lockstep (the job's name is
+//! registered as a `mirror` repo row) -- and answers the saved `MirrorJob`
+//! exactly as the REST 201 does. `mirror.jobs.delete { name }` is ADMIN,
+//! like its destructive REST twin (`DELETE /api/v1/mirror/jobs/{name}`): it
+//! replays the SAME shared delete ([mirror::delete_job_guarded]) -- the
+//! open-PR guard keeps the repository catalog row (or the open-PR listing
+//! could not be read -- fail-closed), the scratch clone is removed, the
+//! warnings stay there -- and answers `{ deleted: true, repo_kept }`,
+//! where `repo_kept` is true exactly when the repo row was kept because
+//! open PRs still reference the name (the REST 204 drops that fact); an
+//! unknown name is the typed 404. `mirror.run { job? }` (write) replays
+//! `POST /api/v1/mirror/run`'s shared spawn ([mirror::spawn_run]; the wave
+//! runs under the engine's RUN_LOCK) and answers `{ started: true }` at
+//! once; absent or `null` `job` runs every enabled job, and an UNKNOWN job
+//! name is deliberately accepted the same way (the wave starts and the
+//! engine records the failed run) -- one behaviour with the REST lane,
+//! documented on the reference page.
+//!
 //! Eight issue rows complete the noa console (slice 4e): the issue tracker,
 //! redb-backed like the review and label stores (tables `issues` keyed by
 //! auto-increment number, `issue_comments` keyed `(issue, seq)`, and
@@ -295,7 +323,9 @@
 //! record right after their last write and only log a failure -- never fail
 //! the user's action over an activity row). A write that changes nothing
 //! appends nothing. NOT hooked yet (residuals): `prs.labels.set`,
-//! `issues.labels.set`, `prs.milestone.set`, `repos.register`. Account
+//! `issues.labels.set`, `prs.milestone.set`, `repos.register`, and the
+//! mirror job management writes (`mirror.jobs.upsert` / `mirror.jobs.delete`
+//! / `mirror.run` and their REST twins). Account
 //! events (`user.created` / `user.deleted`) are visible only to a role
 //! that may read `users.list` (admin): the STORE SCAN skips them for
 //! everyone else before the page is counted and before the probe row, and a
@@ -376,6 +406,7 @@ use super::{
     label_store::{self, LabelRecord},
     milestone_store::{self, MilestonePatch, MilestoneRecord, MilestoneState},
     mirror,
+    mirror_store::MirrorJob,
     policy::{unreadable_reason, PolicyRead},
     pr_handlers::{self, CreatePrBody, ListPrsParams, MergePrBody},
     pr_people::{self, MAX_REVIEWERS},
@@ -450,7 +481,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 59] = [
+pub const METHOD_TABLE: [(&str, Capability); 62] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -466,6 +497,13 @@ pub const METHOD_TABLE: [(&str, Capability); 59] = [
     ("workspaces.list", Capability::Read),
     ("runs.list", Capability::Read),
     ("mirror.jobs.list", Capability::Read),
+    // Mirror job management (slice 7b): upsert and manual run are writes
+    // (operator or admin) replaying the REST handlers; the delete replays
+    // the ADMIN destructive REST route, and its answer surfaces whether
+    // the repo catalog row was kept for open PRs.
+    ("mirror.jobs.upsert", Capability::Write),
+    ("mirror.jobs.delete", Capability::Admin),
+    ("mirror.run", Capability::Write),
     ("github.config", Capability::Read),
     ("github.installations", Capability::Read),
     ("users.list", Capability::Admin),
@@ -1352,6 +1390,45 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                             .map(|r| r.into_response()),
                     )
                     .await
+                }
+            }
+        })
+        // Mirror job management (slice 7b): upsert and manual run are
+        // writes replaying the REST handlers; the delete is the admin-only
+        // REST route's twin (shared delete implementation, surfacing
+        // whether the repo catalog row was kept for open PRs).
+        .method_ctx("mirror.jobs.upsert", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: MirrorJobUpsertParams = parse_params(ctx.params)?;
+                    finish(
+                        mirror::upsert_job(State(state), Json(params.job))
+                            .await
+                            .map(|r| r.into_response()),
+                    )
+                    .await
+                }
+            }
+        })
+        .method_ctx("mirror.jobs.delete", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: MirrorJobDeleteParams = parse_params(ctx.params)?;
+                    mirror_job_delete(&state, params).await
+                }
+            }
+        })
+        .method_ctx("mirror.run", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: MirrorRunParams = parse_params(ctx.params)?;
+                    mirror_run(&state, params)
                 }
             }
         })
@@ -2412,6 +2489,79 @@ pub struct UserDeleteResult {
     pub deleted: bool,
     /// What the people cascade cleared, in the same transaction as the row.
     pub cleared: PeopleCascade,
+}
+
+// --- mirror: job management (slice 7b) -------------------------------------
+
+/// mirror.jobs.upsert params: the complete job record to save -- the REST
+/// body's `MirrorJob` verbatim, inside the one named params object.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/mirror_job_upsert_params.ts"
+)]
+pub struct MirrorJobUpsertParams {
+    /// The job to create or update. The store's validation applies exactly
+    /// as it does to the REST body: a bad name / `remote_url` /
+    /// `github_slug` / branch list is INVALID_PARAMS carrying its message
+    /// and writes nothing.
+    pub job: MirrorJob,
+}
+
+/// mirror.jobs.delete params: the job to delete.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/mirror_job_delete_params.ts"
+)]
+pub struct MirrorJobDeleteParams {
+    /// Job name, matched exactly.
+    pub name: String,
+}
+
+/// mirror.jobs.delete result: the outcome the REST route's bare 204 drops.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/mirror_job_delete_result.ts"
+)]
+pub struct MirrorJobDeleteResult {
+    /// Always `true` here: an unknown name is the typed 404, never a
+    /// `false` result (the field names the outcome, like labels.delete).
+    pub deleted: bool,
+    /// True exactly when the repository catalog row was KEPT because open
+    /// pull requests still reference the name (or the open-PR listing was
+    /// unreadable -- fail-closed). A repo-row delete failure is only logged
+    /// and does not flip this flag.
+    pub repo_kept: bool,
+}
+
+/// mirror.run params: one job by name, or every enabled job when absent.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/mirror_run_params.ts"
+)]
+pub struct MirrorRunParams {
+    /// Job name; absent or `null` runs every enabled job. An unknown name
+    /// is accepted like the REST route: the wave starts and the engine
+    /// records the failed run.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub job: Option<String>,
+}
+
+/// mirror.run result: the spawn acknowledgement (the REST 202 body); the
+/// run itself is asynchronous and reports through the job rows' `last_*`.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/mirror_run_result.ts"
+)]
+pub struct MirrorRunResult {
+    /// Always `true`: the wave runs in a spawned task under the engine's
+    /// RUN_LOCK and records its outcome in the job rows' `last_*` fields.
+    pub started: bool,
 }
 
 // --- activity: the server-side log ------------------------------------------
@@ -4767,6 +4917,52 @@ async fn user_delete(
             bounded(&params.name)
         ))),
     }
+}
+
+// --- mirror: job management (slice 7b) -------------------------------------
+//
+// The three rows behind the Mirror page. `mirror.jobs.upsert` replays the
+// REST upsert handler verbatim (its 201 body is the saved `MirrorJob`; its
+// 400 carries the store's validation message, mapped to INVALID_PARAMS by
+// [finish]); `mirror.jobs.delete` replays the same shared delete the REST
+// handler calls ([mirror::delete_job_guarded]) and answers the repo-row
+// fact the bare 204 drops; `mirror.run` replays the REST route's spawn
+// ([mirror::spawn_run]) and answers the ack at once. Capabilities: upsert
+// and run are Write, the delete is Admin like its destructive REST twin.
+
+/// `mirror.jobs.delete`: delete the job row and run the shared cleanup --
+/// the open-PR guard that keeps the repo catalog row, the row delete and
+/// the scratch-clone cleanup, warnings included. Answers
+/// `{ deleted: true, repo_kept }`; an unknown name is the typed 404.
+async fn mirror_job_delete(
+    state: &AppState,
+    params: MirrorJobDeleteParams,
+) -> Result<Value, JsonRpcError> {
+    match mirror::delete_job_guarded(state, &params.name)
+        .await
+        .map_err(|error| internal_error("mirror.jobs.delete write", error))?
+    {
+        Some(outcome) => wire_result(
+            &MirrorJobDeleteResult {
+                deleted: outcome.deleted,
+                repo_kept: outcome.repo_kept,
+            },
+            "mirror.jobs.delete",
+        ),
+        None => Err(not_found_error(format!(
+            "mirror job '{}' not found",
+            bounded(&params.name)
+        ))),
+    }
+}
+
+/// `mirror.run`: spawn one run wave (that job by name, or every enabled job
+/// when the name is absent) and answer `{ started: true }` at once. An
+/// unknown job name is deliberately accepted, exactly like the REST route:
+/// the wave starts and the engine records the failed run.
+fn mirror_run(state: &AppState, params: MirrorRunParams) -> Result<Value, JsonRpcError> {
+    mirror::spawn_run(state, params.job);
+    wire_result(&MirrorRunResult { started: true }, "mirror.run")
 }
 
 // --- issues: the issue tracker, comments and label attachments ------------
@@ -7327,6 +7523,12 @@ mod tests {
         // method an operator could reach.
         assert_eq!(required_capability("users.create"), Capability::Admin);
         assert_eq!(required_capability("users.delete"), Capability::Admin);
+        // Mirror job management (slice 7b): the upsert and manual run are
+        // writes an operator reaches; the delete is Admin like the
+        // destructive REST route it replays.
+        assert_eq!(required_capability("mirror.jobs.upsert"), Capability::Write);
+        assert_eq!(required_capability("mirror.run"), Capability::Write);
+        assert_eq!(required_capability("mirror.jobs.delete"), Capability::Admin);
         // The browse/diff group is part of the read surface: a reader may
         // browse and diff, which is the whole point of the console's read side.
         for method in [
@@ -7377,6 +7579,8 @@ mod tests {
             "issues.reopen",
             "issues.comments.create",
             "issues.labels.set",
+            "mirror.jobs.upsert",
+            "mirror.run",
         ] {
             assert_eq!(required_capability(method), Capability::Write, "{method}");
         }
@@ -7480,6 +7684,9 @@ mod tests {
             "users.delete",
             "runs.list",
             "mirror.jobs.list",
+            "mirror.jobs.upsert",
+            "mirror.jobs.delete",
+            "mirror.run",
             "github.config",
             "github.installations",
             "me",
@@ -13204,6 +13411,428 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    // --- mirror: job management (slice 7b) -----------------------------
+
+    /// The complete typed job record the upsert params carry (the REST body
+    /// shape): the bookkeeping fields are absent so an update keeps whatever
+    /// the stored row holds.
+    fn mirror_job(name: &str) -> JsonValue {
+        json!({
+            "name": name,
+            "remote_url": "https://github.com/celestia-island/noa.git",
+            "github_slug": "celestia-island/noa",
+            "branches": ["master"],
+            "tags": false,
+            "pr_heads": false,
+            "backflow": false,
+            "canary_push": false,
+            "enabled": true,
+        })
+    }
+
+    /// One mirror job PR record for a fixture seeded straight into the store.
+    fn mirror_pr(repo: &str, state: &str) -> PrRecord {
+        PrRecord {
+            number: 0,
+            repo: repo.to_string(),
+            title: "mirror fixture".to_string(),
+            body: String::new(),
+            state: state.to_string(),
+            base: "master".to_string(),
+            head: "work".to_string(),
+            base_snapshot: "noa_base".to_string(),
+            author: "lab".to_string(),
+            created_by: Some("lab".to_string()),
+            created_at: 1,
+            milestone: None,
+            assignee: None,
+            reviewers: Vec::new(),
+            merge_snapshot: None,
+            metadata: None,
+        }
+    }
+
+    /// mirror.jobs.upsert (Write): an operator creates a job, the repo
+    /// catalog row follows in lockstep, and an update changes the config
+    /// while preserving the run-bookkeeping fields the payload omits. A
+    /// reader is refused before the handler and writes nothing.
+    #[tokio::test]
+    async fn mirror_upsert_creates_updates_and_lets_an_operator_write() {
+        let (_tmp, app, reader, operator, state) = fixture_with_operator().await;
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("mirror.jobs.upsert", json!({ "job": mirror_job("pilot") })),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("error").is_none(), "{body}");
+        assert_eq!(body["result"]["name"], "pilot", "{body}");
+        assert_eq!(
+            body["result"]["remote_url"], "https://github.com/celestia-island/noa.git",
+            "{body}"
+        );
+        assert_eq!(body["result"]["github_slug"], "celestia-island/noa");
+        assert_eq!(body["result"]["branches"], json!(["master"]));
+        assert_eq!(body["result"]["enabled"], true);
+        let repo = state
+            .repo_registry
+            .get("pilot")
+            .await
+            .unwrap()
+            .expect("the repo catalog row follows the job");
+        assert_eq!(repo.origin, "mirror");
+
+        // A run records the bookkeeping fields; an update that omits them
+        // keeps the stored values and changes only the config it carries.
+        crate::server::mirror_store::MirrorJobStore::new(Arc::clone(&state.db))
+            .unwrap()
+            .record_run("pilot", "ok", "imported master", Some("git"))
+            .await
+            .unwrap();
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "mirror.jobs.upsert",
+                json!({ "job": {
+                    "name": "pilot",
+                    "remote_url": "https://github.com/celestia-island/noa.git",
+                    "github_slug": "celestia-island/noa",
+                    "branches": ["master", "feature/x"],
+                    "tags": true,
+                    "pr_heads": true,
+                    "backflow": true,
+                    "canary_push": true,
+                    "enabled": false,
+                } }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert!(body.get("error").is_none(), "{body}");
+        assert_eq!(body["result"]["branches"], json!(["master", "feature/x"]));
+        assert_eq!(body["result"]["tags"], true);
+        assert_eq!(body["result"]["pr_heads"], true);
+        assert_eq!(body["result"]["backflow"], true);
+        assert_eq!(body["result"]["canary_push"], true);
+        assert_eq!(body["result"]["enabled"], false);
+        assert_eq!(body["result"]["last_status"], "ok", "{body}");
+        assert_eq!(body["result"]["last_detail"], "imported master");
+        assert_eq!(body["result"]["last_lane"], "git");
+        assert!(body["result"]["last_run_us"].as_i64().is_some(), "{body}");
+        let listed = body_get(&app, "mirror.jobs.list", json!({})).await;
+        assert_eq!(listed["result"].as_array().unwrap().len(), 1, "{listed}");
+        assert_eq!(
+            listed["result"][0]["branches"],
+            json!(["master", "feature/x"])
+        );
+
+        // A reader is refused by the guard before the handler: no row, no
+        // repo catalog row.
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "mirror.jobs.upsert",
+                json!({ "job": mirror_job("reader-tried") }),
+            ),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(body["error"]["code"], error_codes::AUTH_ERROR, "{body}");
+        assert!(body.get("result").is_none(), "{body}");
+        assert!(state
+            .repo_registry
+            .get("reader-tried")
+            .await
+            .unwrap()
+            .is_none());
+        let listed = body_get(&app, "mirror.jobs.list", json!({})).await;
+        assert_eq!(listed["result"].as_array().unwrap().len(), 1, "{listed}");
+    }
+
+    /// mirror.jobs.upsert refuses a bad name / remote_url / github_slug /
+    /// branch list as INVALID_PARAMS carrying the store's OWN message (the
+    /// replayed 400), and writes neither the job nor the repo catalog row.
+    #[tokio::test]
+    async fn mirror_upsert_refuses_bad_records_with_the_store_message() {
+        let (_tmp, app, _reader, operator, state) = fixture_with_operator().await;
+        let with = |patch: JsonValue| -> JsonValue {
+            let mut job = mirror_job("pilot");
+            let target = job.as_object_mut().unwrap();
+            for (key, value) in patch.as_object().unwrap() {
+                target.insert(key.clone(), value.clone());
+            }
+            job
+        };
+        for (job, needle) in [
+            (
+                with(json!({ "name": "Bad_Name" })),
+                "mirror job name must match",
+            ),
+            (
+                with(json!({ "remote_url": "http://insecure" })),
+                "mirror remote_url must be https:// or file://",
+            ),
+            (
+                with(json!({ "remote_url": "https://user:tok@host/r.git" })),
+                "mirror remote_url must not embed credentials",
+            ),
+            (
+                with(json!({ "remote_url": "https://host/r.git?token=SECRET" })),
+                "mirror remote_url must not embed credentials",
+            ),
+            (
+                with(json!({ "github_slug": "not-a-slug" })),
+                "github_slug must be owner/repo",
+            ),
+            (
+                with(json!({ "github_slug": "../.." })),
+                "github_slug must be owner/repo",
+            ),
+            (
+                with(json!({ "branches": [] })),
+                "mirror job must track at least one branch",
+            ),
+            (
+                with(json!({ "branches": ["bad..name"] })),
+                "invalid branch name",
+            ),
+        ] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call("mirror.jobs.upsert", json!({ "job": job })),
+                Some(&operator),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{needle}: {body}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{needle}: {body}"
+            );
+            assert_eq!(
+                body["error"]["data"]["http_status"], 400,
+                "{needle}: {body}"
+            );
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains(needle), "{needle}: {message}");
+            assert!(body.get("result").is_none(), "{needle}: {body}");
+        }
+        assert!(state.repo_registry.get("pilot").await.unwrap().is_none());
+        let listed = body_get(&app, "mirror.jobs.list", json!({})).await;
+        assert_eq!(listed["result"], json!([]), "{listed}");
+    }
+
+    /// mirror.jobs.delete is ADMIN, like the destructive REST route it
+    /// shares one implementation with: an operator and a reader are refused
+    /// before the handler; an admin deletes an unused job and its repo row
+    /// (repo_kept false; a CLOSED PR does not keep the row) while a job
+    /// whose repo still has an OPEN PR answers repo_kept true and keeps
+    /// that repo row; an unknown name is the typed 404.
+    #[tokio::test]
+    async fn mirror_delete_is_admin_only_and_keeps_the_repo_row_for_open_prs() {
+        let (_tmp, app, reader, operator, state) = fixture_with_operator().await;
+        for name in ["pilot", "guarded"] {
+            let (_, body) = post(
+                &app,
+                RPC_PATH,
+                call("mirror.jobs.upsert", json!({ "job": mirror_job(name) })),
+                Some(&operator),
+            )
+            .await;
+            assert!(body.get("error").is_none(), "{body}");
+        }
+        // A closed PR names pilot, an open one guarded.
+        state
+            .pr_store
+            .create(mirror_pr("pilot", "closed"))
+            .await
+            .unwrap();
+        state
+            .pr_store
+            .create(mirror_pr("guarded", "open"))
+            .await
+            .unwrap();
+
+        // Operator and reader are refused by the guard: nothing is deleted.
+        for token in [&operator, &reader] {
+            let (_, body) = post(
+                &app,
+                RPC_PATH,
+                call("mirror.jobs.delete", json!({ "name": "guarded" })),
+                Some(token),
+            )
+            .await;
+            assert_eq!(body["error"]["code"], error_codes::AUTH_ERROR, "{body}");
+            assert!(body.get("result").is_none(), "{body}");
+        }
+        assert!(state.repo_registry.get("guarded").await.unwrap().is_some());
+        let listed = body_get(&app, "mirror.jobs.list", json!({})).await;
+        assert_eq!(listed["result"].as_array().unwrap().len(), 2, "{listed}");
+
+        // The unused job: job row and repo catalog row both go.
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("mirror.jobs.delete", json!({ "name": "pilot" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(
+            body["result"],
+            json!({ "deleted": true, "repo_kept": false }),
+            "{body}"
+        );
+        assert!(state.repo_registry.get("pilot").await.unwrap().is_none());
+
+        // The guarded job: the job row goes, the repo catalog row is kept
+        // because the open PR still references the name.
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("mirror.jobs.delete", json!({ "name": "guarded" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(
+            body["result"],
+            json!({ "deleted": true, "repo_kept": true }),
+            "{body}"
+        );
+        assert!(
+            state.repo_registry.get("guarded").await.unwrap().is_some(),
+            "an open PR keeps the repo catalog row"
+        );
+        let listed = body_get(&app, "mirror.jobs.list", json!({})).await;
+        assert_eq!(listed["result"], json!([]), "{listed}");
+
+        // Unknown names (the deleted ones included) are the typed 404
+        // carrying the echoed name.
+        for name in ["pilot", "guarded", "ghost"] {
+            let (_, body) = post(
+                &app,
+                RPC_PATH,
+                call("mirror.jobs.delete", json!({ "name": name })),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{name}: {body}"
+            );
+            assert_eq!(body["error"]["data"]["http_status"], 404, "{name}: {body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(name),
+                "{name}: {body}"
+            );
+            assert!(body.get("result").is_none(), "{name}: {body}");
+        }
+    }
+
+    /// mirror.run is Write: an operator's call (and an admin's) answers the
+    /// REST ack { started: true } at once for one job or -- with the member
+    /// absent -- for every enabled job; an unknown job name is accepted the
+    /// same way (the engine records the failed run). A reader is refused
+    /// before the handler, and non-string params are INVALID_PARAMS.
+    #[tokio::test]
+    async fn mirror_run_acks_and_refuses_a_reader_and_bad_params() {
+        let (_tmp, app, reader, operator, _state) = fixture_with_operator().await;
+        for (token, params) in [
+            (operator.as_str(), json!({ "job": "ghost" })),
+            (operator.as_str(), json!({})),
+            (TOKEN, json!({ "job": null })),
+        ] {
+            let (_, body) = post(&app, RPC_PATH, call("mirror.run", params), Some(token)).await;
+            assert_eq!(body["result"], json!({ "started": true }), "{body}");
+        }
+        // Reader refused before the handler.
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("mirror.run", json!({ "job": "ghost" })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(body["error"]["code"], error_codes::AUTH_ERROR, "{body}");
+        assert!(body.get("result").is_none(), "{body}");
+        // A non-string job (and a missing job member on upsert) is the
+        // params parse refusal.
+        for params in [json!({ "job": 7 }), json!({ "job": ["ghost"] })] {
+            let (_, body) = post(&app, RPC_PATH, call("mirror.run", params), Some(TOKEN)).await;
+            assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+            assert!(body.get("result").is_none(), "{body}");
+        }
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("mirror.jobs.upsert", json!({})),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+    }
+
+    /// The REST mirror routes keep their own statuses through the shared
+    /// helpers: upsert 201 with the saved record, delete 204 then the 404 on
+    /// the second call, run 202 { started: true }.
+    #[tokio::test]
+    async fn rest_mirror_routes_keep_their_statuses_through_the_shared_helpers() {
+        let (_tmp, app, _reader, _state) = fixture().await;
+        let rest = |method: &'static str, uri: String, body: Option<JsonValue>| {
+            let app = app.clone();
+            async move {
+                let mut builder = HttpRequest::builder()
+                    .method(method)
+                    .uri(uri.as_str())
+                    .header("authorization", format!("Bearer {TOKEN}"));
+                let payload = match body {
+                    Some(json) => {
+                        builder = builder.header("content-type", "application/json");
+                        Body::from(json.to_string())
+                    }
+                    None => Body::empty(),
+                };
+                let response = app.oneshot(builder.body(payload).unwrap()).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<JsonValue>(&bytes).unwrap_or(JsonValue::Null),
+                )
+            }
+        };
+        let (status, saved) = rest(
+            "POST",
+            "/api/v1/mirror/jobs".to_string(),
+            Some(mirror_job("rest-pilot")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+        assert_eq!(saved["name"], "rest-pilot");
+        let (status, _) = rest("DELETE", "/api/v1/mirror/jobs/rest-pilot".to_string(), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = rest("DELETE", "/api/v1/mirror/jobs/rest-pilot".to_string(), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, ack) = rest(
+            "POST",
+            "/api/v1/mirror/run".to_string(),
+            Some(json!({ "job": "ghost" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(ack, json!({ "started": true }));
     }
 
     /// The page refuses a limit out of range and a malformed or unknown

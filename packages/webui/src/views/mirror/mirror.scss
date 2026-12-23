@@ -1,0 +1,29 @@
+// The mirror page own anatomy (slice 7b): the create / edit form, the
+// dialog footers, the row controls and the toggle column. Tokens only:
+// the shared page rhythm (.noa-page, .noa-stack, .noa-muted, .noa-mono)
+// lives in src/styles/app.scss and is deliberately not copied.
+
+.noa-mirror-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12, 0.75rem);
+}
+
+.noa-mirror-dialog-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-8, 0.5rem);
+}
+
+.noa-mirror-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4, 0.25rem);
+  flex-wrap: wrap;
+}
+
+.noa-mirror-toggles {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 0.5rem);
+}
