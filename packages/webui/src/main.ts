@@ -5,6 +5,7 @@ import { createErrorReporting, initTheme } from "@celestia-island/hikari";
 
 import App from "./App";
 import { installNoaI18n } from "./i18n";
+import { installHyperlinkCoordinator } from "./app/hyperlinks";
 import { applyViewportPolicy } from "./mobileViewport";
 import { router } from "./router";
 
@@ -22,6 +23,10 @@ import "./mobile-ux.scss";
 initTheme();
 installNoaI18n();
 applyViewportPolicy({ allowZoomOut: true });
+// Links inside rendered bodies route through the console instead of opening
+// a new tab: the coordinator needs the router, and must be in place before
+// the first body renders.
+installHyperlinkCoordinator(router);
 
 const app = createApp(App);
 app.use(createPinia());
