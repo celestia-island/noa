@@ -5965,14 +5965,6 @@ async fn run_export(state: AppState, out: String) -> Result<Value, JsonRpcError>
     )
 }
 
-/// `admin.export { out? }`: start the live export into a directory on the
-/// SERVER and answer the op handle at once; the copy / bundle / manifest
-/// sequence runs OFF the dispatch path and settles through the op registry.
-/// A synchronous export would be cancelled by the dispatch stall limit
-/// seconds in, with the database already copied and the manifest never
-/// rewritten -- a stale manifest beside a fresh `noa.redb`. The handle's
-/// validity window (30 minutes) is what a reconnecting client is promised.
-
 #[cfg(test)]
 mod tests {
     use super::*;

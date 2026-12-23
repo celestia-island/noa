@@ -331,16 +331,11 @@ export interface NoaGateway {
    *  directory on the SERVER: the consistent database copy, one git bundle
    *  per mirror scratch, and `manifest.json`. Absent or blank `out` uses
    *  the server's `noa-backup` default (the REST route's own default). The
-   *  answer is the manifest plus the resolved `out` the REST body does not
-   *  carry; a failure carries the server's own export message. */
-  /** Export a server backup (`admin.export`, admin only): the database
-   *  copied under a brief write lock, one git bundle per mirror scratch, and
-   *  `manifest.json`. Absent or blank `out` uses the server's `noa-backup`
-   *  default. The export is a DEFERRED operation: the server answers an op
-   *  handle at once (a synchronous copy would be cut off by the dispatch
-   *  stall limit), and this call polls the built-in `op.status` until the op
-   *  settles -- resolving with the manifest plus the resolved `out`, or
-   *  rejecting with the server's own export message. */
+   *  export is a DEFERRED operation: the server answers an op handle at
+   *  once (a synchronous copy would be cut off by the dispatch stall limit),
+   *  and this call polls the built-in `op.status` until the op settles --
+   *  resolving with the manifest plus the resolved `out` the REST body does
+   *  not carry, or rejecting with the server's own export message. */
   exportBackup(out?: string): Promise<AdminExportResult>;
   listRuns(repo: string): Promise<RunRecord[]>;
   /** A repo's branches and tags, derived from the shared ref namespace
@@ -729,7 +724,13 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
         );
       }
       if (Date.now() >= deadline) {
-        throw new GatewayError(`${method} did not settle in time`, "server", 0);
+        // The worker is never killed: the export may still finish on the
+        // server after this deadline, so the copy must say so.
+        throw new GatewayError(
+          `${method} did not settle in time — the export may still finish on the server`,
+          "server",
+          0,
+        );
       }
       await sleep(pollMs);
     }
