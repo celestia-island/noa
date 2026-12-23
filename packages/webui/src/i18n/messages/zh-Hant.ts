@@ -650,6 +650,9 @@ const messages: Record<string, string> = {
   "noa::issues.edit.save": "儲存",
   "noa::issues.edit.saving": "儲存中…",
   "noa::issues.edit.unchanged": "修改標題或描述後即可儲存。",
+  "noa::refs.issue": "議題 #{number}：{title}",
+  "noa::refs.mergeRequest": "合併請求 !{number}：{title}",
+  "noa::refs.user": "使用者 {name}",
 };
 
 export default messages;

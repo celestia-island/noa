@@ -150,6 +150,16 @@ body {
   .hk-markdown-body > :last-child {
     margin-bottom: 0;
   }
+
+  // A known user a body mentions (`@ada`, components/refs.ts) renders as a
+  // span with no href — the console has no user page to link to — and reads
+  // as a handle: a touch heavier, never broken across lines. An issue or
+  // merge-request reference is a real anchor and wears the renderer's own
+  // link style.
+  .noa-ref-user {
+    font-weight: 500;
+    white-space: nowrap;
+  }
 }
 
 // The plain sibling: a body the console shows VERBATIM (a commit message, a

@@ -650,6 +650,9 @@ const messages: Record<string, string> = {
   "noa::issues.edit.save": "Enregistrer",
   "noa::issues.edit.saving": "Enregistrement…",
   "noa::issues.edit.unchanged": "Modifiez le titre ou la description pour enregistrer.",
+  "noa::refs.issue": "Ticket #{number} : {title}",
+  "noa::refs.mergeRequest": "Demande de fusion !{number} : {title}",
+  "noa::refs.user": "Utilisateur {name}",
 };
 
 export default messages;

@@ -145,6 +145,7 @@ describe("rpc gateway adapter", () => {
     await rpc.activityEvents({ limit: 20, before: "0:60" });
     await rpc.activityEvents({ kinds: ["label.created", "user.created"], actor: "ada" });
     await rpc.activityEvents({ kinds: [], actor: "" });
+    await rpc.resolveRefs([{ kind: "number", value: "7" }, { kind: "user", value: "ada" }]);
     expect(hub.latest.calls).toEqual([
       { method: "system.health", params: {} },
       { method: "repos.list", params: {} },
@@ -241,8 +242,30 @@ describe("rpc gateway adapter", () => {
       { method: "activity.events", params: { kinds: ["label.created", "user.created"], actor: "ada" } },
       // An empty kinds list and a blank actor mean "no filter": neither rides.
       { method: "activity.events", params: {} },
+      // The whole batch rides as one named member, in the body's order.
+      { method: "refs.resolve", params: { refs: [{ kind: "number", value: "7" }, { kind: "user", value: "ada" }] } },
     ]);
     expect(hub.clients).toHaveLength(1);
+  });
+
+  it("passes the reference resolutions through verbatim, one entry per input", async () => {
+    const both = {
+      refs: [
+      { kind: "number", value: "7", issue: { number: 7, title: "Broken button" }, merge_request: { number: 7, title: "Add feature" }, user: null },
+      { kind: "user", value: "ada", issue: null, merge_request: null, user: { name: "ada" } },
+      ],
+    };
+    hub.respond = (call) =>
+      (call.params as { refs: unknown[] }).refs.length === 0 ? { refs: [] } : both;
+    const rpc = createRpcGateway("http://noa.test");
+    await expect(rpc.resolveRefs([{ kind: "number", value: "7" }, { kind: "user", value: "ada" }])).resolves.toEqual(both.refs);
+    // A body with nothing to ask still sends the named member (an empty
+    // array), and an empty answer is an empty array, never undefined.
+    await expect(rpc.resolveRefs([])).resolves.toEqual([]);
+    expect(hub.calls("refs.resolve").map((call) => call.params)).toEqual([
+      { refs: [{ kind: "number", value: "7" }, { kind: "user", value: "ada" }] },
+      { refs: [] },
+    ]);
   });
 
   it("answers the stored record from prs.update, sending only the fields it was given", async () => {
