@@ -124,6 +124,7 @@ const messages: Record<string, string> = {
   "noa::projects.col.defaultBranch": "Ветка по умолчанию",
   "noa::projects.col.origin": "Источник",
   "noa::projects.col.updated": "Зарегистрирован",
+  "noa::projects.col.actions": "Действия",
   "noa::projects.origin.mirror": "Зеркало",
   "noa::projects.origin.manual": "Вручную",
   "noa::projects.new.title": "Новый проект",
@@ -133,6 +134,11 @@ const messages: Record<string, string> = {
   "noa::projects.new.defaultBranch": "Ветка по умолчанию",
   "noa::projects.new.submit": "Зарегистрировать проект",
   "noa::projects.new.creating": "Регистрация…",
+  "noa::projects.delete": "Удалить",
+  "noa::projects.delete.title": "Удалить проект",
+  "noa::projects.delete.confirm": "Удалить проект «{name}»? Его строка каталога и ссылки будут удалены, это действие необратимо. Сервер откажет, пока существует одноимённое задание зеркалирования или есть открытые запросы на слияние — сначала удалите это задание или закройте / слейте эти запросы.",
+  "noa::projects.delete.deleting": "Удаление…",
+  "noa::projects.delete.done": "Проект «{name}» удалён.",
 
   // ── project overview + code ──────────────────────────────────────
   "noa::project.tab.overview": "Обзор",

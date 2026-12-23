@@ -5,7 +5,9 @@ import {
   HkAdaptiveDialog,
   HkAdminTablePage,
   HkAlert,
+  HkButton,
   HkInput,
+  HkModal,
   HkStatusPill,
   usePageCreateAction,
   type HTableColumn,
@@ -17,6 +19,7 @@ import { toGatewayError, useAsyncData, useErrorCopy } from "@/composables/useAsy
 import { tableColumns } from "@/components/table";
 import { useRelativeTime, useT } from "@/i18n";
 import { useProjectsStore } from "@/stores/projects";
+import { useSessionStore } from "@/stores/session";
 
 import "./projects.scss";
 
@@ -34,6 +37,13 @@ import "./projects.scss";
  * Registering a project reacts like a create: the catalogue reloads, the
  * header's project picker store refreshes, and the console navigates to the
  * project it just created.
+ *
+ * Deleting a project is admin-only (`repos.delete`, like the destructive REST
+ * route): a row's Delete opens a confirm naming the repository and what the
+ * guard refuses (a live mirror job or open merge requests); a server refusal
+ * stays inline in the modal, and a pass reports the deleted name, reloads the
+ * catalogue and the header picker's store, and clears the selection when it
+ * named the deleted row.
  */
 export default defineComponent({
   name: "ProjectsView",
@@ -42,6 +52,10 @@ export default defineComponent({
     const relativeTime = useRelativeTime();
     const router = useRouter();
     const store = useProjectsStore();
+    const session = useSessionStore();
+    // The server gates the delete on Admin; the controls follow the same
+    // verdict so an operator or reader gets no actions column at all.
+    const canManage = computed(() => session.identity?.role === "admin");
 
     const catalogue = useAsyncData(() => gateway.listProjects(), {
       poll: true,
@@ -86,6 +100,9 @@ export default defineComponent({
         { key: "defaultBranch", title: t("projects.col.defaultBranch"), width: "10rem", singleLine: true },
         { key: "origin", title: t("projects.col.origin"), width: "8rem" },
         { key: "registered", title: t("projects.col.updated"), width: "10rem" },
+        // Admin-only: the column of controls is not there to be empty for
+        // an operator or a reader.
+        ...(canManage.value ? [{ key: "actions", title: t("projects.col.actions"), width: "10rem" }] : []),
       ]),
     );
 
@@ -211,48 +228,155 @@ export default defineComponent({
       </HkAdaptiveDialog>
     );
 
+    // ── delete flow: admin-only confirm naming the repository ────────
+    const notice = ref("");
+    const deleteOpen = ref(false);
+    const deleteTarget = ref<string | null>(null);
+    const deleting = ref(false);
+    const deleteError = ref<GatewayError | null>(null);
+
+    function openDelete(name: string) {
+      deleteError.value = null;
+      deleteTarget.value = name;
+      deleteOpen.value = true;
+    }
+
+    function closeDelete() {
+      if (deleting.value) return;
+      deleteOpen.value = false;
+    }
+
+    async function confirmDelete() {
+      const target = deleteTarget.value;
+      if (!target || deleting.value) return;
+      deleting.value = true;
+      deleteError.value = null;
+      notice.value = "";
+      try {
+        await gateway.deleteProject(target);
+        deleteOpen.value = false;
+        // The header's project picker reads the store's `selected`: when it
+        // named the deleted repository, clear it before the refresh so the
+        // picker can never sit on a dead project.
+        if (store.selected === target) store.select("");
+        notice.value = t("projects.delete.done", { name: target });
+        await catalogue.reload();
+        await store.load(true);
+      } catch (caught) {
+        // A refusal (a live mirror job, open PRs) stays in the modal with
+        // the server's own message; nothing is reloaded.
+        deleteError.value = toGatewayError(caught);
+      } finally {
+        deleting.value = false;
+      }
+    }
+
+    function renderDeleteModal() {
+      const target = deleteTarget.value;
+      return (
+        <HkModal
+          modelValue={deleteOpen.value}
+          onUpdate:modelValue={(open: boolean) => {
+            if (open) deleteOpen.value = true;
+            else closeDelete();
+          }}
+          title={t("projects.delete.title")}
+          width="30rem"
+        >
+          {{
+            default: () => (
+              <div class="noa-stack">
+                {deleteError.value ? (
+                  <HkAlert
+                    variant="error"
+                    message={deleteError.value.message || t("error.description")}
+                  />
+                ) : null}
+                <p>{t("projects.delete.confirm", { name: target ?? "" })}</p>
+              </div>
+            ),
+            footer: () => (
+              <div class="noa-project-dialog-footer">
+                <HkButton variant="secondary" size="sm" disabled={deleting.value} onClick={closeDelete}>
+                  {t("common.cancel")}
+                </HkButton>
+                <HkButton
+                  variant="danger"
+                  size="sm"
+                  loading={deleting.value}
+                  disabled={deleting.value || !target}
+                  onClick={() => void confirmDelete()}
+                >
+                  {deleting.value ? t("projects.delete.deleting") : t("projects.delete")}
+                </HkButton>
+              </div>
+            ),
+          }}
+        </HkModal>
+      );
+    }
+
     return () => (
-      <HkAdminTablePage
-        title={t("projects.title")}
-        subtitle={t("projects.subtitle")}
-        loading={catalogue.loading.value}
-        error={hardError.value}
-        staleError={staleError.value}
-        rows={rows.value}
-        columns={columns.value}
-        rowKey="name"
-        emptyTitle={t("projects.empty.title")}
-        emptyDescription={t("projects.empty.description")}
-        v-slots={{
-          "cell-name": ({ row }: { row: Record<string, unknown> }) => (
-            <RouterLink class="noa-link noa-mono" to={`/projects/${encodeURIComponent(String(row["name"]))}`}>
-              {String(row["name"])}
-            </RouterLink>
-          ),
-          "cell-description": ({ row }: { row: Record<string, unknown> }) => {
-            const description = String(row["description"] ?? "");
-            return description
-              ? <span>{description}</span>
-              : <span class="noa-muted">{t("common.none")}</span>;
-          },
-          "cell-defaultBranch": ({ row }: { row: Record<string, unknown> }) => (
-            <span class="noa-mono">{String(row["defaultBranch"])}</span>
-          ),
-          "cell-origin": ({ row }: { row: Record<string, unknown> }) => {
-            const isMirror = String(row["origin"]) === "mirror";
-            return (
-              <HkStatusPill
-                state={isMirror ? "ok" : "unknown"}
-                label={isMirror ? t("projects.origin.mirror") : t("projects.origin.manual")}
-              />
-            );
-          },
-          "cell-registered": ({ row }: { row: Record<string, unknown> }) => (
-            <span class="noa-muted">{String(row["registered"])}</span>
-          ),
-          "create-modal": createDialog,
-        }}
-      />
+      <div class="noa-page">
+        {notice.value ? <HkAlert variant="info" message={notice.value} /> : null}
+        <HkAdminTablePage
+          title={t("projects.title")}
+          subtitle={t("projects.subtitle")}
+          loading={catalogue.loading.value}
+          error={hardError.value}
+          staleError={staleError.value}
+          rows={rows.value}
+          columns={columns.value}
+          rowKey="name"
+          emptyTitle={t("projects.empty.title")}
+          emptyDescription={t("projects.empty.description")}
+          v-slots={{
+            "cell-name": ({ row }: { row: Record<string, unknown> }) => (
+              <RouterLink class="noa-link noa-mono" to={`/projects/${encodeURIComponent(String(row["name"]))}`}>
+                {String(row["name"])}
+              </RouterLink>
+            ),
+            "cell-description": ({ row }: { row: Record<string, unknown> }) => {
+              const description = String(row["description"] ?? "");
+              return description
+                ? <span>{description}</span>
+                : <span class="noa-muted">{t("common.none")}</span>;
+            },
+            "cell-defaultBranch": ({ row }: { row: Record<string, unknown> }) => (
+              <span class="noa-mono">{String(row["defaultBranch"])}</span>
+            ),
+            "cell-origin": ({ row }: { row: Record<string, unknown> }) => {
+              const isMirror = String(row["origin"]) === "mirror";
+              return (
+                <HkStatusPill
+                  state={isMirror ? "ok" : "unknown"}
+                  label={isMirror ? t("projects.origin.mirror") : t("projects.origin.manual")}
+                />
+              );
+            },
+            "cell-registered": ({ row }: { row: Record<string, unknown> }) => (
+              <span class="noa-muted">{String(row["registered"])}</span>
+            ),
+            "cell-actions": ({ row }: { row: Record<string, unknown> }) => {
+              if (!canManage.value) return null;
+              return (
+                <div class="noa-project-actions">
+                  <HkButton
+                    variant="ghost"
+                    size="sm"
+                    disabled={deleting.value}
+                    onClick={() => openDelete(String(row["name"] ?? ""))}
+                  >
+                    {t("projects.delete")}
+                  </HkButton>
+                </div>
+              );
+            },
+            "create-modal": createDialog,
+          }}
+        />
+        {canManage.value ? renderDeleteModal() : null}
+      </div>
     );
   },
 });

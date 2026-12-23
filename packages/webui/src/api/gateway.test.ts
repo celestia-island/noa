@@ -60,6 +60,7 @@ describe("rpc gateway adapter", () => {
     await rpc.listProjects();
     await rpc.getProject("demo");
     await rpc.registerProject({ name: "new", description: "d" });
+    await rpc.deleteProject("demo");
     await rpc.listMergeRequests();
     await rpc.listMergeRequests({ repo: "demo", state: "open" });
     await rpc.getMergeRequest(7);
@@ -133,6 +134,7 @@ describe("rpc gateway adapter", () => {
       { method: "repos.get", params: { name: "demo" } },
       // The create-only lane: the server's RegisterRepoBody carries the flag top level.
       { method: "repos.register", params: { name: "new", description: "d", initialize_empty: true } },
+      { method: "repos.delete", params: { name: "demo" } },
       // No filters means no members (an empty string is not a filter either).
       { method: "prs.list", params: {} },
       { method: "prs.list", params: { repo: "demo", state: "open" } },
@@ -291,6 +293,13 @@ describe("rpc gateway adapter", () => {
     await expect(rpc.deleteMirrorJob("pilot")).resolves.toEqual(removed);
     await expect(rpc.runMirrorJob("pilot")).resolves.toEqual({ started: true });
     await expect(rpc.runMirrorJob()).resolves.toEqual({ started: true });
+  });
+
+  it("passes the repository delete through verbatim: { deleted: true } and the name param", async () => {
+    hub.respond = canned({ "repos.delete": { deleted: true } });
+    const rpc = createRpcGateway("http://noa.test");
+    await expect(rpc.deleteProject("demo")).resolves.toEqual({ deleted: true });
+    expect(hub.calls("repos.delete").map((call) => call.params)).toEqual([{ name: "demo" }]);
   });
 
   it("unwraps the review envelopes and passes a verdict and a summary through verbatim", async () => {

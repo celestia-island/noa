@@ -690,33 +690,79 @@ fn map_create_empty_error(e: CreateEmptyError) -> Response {
     }
 }
 
-pub async fn delete_repo(State(state): State<AppState>, Path(name): Path<String>) -> Response {
+/// Typed failure of [delete_repo_guarded]: one variant per guard step. The
+/// REST route maps it to 404 / 409 / 500 and the RPC twin (`repos.delete`)
+/// replays the SAME guard chain and messages, so the two transports cannot
+/// drift apart.
+#[derive(Debug)]
+pub enum RepoDeleteError {
+    /// No catalog row with that name (also a row that vanished between the
+    /// existence read and the delete).
+    NotFound,
+    /// A live mirror job still owns the name; deleting the row underneath it
+    /// would silently undo itself on the job's next upsert.
+    HasMirrorJob,
+    /// Open pull requests still reference the name; the count is the one the
+    /// refusal message states.
+    OpenPrs(usize),
+    /// A store read or the row delete failed: the detail goes to the log /
+    /// REST body, never into a structural RPC error.
+    Storage(anyhow::Error),
+}
+
+impl RepoDeleteError {
+    /// The HTTP status both transports map this refusal to: 404 unknown,
+    /// 409 the two guarded conflicts, 500 a storage failure.
+    pub fn status(&self) -> StatusCode {
+        match self {
+            RepoDeleteError::NotFound => StatusCode::NOT_FOUND,
+            RepoDeleteError::HasMirrorJob | RepoDeleteError::OpenPrs(_) => StatusCode::CONFLICT,
+            RepoDeleteError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// The human message both transports answer. The guard outcomes carry
+    /// the documented wording; a storage failure carries the store's detail
+    /// for the REST body (the RPC lane logs it and answers the constant
+    /// internal shape instead).
+    pub fn message(&self, name: &str) -> String {
+        match self {
+            RepoDeleteError::NotFound => format!("repo '{name}' not found"),
+            RepoDeleteError::HasMirrorJob => {
+                format!("repo '{name}' still has a mirror job; delete the job first")
+            }
+            RepoDeleteError::OpenPrs(count) => {
+                format!("repo '{name}' has {count} open PR(s); close or merge them first")
+            }
+            RepoDeleteError::Storage(e) => e.to_string(),
+        }
+    }
+}
+
+/// Delete one repository from the catalogue with the guard chain both
+/// transports share. `Ok(())` = the catalog row and its `<name>/` refs were
+/// removed in one transaction; `Err(RepoDeleteError)` names the refusal.
+/// One implementation for `DELETE /api/v1/repos/{name}` and `repos.delete`.
+pub async fn delete_repo_guarded(state: &AppState, name: &str) -> Result<(), RepoDeleteError> {
     // Existence first: a ghost name answers 404 regardless of jobs (a job
     // whose lockstep catalog write failed leaves job-without-row; that must
     // read as "not found", matching the documented order).
-    match state.repo_registry.get(&name).await {
+    match state.repo_registry.get(name).await {
         Ok(Some(_)) => {}
-        Ok(None) => {
-            return json_err(StatusCode::NOT_FOUND, &format!("repo '{name}' not found"));
-        }
-        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Ok(None) => return Err(RepoDeleteError::NotFound),
+        Err(e) => return Err(RepoDeleteError::Storage(e)),
     }
     // A live mirror job re-registers the row on its next upsert and any clone
     // of the still-present scratch clone self-heals it back — deleting the
     // row underneath a job would be a 204 that silently undoes itself.
     let has_job = match crate::server::mirror_store::MirrorJobStore::new(Arc::clone(&state.db)) {
-        Ok(store) => store.get(&name).await.map(|job| job.is_some()),
+        Ok(store) => store.get(name).await.map(|job| job.is_some()),
         Err(e) => Err(e),
     };
     match has_job {
-        Ok(true) => {
-            return json_err(
-                StatusCode::CONFLICT,
-                &format!("repo '{name}' still has a mirror job; delete the job first"),
-            );
-        }
+        Ok(true) => return Err(RepoDeleteError::HasMirrorJob),
         Ok(false) => {}
-        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => return Err(RepoDeleteError::Storage(e)),
     }
     // Guard (W2b review). NOT ATOMIC: the open-PR listing and the row delete
     // are separate redb transactions, so a concurrent `POST /api/v1/prs`
@@ -733,29 +779,29 @@ pub async fn delete_repo(State(state): State<AppState>, Path(name): Path<String>
     match state
         .pr_store
         .list(crate::server::pr_store::PrFilters {
-            repo: Some(&name),
+            repo: Some(name),
             state: Some("open"),
             ..crate::server::pr_store::PrFilters::default()
         })
         .await
     {
-        Ok(open) if !open.is_empty() => {
-            return json_err(
-                StatusCode::CONFLICT,
-                &format!(
-                    "repo '{name}' has {} open PR(s); close or merge them first",
-                    open.len()
-                ),
-            );
-        }
+        Ok(open) if !open.is_empty() => return Err(RepoDeleteError::OpenPrs(open.len())),
         Ok(_) => {}
-        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => return Err(RepoDeleteError::Storage(e)),
     }
-    let reg = &state.repo_registry;
-    match reg.delete(&name).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => json_err(StatusCode::NOT_FOUND, &format!("repo '{name}' not found")),
-        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    match state.repo_registry.delete(name).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(RepoDeleteError::NotFound),
+        Err(e) => Err(RepoDeleteError::Storage(e)),
+    }
+}
+
+/// REST twin of `repos.delete`: one guard chain, the documented 404 / 409
+/// statuses and the bare 204 on success.
+pub async fn delete_repo(State(state): State<AppState>, Path(name): Path<String>) -> Response {
+    match delete_repo_guarded(&state, &name).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => json_err(error.status(), &error.message(&name)),
     }
 }
 

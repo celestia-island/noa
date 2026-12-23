@@ -9,6 +9,21 @@
   min-width: 0;
 }
 
+// The delete confirm's footer and row action: the same geometry as the
+// Users / Mirror pages' dialog footer and action strip.
+.noa-project-dialog-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-8, 0.5rem);
+}
+
+.noa-project-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4, 0.25rem);
+  flex-wrap: wrap;
+}
+
 // The clone URL is one long unbreakable token beside a button: the row may
 // never widen the facts rail, so the text truncates and the button keeps its
 // natural size.

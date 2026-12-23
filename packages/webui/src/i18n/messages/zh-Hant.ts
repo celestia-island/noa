@@ -124,6 +124,7 @@ const messages: Record<string, string> = {
   "noa::projects.col.defaultBranch": "預設分支",
   "noa::projects.col.origin": "來源",
   "noa::projects.col.updated": "註冊時間",
+  "noa::projects.col.actions": "操作",
   "noa::projects.origin.mirror": "鏡像",
   "noa::projects.origin.manual": "手動",
   "noa::projects.new.title": "新增專案",
@@ -133,6 +134,11 @@ const messages: Record<string, string> = {
   "noa::projects.new.defaultBranch": "預設分支",
   "noa::projects.new.submit": "註冊專案",
   "noa::projects.new.creating": "正在註冊…",
+  "noa::projects.delete": "刪除",
+  "noa::projects.delete.title": "刪除專案",
+  "noa::projects.delete.confirm": "刪除專案「{name}」？其目錄列與參照會被移除，此操作無法復原。若仍有同名鏡像工作或開啟的合併請求，伺服器會拒絕刪除——請先刪除該鏡像工作，或關閉／合併這些請求。",
+  "noa::projects.delete.deleting": "正在刪除…",
+  "noa::projects.delete.done": "已刪除「{name}」。",
 
   // ── project overview + code ──────────────────────────────────────
   "noa::project.tab.overview": "總覽",
