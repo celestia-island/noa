@@ -92,7 +92,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 服务面（`plana` 的 JSON-RPC 2.0 方言；本车道跑 **dual** 线模式：老形状与 `kind` 帧都收，
 对声明了 `kind` 的对端才发 `kind` 帧；`PLANA_RPC_WIRE_MODE` 可改为 `legacy`/`strict`，但配错的
 值会让服务**拒绝启动**而不是回落默认）。`op` 延迟通道与事件总线**尚未**挂载——方法表里
-没有会延迟的调用）。方法表里有二十二个方法回放 REST 的业务实现——两辆车，一套逻辑（按方法而非位置区分：
+没有会延迟的调用）。方法表里有二十三个方法回放 REST 的业务实现——两辆车，一套逻辑（按方法而非位置区分：
 见下表「对应 REST」列）；另有仓库引用的两个
 只读派生（`repos.refs.list` / `repos.commits`，无 REST 对等端点）与七个只读的浏览/比较端点
 （其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余五个没有）直接读存储，见下文解析规则；
@@ -104,7 +104,8 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 （`users.create` / `users.delete`，回放 REST 用户路由背后的同一次注册表写入，让管理员不必为了页面缺的那一个写操作去走 REST 车道），
 以及镜像任务管理的三个方法（`mirror.jobs.upsert`（write）、`mirror.jobs.delete`（**admin**）、`mirror.run`（write）——回放 REST 镜像路由的同一实现，
 让 Mirror 页的创建、编辑、删除与手动运行不必走 REST 车道），
-以及仓库目录的 **admin** 删除 `repos.delete`（回放 `DELETE /api/v1/repos/{name}` 的同一次守卫删除，让 Projects 页不必走 REST 车道）。
+以及仓库目录的 **admin** 删除 `repos.delete`（回放 `DELETE /api/v1/repos/{name}` 的同一次守卫删除，让 Projects 页不必走 REST 车道），
+以及备份导出的 **admin** 方法 `admin.export`（回放 `POST /api/v1/admin/export` 的同一次实时导出，让 Settings 页不必走 REST 车道）。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
 （浏览器 WebSocket 唯一可用的承载）。bootstrap token 与用户 token 走同一条判定（常量时间），
@@ -112,8 +113,8 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 `ConnectInfo` 时），否则才信代理头，所以换 `X-Forwarded-For` 换不来新额度。⚠️ `?token=` 会
 出现在反代的 `$request` 日志里：边缘 vhost 对 `/api/rpc` 须改用不含 query 的日志格式。
 
-**按方法的能力表**（未知方法名一律按 admin 兜底 = 失败即关闭；`github.token` 与
-`admin.export` 刻意**不**暴露：前者会签发活的 GitHub 凭据，后者的延迟操作 UX 未定）：
+**按方法的能力表**（未知方法名一律按 admin 兜底 = 失败即关闭；`github.token` 刻意**不**
+暴露：它会签发活的 GitHub 凭据，影响半径留在 HTTP 车道）：
 
 | 方法 | 对应 REST | 能力 |
 |---|---|---|
@@ -181,12 +182,14 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `issues.labels.set` | — | write |
 | `search.query` | — | read |
 | `activity.events` | — | read |
+| `admin.export` | `POST /api/v1/admin/export` | **admin** |
 
-参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那二十二个方法里，十八个的结果就是对应 REST 响应的 JSON 体
+参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那二十三个方法里，十八个的结果就是对应 REST 响应的 JSON 体
 （例如 `repos.list` 返回 `{"repos": [...]}`、`mirror.jobs.upsert` 返回保存后的 `MirrorJob`、`mirror.run` 返回 `{"started": true}`），
 两个账号写方法（`users.create` / `users.delete`）回放同一次注册表写入、但带着 REST 答案装不下的字段，
 `mirror.jobs.delete` 回放同一次删除、并在 REST 裸 204 之外带回 `repo_kept`，
-`repos.delete` 回放同一次守卫删除、并在 REST 裸 204 之外带回 `{ deleted: true }`；其余四十二个方法（仓库引用两个、浏览/比较七个、评审六个、标签六个、里程碑六个、人员四个、请求编辑一个、issue 八个、搜索一个、活动日志一个）的形状见下。
+`repos.delete` 回放同一次守卫删除、并在 REST 裸 204 之外带回 `{ deleted: true }`，
+`admin.export` 回放同一次实时导出、并在 REST 的 manifest 之外带回解析后的 `out`；其余四十二个方法（仓库引用两个、浏览/比较七个、评审六个、标签六个、里程碑六个、人员四个、请求编辑一个、issue 八个、搜索一个、活动日志一个）的形状见下。
 
 浏览/比较七个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`、`diff.file`
 在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
@@ -460,6 +463,17 @@ issue 的 `title` + `body` + `project` + `author` + `#number`；标签的 `name`
 两个成员彼此之间、以及与 `before` / `limit` 之间都是 **AND** 组合，且**过滤发生在分页之前**：由匹配的行填满一页，扫描会读并解码被跳过的行。
 返回 `{ events: EventRecord[], next: string | null }`：`next` 是**本次返回的最后一行**的 id，只有扫描到表头都没有更早的匹配行时才为 `null`（多读一条匹配行来判断）——不会出现空的尾页。
 **保留策略目前是手动的**：`EventStore::prune_before(day)` 暴露在存储上并有测试，但没有定时器调用它。
+备份导出在两条车道都提供：RPC 侧的 `admin.export { out? }`（**admin**，与 REST 的 `POST /api/v1/admin/export` 是同一次实时导出 `backup::export_state`，让 Settings 页不必走 REST 车道）。
+`out` 去首尾空白（**仅 RPC 侧**；REST 原样使用请求体里的 `out`）；缺省、`null` 或空白 → `noa-backup`（相对路径按**服务器进程**的工作目录解析）。⚠️ `out` 是**服务器上**的目录路径（不是浏览器机器）：
+服务端会在那里创建目录、写入数据库文件副本、对每个镜像暂存克隆做 `git bundle` 并写 `manifest.json`，与 REST 路由完全相同的影响半径——所以本方法仅限 admin。
+导出期间短暂持有数据库写事务（读者照常可用，MVCC），产物逐个计算 sha256；同一目录可重复导出（覆盖同名产物与 `manifest.json`）。
+返回 `{ schema, version, out, files: [{ name, sha256, bytes }] }`：`schema` 恒为 `noa.backup/1`，`version` 是服务端版本，`out` 回显实际写入的目录（去首尾空白后的解析结果），`files` 至少含 `noa.redb`（其后每个镜像暂存克隆一个 `<job>.bundle`），`sha256` 为 64 位小写十六进制、`bytes` 为字节数。
+**本方法是延迟操作（deferred）**：dispatch 立即返回操作句柄 `{ op_id, expires_in }`，导出（数据库拷贝 + 每个暂存克隆一个 `git bundle` + 写 manifest）在 dispatch 路径之外运行，结果通过内建的 `op.status` 收集。
+为什么不能同步：RPC 车道的 dispatch 在数秒处就会被**活性守卫**取消（它是活性守卫，从来不是上游预算）——同步导出会在数据库拷完后被掐断、bundle 还在跑、`manifest.json` 不会被重写，再次导出就会在新的 `noa.redb` 旁留下**过期的 manifest**，恢复演练的校验和会失败。
+成功结算为 `completed`，`result` 即上面的 manifest；失败结算为 `failed`，`error` 带 `INTERNAL_ERROR`（`-32603`，`data.http_status = 500`）与导出自己的消息（管理员修备份要看的就是这条）。
+REST 路由的响应体就是这份 manifest 本身（`{ schema, version, files }`，没有 `out`），它是普通 axum 处理器、不受 dispatch 窗口约束；两条车道共用同一次导出实现。
+失败（例如 `out` 不可写、某个 bundle 失败）→ `-32603`，消息是**服务端导出的原始失败原因**（如 `create out dir: ...` / `write manifest: ...`）——admin 排障要的就是这条细节，不是笼统的 `internal server error`；失败的导出可能已在目录里留下部分文件。
+导出不改任何存储表，因此不追加活动事件。
 `#[derive(TS)]` 在 `cargo test` 时导出到 `packages/webui/src/bindings/`（每类型一个文件），
 测试还会核对 bindings 目录里的文件与 `#[ts(export_to)]` 声明**完全一致**（无缺、无孤儿）。
 改了 Rust 结构而不提交生成的 TS，CI 会红。
