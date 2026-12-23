@@ -4,7 +4,9 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineComponent, h, nextTick, ref, type Component } from "vue";
 import { createMemoryHistory, createRouter, type Router } from "vue-router";
 
-import { provideActionBar } from "@celestia-island/hikari";
+import { provideActionBar, provideHyperlinkCoordinator } from "@celestia-island/hikari";
+
+import { installHyperlinkCoordinator } from "@/app/hyperlinks";
 
 import { setRpcClientFactory } from "@/api/gateway";
 import type { MergeRequestRecord } from "@/api/types";
@@ -327,25 +329,39 @@ describe("ProseBody", () => {
     }
   });
 
-  it("keeps a relative link as an anchor, and a click never navigates the page", async () => {
+  it("routes an in-console link and opens an external one, never navigating the page", async () => {
     const { wrapper } = mountProse("lead-in\n\n[the issue](/issues/7) and [docs](https://docs.example.com)");
     const open = vi.spyOn(window, "open").mockReturnValue(null);
+    // The console's coordinator (app/hyperlinks) is what a real bootstrap
+    // installs: an in-console href is handed to the router and swallowed.
+    const push = vi.fn();
+    installHyperlinkCoordinator({ push });
     try {
       await settleProse(wrapper.element);
       const links = wrapper.findAll(".noa-prose a");
       expect(links.map((anchor) => anchor.attributes("href"))).toEqual(["/issues/7", "https://docs.example.com"]);
       const before = window.location.href;
-      const activation = new MouseEvent("click", { bubbles: true, cancelable: true });
-      links[0]!.element.dispatchEvent(activation);
+      // The in-console link: the renderer's delegated handler owns the
+      // activation (the default is refused) and hands it to the
+      // coordinator, which routes it -- no new tab, no reload.
+      const internal = new MouseEvent("click", { bubbles: true, cancelable: true });
+      links[0]!.element.dispatchEvent(internal);
       await flushPromises();
-      // The renderer's delegated handler owns every activation: the default
-      // (a navigation of this page) is refused, and the link is handed to
-      // hikari's coordinator instead.
-      expect(activation.defaultPrevented).toBe(true);
+      expect(internal.defaultPrevented).toBe(true);
+      expect(push).toHaveBeenCalledWith("/issues/7");
+      expect(open).not.toHaveBeenCalled();
+      // The external link: left to the default opener -- a hardened new tab.
+      const external = new MouseEvent("click", { bubbles: true, cancelable: true });
+      links[1]!.element.dispatchEvent(external);
+      await flushPromises();
+      expect(external.defaultPrevented).toBe(true);
+      expect(push).toHaveBeenCalledTimes(1);
       expect(open).toHaveBeenCalledTimes(1);
+      expect(open.mock.calls[0]![0]).toBe("https://docs.example.com");
       expect(window.location.href).toBe(before);
     } finally {
       open.mockRestore();
+      provideHyperlinkCoordinator(null);
       wrapper.unmount();
     }
   });
