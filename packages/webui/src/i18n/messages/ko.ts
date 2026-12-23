@@ -358,7 +358,7 @@ const messages: Record<string, string> = {
   "noa::users.rotate": "토큰 재발급",
   "noa::users.rotate.hint": "새 토큰을 발급하고 대화상자에서 고른 역할을 적용합니다. 역할 변경도 이 방식으로 이루어집니다.",
 
-  "noa::users.rotate.self": "**본인 계정**입니다. 토큰을 회전하면 이 콘솔이 로그아웃됩니다 — 닫기 전에 새 토큰을 복사하세요.",
+  "noa::users.rotate.self": "본인 계정입니다. 토큰을 회전하면 이 콘솔이 로그아웃됩니다 — 닫기 전에 새 토큰을 복사하세요.",
   "noa::users.rotate.title": "토큰 재발급",
   "noa::users.rotate.warning": "“{name}”의 새 토큰을 발급합니다. 이전 토큰은 즉시 작동을 멈추고, 여기서 선택한 역할이 계정에 적용됩니다.",
   "noa::users.rotate.submit": "재발급",
@@ -370,7 +370,7 @@ const messages: Record<string, string> = {
   "noa::users.delete.title": "사용자 삭제",
   "noa::users.delete.confirm": "사용자 “{name}”을(를) 삭제할까요? 토큰은 즉시 작동을 멈추고, 담당자·검토자·검토 판정·댓글로 이름이 올라 있는 모든 병합 요청에서 제거됩니다. 되돌릴 수 없습니다.",
 
-  "noa::users.delete.self": "**본인 계정**입니다. 삭제하면 이 콘솔이 즉시 로그아웃됩니다.",
+  "noa::users.delete.self": "본인 계정입니다. 삭제하면 이 콘솔이 즉시 로그아웃됩니다.",
   "noa::users.delete.deleting": "삭제 중…",
   "noa::users.delete.cleared": "“{name}”을(를) 삭제했습니다. 담당자 항목 {assignee}개와 검토자 항목 {reviewers}개에서 제거했고, 검토 판정 {verdicts}개와 댓글 {comments}개를 삭제했습니다.",
 

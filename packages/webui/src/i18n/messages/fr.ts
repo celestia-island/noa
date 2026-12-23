@@ -358,7 +358,7 @@ const messages: Record<string, string> = {
   "noa::users.rotate": "Renouveler le jeton",
   "noa::users.rotate.hint": "Émet un nouveau jeton et applique le rôle choisi dans la boîte de dialogue : la rotation est donc aussi le moyen de changer un rôle.",
 
-  "noa::users.rotate.self": "C'est **votre propre compte** : faire tourner son jeton vous déconnecte de cette console — copiez le nouveau jeton avant de fermer.",
+  "noa::users.rotate.self": "C'est votre propre compte : faire tourner son jeton vous déconnecte de cette console — copiez le nouveau jeton avant de fermer.",
   "noa::users.rotate.title": "Renouveler le jeton",
   "noa::users.rotate.warning": "Émet un nouveau jeton pour « {name} ». L'ancien cesse immédiatement de fonctionner et le rôle sélectionné ici est appliqué au compte.",
   "noa::users.rotate.submit": "Renouveler",
@@ -370,7 +370,7 @@ const messages: Record<string, string> = {
   "noa::users.delete.title": "Supprimer l'utilisateur",
   "noa::users.delete.confirm": "Supprimer l'utilisateur « {name} » ? Son jeton cesse immédiatement de fonctionner et il est retiré de toutes les demandes de fusion qui le nomment — assigné, relecteurs, verdicts et commentaires. Cette action est irréversible.",
 
-  "noa::users.delete.self": "C'est **votre propre compte** : le supprimer vous déconnecte immédiatement de cette console.",
+  "noa::users.delete.self": "C'est votre propre compte : le supprimer vous déconnecte immédiatement de cette console.",
   "noa::users.delete.deleting": "Suppression…",
   "noa::users.delete.cleared": "« {name} » a été supprimé. Retiré de {assignee} entrées d'assigné et {reviewers} de relecteur, et {verdicts} verdicts et {comments} commentaires ont été supprimés.",
 

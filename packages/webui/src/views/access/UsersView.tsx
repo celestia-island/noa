@@ -85,10 +85,16 @@ export default defineComponent({
     const selfName = computed(() => session.identity?.name ?? null);
 
     const forbidden = useForbiddenPause();
+    // The reveal is open: pause the lane. After a SELF-rotation the old
+    // token is already dead, so the 30-second poll would 401, forget the
+    // token and unmount the reveal before the new token could be copied.
+    // (The reveal holds the only copy; the list can wait until it closes.)
+    const revealOpen = ref(false);
+
     const users = useAsyncData(forbidden.wrap(() => gateway.listUsers()), {
       poll: true,
       label: () => t("users.title"),
-      pause: forbidden.pause,
+      pause: () => forbidden.pause() || revealOpen.value,
     });
 
     const columns = computed(() => [
@@ -181,6 +187,7 @@ export default defineComponent({
       // The token leaves memory with the dialog: nothing keeps it, the
       // list has only the public row, and no store ever saw it.
       minted.value = null;
+      revealOpen.value = false;
       copied.value = false;
       if (reloadAfterReveal) {
         reloadAfterReveal = false;
@@ -229,13 +236,19 @@ export default defineComponent({
         token: result.token,
         created: result.created,
       };
-      if (rotating.value !== null && rotating.value.name === selfName.value) {
-        // Own token just rotated: the list reload would sign this console
-        // out before the new token could be copied. Hold it until the
-        // reveal closes (the reveal holds the only copy of the new token).
+      if (result.user.name === selfName.value) {
+        // Own account just minted (a self-rotation or a self-create):
+        // reloading the list now would 401 the dead-self token and unmount
+        // the reveal that holds the only copy of the new token. The poll
+        // is paused while the reveal is open (revealOpen), and the reload
+        // waits for the reveal to close.
+        revealOpen.value = true;
         reloadAfterReveal = true;
       } else {
+        // Another account: issue the reload FIRST, then open the reveal --
+        // the lane refuses a reload() while paused, so the order matters.
         void users.reload();
+        revealOpen.value = true;
       }
     }
 
@@ -248,6 +261,9 @@ export default defineComponent({
 
     function renderFormDialog() {
       const isRotation = rotating.value !== null;
+      // The target is the signed-in admin's own account: either the row
+      // being rotated IS it, or the typed name (a create) is its own name.
+      const selfTarget = rotating.value !== null && rotating.value.name === selfName.value;
       const submitLabel = saving.value
         ? isRotation
           ? t("users.rotate.saving")
@@ -277,7 +293,7 @@ export default defineComponent({
                 {isRotation ? (
                   <HkAlert variant="warning" message={t("users.rotate.warning", { name: draftName.value })} />
                 ) : null}
-                {rotating.value !== null && rotating.value.name === selfName.value ? (
+                {selfTarget || draftName.value.trim() === selfName.value ? (
                   <HkAlert variant="error" message={t("users.rotate.self")} />
                 ) : null}
                 <HkInput

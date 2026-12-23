@@ -358,7 +358,7 @@ const messages: Record<string, string> = {
   "noa::users.rotate": "Rotar token",
   "noa::users.rotate.hint": "Emite un token nuevo y aplica el rol elegido en el diálogo, así que rotar también es cómo se cambia un rol.",
 
-  "noa::users.rotate.self": "Es **tu propia cuenta**: rotar su token cierra la sesión de esta consola — copia el nuevo token antes de cerrar.",
+  "noa::users.rotate.self": "Es tu propia cuenta: rotar su token cierra la sesión de esta consola — copia el nuevo token antes de cerrar.",
   "noa::users.rotate.title": "Rotar token",
   "noa::users.rotate.warning": "Esto emite un token nuevo para «{name}». El anterior deja de funcionar de inmediato y el rol seleccionado aquí se aplica a la cuenta.",
   "noa::users.rotate.submit": "Rotar token",
@@ -370,7 +370,7 @@ const messages: Record<string, string> = {
   "noa::users.delete.title": "Eliminar usuario",
   "noa::users.delete.confirm": "¿Eliminar al usuario «{name}»? Su token deja de funcionar de inmediato y se le quita de todas las solicitudes de fusión que le nombran: asignado, revisores, veredictos y comentarios. Esto no se puede deshacer.",
 
-  "noa::users.delete.self": "Es **tu propia cuenta**: eliminarla cierra la sesión de esta consola de inmediato.",
+  "noa::users.delete.self": "Es tu propia cuenta: eliminarla cierra la sesión de esta consola de inmediato.",
   "noa::users.delete.deleting": "Eliminando…",
   "noa::users.delete.cleared": "Se eliminó a «{name}». Se le quitó de {assignee} entradas de asignado y {reviewers} de revisores, y se eliminaron {verdicts} veredictos y {comments} comentarios.",
 

@@ -13099,6 +13099,41 @@ mod tests {
     /// The REST lane keeps its own behaviour beside the RPC twins: a NEW
     /// account is `user.created`, a token rotation of an existing name is
     /// not, and the delete appends `user.deleted` -- all attributed to the
+    /// The reserved name is refused on the REST lane too: the check lives in
+    /// `validate_name`, so `POST /api/v1/users {name: bootstrap}` answers 400
+    /// and writes no row and no event (before this slice only RPC refused).
+    #[tokio::test]
+    async fn rest_create_refuses_the_reserved_bootstrap_name() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let before = state.user_registry.list().await.unwrap().len();
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/v1/users")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "name": "bootstrap", "role": "admin" }).to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(state
+            .user_registry
+            .get("bootstrap")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            state.user_registry.list().await.unwrap().len(),
+            before,
+            "no row was written"
+        );
+        assert!(
+            activity_log(&app, TOKEN).await.is_empty(),
+            "a refused REST create appends no event"
+        );
+    }
+
     /// admin the middleware resolved, with no change to the route.
     #[tokio::test]
     async fn user_writes_append_their_events_through_the_rest_lane() {
