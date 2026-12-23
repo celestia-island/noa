@@ -171,9 +171,15 @@ function responder(shelf: Shelf): Responder {
         const number = (call.params as { number: number }).number;
         const issue = shelf.issues.find((record) => record.number === number);
         if (!issue) throw internalRefusal(call.method);
-        issue.state = call.method === "issues.close" ? "closed" : "open";
-        issue.updated_us += 1000;
-        return issue;
+        // The real server answers a fresh record; never mutate in place, so
+        // a test can tell adoption from a shared reference.
+        const updated: IssueRecord = {
+          ...issue,
+          state: call.method === "issues.close" ? "closed" : "open",
+          updated_us: issue.updated_us + 1000,
+        };
+        shelf.issues = shelf.issues.map((row) => (row.number === number ? updated : row));
+        return updated;
       }
       case "issues.labels.set": {
         const params = call.params as { number: number; labels: string[] };
@@ -874,4 +880,54 @@ describe("issue tracker", () => {
     }
   });
 
+
+  it("drops a late close answer and a late comment after a same-route number change", async () => {
+    const shelf: Shelf = {
+      issues: [ISSUE7, { ...ISSUE7, number: 8, title: "Second issue", state: "closed" }],
+      catalog: [],
+      attached: [],
+      comments: [],
+    };
+    const base = responder(shelf);
+    let releaseClose!: () => void;
+    let releaseComment!: () => void;
+    const closeHeld = new Promise<void>((resolve) => {
+      releaseClose = resolve;
+    });
+    const commentHeld = new Promise<void>((resolve) => {
+      releaseComment = resolve;
+    });
+    hub.respond = async (call) => {
+      if (call.method === "issues.close") await closeHeld;
+      if (call.method === "issues.comments.create") await commentHeld;
+      return base(call);
+    };
+    const { wrapper, router } = await mountPage(IssueDetailView, "/issues/7");
+    try {
+      // Close #7, then post a comment on it: both writes are in flight.
+      await actionButton(wrapper, "Close issue")!.trigger("click");
+      await settle(2);
+      await wrapper.find(".noa-issue-composer textarea").setValue("A late comment for #7");
+      await button(wrapper, "Comment")!.trigger("click");
+      await settle(2);
+      expect(hub.count("issues.close")).toBe(1);
+      expect(hub.count("issues.comments.create")).toBe(1);
+
+      void router.push("/issues/8");
+      await settle(5);
+      expect(wrapper.text()).toContain("#8 Second issue");
+      releaseClose();
+      releaseComment();
+      await settle(5);
+      // #8 is CLOSED on the server; the late answers describe #7 (now
+      // closed, with a new comment) and must not land on #8: its header
+      // still offers Reopen (closed) and its discussion is still empty.
+      expect(wrapper.text()).toContain("#8 Second issue");
+      expect(actionButton(wrapper, "Reopen issue")).toBeDefined();
+      expect(wrapper.text()).not.toContain("A late comment for #7");
+      expect(wrapper.findAll(".noa-issue-comment")).toHaveLength(0);
+    } finally {
+      wrapper.unmount();
+    }
+  });
 });

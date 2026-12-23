@@ -122,6 +122,7 @@ export default defineComponent({
     async function toggleState(): Promise<void> {
       const current = issue.value;
       if (!current || busy.value) return;
+      const number = current.number;
       const next: IssueJob = current.state === "closed" ? "reopen" : "close";
       busy.value = next;
       actionError.value = null;
@@ -130,11 +131,14 @@ export default defineComponent({
         // second read (the pill flips from the server's answer).
         const updated =
           next === "reopen"
-            ? await gateway.reopenIssue(current.number)
-            : await gateway.closeIssue(current.number);
+            ? await gateway.reopenIssue(number)
+            : await gateway.closeIssue(number);
+        // The page moved to another issue while the write was in flight:
+        // the answer describes the old one and must not land on the new.
+        if (issue.value?.number !== number) return;
         if (lane.data.value) lane.data.value = { ...lane.data.value, issue: updated };
       } catch (error) {
-        actionError.value = toGatewayError(error);
+        if (issue.value?.number === number) actionError.value = toGatewayError(error);
       } finally {
         busy.value = null;
       }
@@ -278,7 +282,11 @@ export default defineComponent({
       try {
         // Append the stored comment from the answer: seq increases and the
         // list stays in posting order without a second read.
-        const comment = await gateway.createIssueComment(current.number, body);
+        const number = current.number;
+        const comment = await gateway.createIssueComment(number, body);
+        // The page moved to another issue while the post was in flight: the
+        // comment belongs to the old one, and its draft was already reset.
+        if (issue.value?.number !== number) return;
         draft.value = "";
         if (lane.data.value) {
           lane.data.value = {
@@ -287,7 +295,7 @@ export default defineComponent({
           };
         }
       } catch (error) {
-        writeError.value = toGatewayError(error);
+        if (issue.value?.number === current.number) writeError.value = toGatewayError(error);
       } finally {
         posting.value = false;
       }
