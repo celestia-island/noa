@@ -370,4 +370,40 @@ describe("users page", () => {
       vi.useRealTimers();
     }
   });
+
+  it("warns before rotating or deleting the signed-in admin's own account and never stores the token", async () => {
+    const ADA: UserRecord = { name: "ada", role: "admin", created_us: 1 };
+    const shelf: Shelf = { users: [ADA, DANA] };
+    hub.respond = responder(shelf);
+    const { wrapper } = await mountPage("admin");
+    try {
+      await rowButtons(wrapper, "ada", "Rotate token")[0]!.trigger("click");
+      await settle(2);
+      expect(modal(wrapper).text()).toContain("This is YOUR own account");
+      expect(modal(wrapper).text()).toContain("signs this console out");
+      await modalButton(wrapper, "Rotate token")!.trigger("click");
+      await settle(4);
+      // The reveal stands, and the list reload is HELD until it closes: a
+      // reload right after a self-rotation would sign this console out.
+      expect(modal(wrapper, "Token for ada").exists()).toBe(true);
+      expect(hub.count("users.list")).toBe(1);
+      // The token never reaches storage: the one place it exists is the open
+      // reveal (and the answer that minted it).
+      const token = modal(wrapper, "Token for ada").find(".noa-user-token").text();
+      expect(token.length).toBe(64);
+      const stored = Object.values({ ...window.localStorage });
+      expect(stored).not.toContain(token);
+      expect(JSON.stringify({ ...window.localStorage })).not.toContain(token);
+      await modalButton(wrapper, "Close")!.trigger("click");
+      await settleLeave(wrapper);
+      expect(hub.count("users.list")).toBe(2);
+
+      await rowButtons(wrapper, "ada", "Delete")[0]!.trigger("click");
+      await settle(2);
+      expect(modal(wrapper).text()).toContain("This is YOUR own account");
+      expect(modal(wrapper).text()).toContain("deleting it signs this console out immediately");
+    } finally {
+      wrapper.unmount();
+    }
+  });
 });

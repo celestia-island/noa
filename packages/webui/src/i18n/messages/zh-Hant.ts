@@ -357,6 +357,8 @@ const messages: Record<string, string> = {
   "noa::users.field.role": "角色",
   "noa::users.rotate": "輪換權杖",
   "noa::users.rotate.hint": "簽發新權杖，並套用對話框中選擇的角色——輪換同時也是修改角色的方式。",
+
+  "noa::users.rotate.self": "這是**你自己的帳號**：輪換它的 token 會立刻把本控制台登出——關閉前先複製新 token。",
   "noa::users.rotate.title": "輪換權杖",
   "noa::users.rotate.warning": "這會為「{name}」簽發新權杖。舊權杖立即失效，此處選擇的角色會套用到該帳戶。",
   "noa::users.rotate.submit": "輪換權杖",
@@ -367,6 +369,8 @@ const messages: Record<string, string> = {
   "noa::users.delete": "刪除",
   "noa::users.delete.title": "刪除使用者",
   "noa::users.delete.confirm": "刪除使用者「{name}」？其權杖立即失效，並會從所有提到 TA 的合併請求中清除——經辦人、評審者、評審裁決與留言。此操作無法復原。",
+
+  "noa::users.delete.self": "這是**你自己的帳號**：刪除它會立刻把本控制台登出。",
   "noa::users.delete.deleting": "正在刪除…",
   "noa::users.delete.cleared": "已刪除「{name}」：從 {assignee} 筆經辦人記錄和 {reviewers} 筆評審者記錄中清除，並刪除了 {verdicts} 筆評審裁決和 {comments} 則留言。",
 

@@ -2357,7 +2357,7 @@ pub struct UserCreateParams {
 }
 
 /// users.create result: the public row plus the ONE-TIME raw token.
-#[derive(Debug, Serialize, ts_rs::TS)]
+#[derive(Serialize, ts_rs::TS)]
 #[ts(
     export,
     export_to = "../packages/webui/src/bindings/user_create_result.ts"
@@ -2373,6 +2373,18 @@ pub struct UserCreateResult {
     pub created: bool,
     /// The REST route's own one-time warning.
     pub note: String,
+}
+impl std::fmt::Debug for UserCreateResult {
+    /// The raw token is a LIVE credential: Debug prints it redacted so no
+    /// `{:?}` (a log line, a panic message, a test failure) can carry it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserCreateResult")
+            .field("user", &self.user)
+            .field("token", &"<redacted>")
+            .field("created", &self.created)
+            .field("note", &self.note)
+            .finish()
+    }
 }
 
 /// users.delete params: the account to delete.
@@ -4689,16 +4701,13 @@ async fn pr_reviewers_bulk(
 // constant internal error.
 
 /// The identity name that is never a registry row: `NOA_API_TOKEN` itself.
-/// Minting a token for it would shadow the bootstrap identity, so the
-/// create refuses the name before the registry is touched.
-const RESERVED_USER_NAME: &str = "bootstrap";
-
 /// `users.create`: mint a token for a new account, or rotate an existing
 /// name's token and re-apply the given role (`created_us` preserved). The
 /// raw token rides this ONE answer. A bad name or role, or the reserved
-/// `bootstrap` name, is INVALID_PARAMS naming it and nothing is written.
-/// The `user.created` event rides the registry's own transaction, so only
-/// a NEW row appends one (a rotation appends nothing).
+/// `bootstrap` name (refused in `validate_name`, shared with the REST
+/// route), is INVALID_PARAMS naming it and nothing is written. The
+/// `user.created` event rides the registry's own transaction, so only a
+/// NEW row appends one (a rotation appends nothing).
 async fn user_create(
     state: &AppState,
     params: UserCreateParams,
@@ -4708,11 +4717,6 @@ async fn user_create(
         .map_err(|error| JsonRpcError::invalid_params(&error.to_string()))?;
     user_registry::validate_role(&params.role)
         .map_err(|error| JsonRpcError::invalid_params(&error.to_string()))?;
-    if params.name == RESERVED_USER_NAME {
-        return Err(JsonRpcError::invalid_params(&format!(
-            "'{RESERVED_USER_NAME}' is the bootstrap identity, not a user row"
-        )));
-    }
     let minted = state
         .user_registry
         .mint(
@@ -12838,14 +12842,33 @@ mod tests {
             user_registry::hash_token(token),
             "only the hash is stored"
         );
+        let log = activity_log(&app, TOKEN).await;
         assert_eq!(
-            triples(&activity_log(&app, TOKEN).await),
+            triples(&log),
             [(
                 "user.created".to_string(),
                 "bootstrap".to_string(),
                 "user:dana".to_string()
             )],
             "one event, attributed to the connection identity"
+        );
+        // The event carries the NAME, never the token: neither the title nor
+        // the subject may contain the raw credential (a log without a
+        // credential is the point of the user.* events being admin-only).
+        assert_eq!(log[0]["title"], "dana", "{log:?}");
+        assert!(
+            !log[0]["title"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(&token[..8]),
+            "the title must not carry the token"
+        );
+        assert!(
+            !log[0]["subject"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(&token[..8]),
+            "the subject must not carry the token"
         );
 
         // The same name again: a rotation, not a create.

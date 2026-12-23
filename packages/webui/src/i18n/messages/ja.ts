@@ -357,6 +357,8 @@ const messages: Record<string, string> = {
   "noa::users.field.role": "ロール",
   "noa::users.rotate": "トークンを再発行",
   "noa::users.rotate.hint": "新しいトークンを発行し、ダイアログで選んだロールを適用します。ロールの変更もこの操作で行います。",
+
+  "noa::users.rotate.self": "これは**あなた自身のアカウント**です。トークンをローテートするとこのコンソールはサインアウトされます——閉じる前に新しいトークンをコピーしてください。",
   "noa::users.rotate.title": "トークンを再発行",
   "noa::users.rotate.warning": "「{name}」の新しいトークンを発行します。古いトークンは直ちに使えなくなり、ここで選んだロールがアカウントに適用されます。",
   "noa::users.rotate.submit": "再発行",
@@ -367,6 +369,8 @@ const messages: Record<string, string> = {
   "noa::users.delete": "削除",
   "noa::users.delete.title": "ユーザーを削除",
   "noa::users.delete.confirm": "ユーザー「{name}」を削除しますか？トークンは直ちに使えなくなり、担当者・レビュアー・レビュー判定・コメントとして名前が挙がっているすべてのマージリクエストから除外されます。この操作は取り消せません。",
+
+  "noa::users.delete.self": "これは**あなた自身のアカウント**です。削除するとこのコンソールは即座にサインアウトされます。",
   "noa::users.delete.deleting": "削除しています…",
   "noa::users.delete.cleared": "「{name}」を削除しました。担当者 {assignee} 件・レビュアー {reviewers} 件から除外し、レビュー判定 {verdicts} 件・コメント {comments} 件を削除しました。",
 

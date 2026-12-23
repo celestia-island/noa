@@ -355,11 +355,12 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   每一份 `reviewers` 名单去掉 TA，并且**删掉 TA 投下的全部评审裁决与评论**（`pr_reviews` / `pr_comments` 行）——全部与注册表删除在**同一个写事务**里提交（要么都成要么都不成），
   所以已删除评审者的批准不再计数、请求修改不再否决，RPC 这边也不再读到悬空的名字；清掉的是字段本身而不是隐藏——同名用户重建后，任何 PR 都不会重新指回 TA。
   四个计数（作为经办人 / 作为评审者清掉多少条、删掉多少条裁决与评论）是注册表这次删除的返回值；REST 仍是裸 204（204 不带响应体）。
+  同一处 `validate_name` 也让 REST 的 `POST /api/v1/users` 拒绝保留名 `bootstrap`（此前只有 RPC 车道拒绝，现在两条车道一致）。
 - `users.create { name, role }`（**admin**）：给**新**账户签发 token，返回 `{ user: UserRecord, token, created: true, note }`——`user` 是公开投影
   `{ name, role, created_us }`（从不带 token 哈希）；`token` 是原始 token，**只在这一个答案里出现一次**：注册表只存它的 sha256，之后任何车道都读不回来
   （`note` 就是 REST 路由那句「现在就存好，之后无法取回」的提醒）。**同一个名字再调一次 = 轮换**：签发新 token 并**重新应用给出的 `role`**（`created_us` 保留，`created: false`），
   旧 token 立即失效——所以轮换也顺带改角色，没有单独的「改角色」方法。正因为注册表每次都会覆盖角色，这里的 `role` 是**必填**成员
-  （REST 路由缺省为 reader；在本车道缺省会在轮换时悄悄降权）。名字或角色不合法、以及保留名 `bootstrap`（引导身份从不是注册表行）→ `-32602` 点名，什么都不写。
+  （REST 路由缺省为 reader；在本车道缺省会在轮换时悄悄降权）。名字或角色不合法、以及保留名 `bootstrap`（引导身份从不是注册表行，保留检查在 `validate_name` 里，**两条车道共用**——`POST /api/v1/users` 同样拒绝它）→ `-32602` 点名，什么都不写。**轮换不追加事件**：经由轮换完成角色变更（例如升为 admin）目前在活动日志里不留痕，记为后续（`user.role_changed`）。
 - `users.delete { name }`（**admin**）：回放上面那次级联删除，返回 `{ deleted: true, cleared: { assignee, reviewers, verdicts, comments } }`——REST 的裸 204 丢掉的四个计数在这里；
   未知名字（以及 `bootstrap`，它不是行）→ 404（`-32602` 带 `data.http_status = 404`）。
   两个方法都**仅限 admin**：reader 与 operator 一律被守卫以 `-32005` 拒绝，进不到处理器。事件由**注册表**在它自己的写事务里追加、`actor` 为连接身份，本车道从不重复写：

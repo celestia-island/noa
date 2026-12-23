@@ -359,6 +359,8 @@ const messages: Record<string, string> = {
   "noa::users.field.role": "Role",
   "noa::users.rotate": "Rotate token",
   "noa::users.rotate.hint": "Issues a new token and applies the role picked in the dialog, so a rotation is also how a role changes.",
+
+  "noa::users.rotate.self": "This is YOUR own account: rotating its token signs this console out — copy the new token before you close it.",
   "noa::users.rotate.title": "Rotate token",
   "noa::users.rotate.warning": "This issues a new token for “{name}”. The old one stops working immediately, and the role selected here is applied to the account.",
   "noa::users.rotate.submit": "Rotate token",
@@ -369,6 +371,8 @@ const messages: Record<string, string> = {
   "noa::users.delete": "Delete",
   "noa::users.delete.title": "Delete user",
   "noa::users.delete.confirm": "Delete user “{name}”? Their token stops working at once, and they are cleared from every merge request that names them — assignee, reviewers, verdicts and comments. This cannot be undone.",
+
+  "noa::users.delete.self": "This is YOUR own account: deleting it signs this console out immediately.",
   "noa::users.delete.deleting": "Deleting…",
   "noa::users.delete.cleared": "Deleted “{name}”. Cleared them from {assignee} assignee and {reviewers} reviewer entries, and removed {verdicts} verdicts and {comments} comments.",
 

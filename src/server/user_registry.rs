@@ -63,11 +63,23 @@ pub const TOKEN_NOTE: &str = "store this token now — it is not retrievable aft
 /// What a token mint answers: the stored row, the ONE-TIME raw token, and
 /// whether a NEW row was created -- `false` when the name already existed,
 /// in which case the token was rotated and the role re-applied instead.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MintedUser {
     pub entry: UserEntry,
     pub raw_token: String,
     pub created: bool,
+}
+
+impl std::fmt::Debug for MintedUser {
+    /// The raw token is a LIVE credential: Debug prints it redacted so no
+    /// `{:?}` (a log line, a panic message) can ever carry it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MintedUser")
+            .field("entry", &self.entry)
+            .field("raw_token", &"<redacted>")
+            .field("created", &self.created)
+            .finish()
+    }
 }
 
 /// The PUBLIC projection of a user row: what the API answers, and what the
@@ -153,6 +165,12 @@ pub fn hash_token(raw: &str) -> String {
     hex::encode(digest)
 }
 
+/// The bootstrap identity's name is RESERVED: it is never a registry row
+/// (the bootstrap token is the deployment's own credential, not a minted
+/// user). Both lanes refuse it from this one place, so a minted token can
+/// never shadow the bootstrap identity under the same name.
+pub const RESERVED_USER_NAME: &str = "bootstrap";
+
 pub fn validate_name(name: &str) -> Result<()> {
     let mut chars = name.chars();
     let first_ok = chars
@@ -165,6 +183,9 @@ pub fn validate_name(name: &str) -> Result<()> {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
     {
         anyhow::bail!("user name must match ^[a-z0-9][a-z0-9-]{{0,63}}$");
+    }
+    if name == RESERVED_USER_NAME {
+        anyhow::bail!("'{RESERVED_USER_NAME}' is the bootstrap identity, not a user row");
     }
     Ok(())
 }

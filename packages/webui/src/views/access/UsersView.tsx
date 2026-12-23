@@ -78,6 +78,11 @@ export default defineComponent({
     // The page is admin-only by the server; the controls follow the same
     // verdict so a non-admin who lands here by URL sees nothing to press.
     const canManage = computed(() => session.identity?.role === "admin");
+    // The signed-in admin's own row: rotating or deleting it ends THIS
+    // console's session (the HTTP POST fallback re-auths per request), so
+    // the dialog says so and a self-rotation holds the token reveal before
+    // the list reload that would 401 us out.
+    const selfName = computed(() => session.identity?.name ?? null);
 
     const forbidden = useForbiddenPause();
     const users = useAsyncData(forbidden.wrap(() => gateway.listUsers()), {
@@ -170,11 +175,17 @@ export default defineComponent({
     const copied = ref(false);
     let copyTimer: number | undefined;
 
+    let reloadAfterReveal = false;
+
     function closeReveal(): void {
       // The token leaves memory with the dialog: nothing keeps it, the
       // list has only the public row, and no store ever saw it.
       minted.value = null;
       copied.value = false;
+      if (reloadAfterReveal) {
+        reloadAfterReveal = false;
+        void users.reload();
+      }
     }
 
     async function copyToken(): Promise<void> {
@@ -218,7 +229,14 @@ export default defineComponent({
         token: result.token,
         created: result.created,
       };
-      void users.reload();
+      if (rotating.value !== null && rotating.value.name === selfName.value) {
+        // Own token just rotated: the list reload would sign this console
+        // out before the new token could be copied. Hold it until the
+        // reveal closes (the reveal holds the only copy of the new token).
+        reloadAfterReveal = true;
+      } else {
+        void users.reload();
+      }
     }
 
     usePageCreateAction({
@@ -258,6 +276,9 @@ export default defineComponent({
               >
                 {isRotation ? (
                   <HkAlert variant="warning" message={t("users.rotate.warning", { name: draftName.value })} />
+                ) : null}
+                {rotating.value !== null && rotating.value.name === selfName.value ? (
+                  <HkAlert variant="error" message={t("users.rotate.self")} />
                 ) : null}
                 <HkInput
                   modelValue={draftName.value}
@@ -406,6 +427,9 @@ export default defineComponent({
               <div class="noa-stack">
                 {deleteError.value ? <HkAlert variant="error" message={deleteError.value.message || t("error.description")} /> : null}
                 <p>{t("users.delete.confirm", { name: target?.name ?? "" })}</p>
+                {target && target.name === selfName.value ? (
+                  <HkAlert variant="error" message={t("users.delete.self")} />
+                ) : null}
               </div>
             ),
             footer: () => (

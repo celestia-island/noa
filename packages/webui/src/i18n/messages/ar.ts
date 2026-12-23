@@ -357,6 +357,8 @@ const messages: Record<string, string> = {
   "noa::users.field.role": "الدور",
   "noa::users.rotate": "تدوير الرمز",
   "noa::users.rotate.hint": "يصدر رمزًا جديدًا ويطبّق الدور المختار في مربع الحوار، لذا التدوير هو أيضًا طريقة تغيير الدور.",
+
+  "noa::users.rotate.self": "هذا **حسابك أنت**: تدوير رمزه سيسجّل خروجك من هذه اللوحة — انسخ الرمز الجديد قبل الإغلاق.",
   "noa::users.rotate.title": "تدوير الرمز",
   "noa::users.rotate.warning": "سيصدر هذا رمزًا جديدًا لـ «{name}». يتوقف الرمز القديم عن العمل فورًا، ويُطبَّق الدور المختار هنا على الحساب.",
   "noa::users.rotate.submit": "تدوير الرمز",
@@ -367,6 +369,8 @@ const messages: Record<string, string> = {
   "noa::users.delete": "حذف",
   "noa::users.delete.title": "حذف المستخدم",
   "noa::users.delete.confirm": "هل تريد حذف المستخدم «{name}»؟ سيتوقف رمزه عن العمل فورًا، وسيُزال من كل طلبات الدمج التي تذكره — المكلَّف والمراجعون والأحكام والتعليقات. لا يمكن التراجع عن هذا.",
+
+  "noa::users.delete.self": "هذا **حسابك أنت**: حذفه سيسجّل خروجك من هذه اللوحة فورًا.",
   "noa::users.delete.deleting": "جارٍ الحذف…",
   "noa::users.delete.cleared": "تم حذف «{name}». أُزيل من {assignee} مدخل مكلَّف و{reviewers} مدخل مراجع، وحُذفت {verdicts} أحكام و{comments} تعليقًا.",
 

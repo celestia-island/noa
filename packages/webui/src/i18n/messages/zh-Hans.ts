@@ -357,6 +357,8 @@ const messages: Record<string, string> = {
   "noa::users.field.role": "角色",
   "noa::users.rotate": "轮换令牌",
   "noa::users.rotate.hint": "签发新令牌，并应用对话框中选择的角色——轮换同时也是修改角色的方式。",
+
+  "noa::users.rotate.self": "这是**你自己的账号**：轮换它的 token 会立刻把本控制台登出——关闭前先复制新 token。",
   "noa::users.rotate.title": "轮换令牌",
   "noa::users.rotate.warning": "这会为“{name}”签发新令牌。旧令牌立即失效，此处选择的角色将应用到该账户。",
   "noa::users.rotate.submit": "轮换令牌",
@@ -367,6 +369,8 @@ const messages: Record<string, string> = {
   "noa::users.delete": "删除",
   "noa::users.delete.title": "删除用户",
   "noa::users.delete.confirm": "删除用户“{name}”？其令牌立即失效，并会从所有提到 TA 的合并请求中清除——经办人、评审者、评审裁决与评论。此操作无法撤销。",
+
+  "noa::users.delete.self": "这是**你自己的账号**：删除它会立刻把本控制台登出。",
   "noa::users.delete.deleting": "正在删除…",
   "noa::users.delete.cleared": "已删除“{name}”：从 {assignee} 条经办人记录和 {reviewers} 条评审者记录中清除，并删除了 {verdicts} 条评审裁决和 {comments} 条评论。",
 
