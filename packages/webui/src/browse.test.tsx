@@ -1466,7 +1466,8 @@ describe("snapshot export card", () => {
   });
 
   it("drops an export answer or refusal that lands after the snapshot id changed", async () => {
-    for (const late of [EXPORTED, statusRefusal(404, "no mirrored repo 'pilot'")] as const) {
+    // `statusRefusal(...)` is a factory: call it so the refusal really throws.
+    for (const late of [EXPORTED, statusRefusal(404, "no mirrored repo 'pilot'")("snapshots.export")] as const) {
       const A = { ...SNAPSHOT, id: "noa_a", workspace: "mirror.pilot.branch-a" };
       const B = { ...SNAPSHOT, id: "noa_b", workspace: "mirror.other.branch-b" };
       let release!: () => void;

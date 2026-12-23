@@ -317,7 +317,9 @@
 //! (`<scratch_dir>/<repo>.git`) and is NOT checked against the repository
 //! catalog -- the REST route only checks that the scratch directory exists,
 //! and a name whose scratch exists without a catalog row still exports
-//! (empty or path-separating names are INVALID_PARAMS). `id` is the snapshot
+//! (the shared `validate_export_repo` rule: trimmed, one path segment, no
+//! empty / `/` / `\` / NUL / `:` / `.` / `..` -- INVALID_PARAMS here, 400 on
+//! the REST twin). `id` is the snapshot
 //! id. The answer is `{ commit, ref }` -- the serialized git commit sha and
 //! `refs/heads/noa/<workspace>` (the workspace comes from the snapshot record
 //! itself). A missing scratch is the typed 404 `no mirrored repo '<repo>'`; a
@@ -1896,9 +1898,11 @@ pub struct SnapshotGetParams {
 )]
 pub struct SnapshotExportParams {
     /// Mirror job name whose scratch clone receives the commit
-    /// (`<scratch_dir>/<repo>.git`); trimmed, must be a non-empty single
-    /// path segment (a `/` or `\` would escape the scratch dir and is
-    /// refused).
+    /// (`<scratch_dir>/<repo>.git`); trimmed and validated by the shared
+    /// `validate_export_repo` rule: one path segment (no `/`, `\`, NUL or
+    /// `:`), not `.`/`..`, non-empty -- anything else is INVALID_PARAMS
+    /// before any filesystem lookup (the REST twin's `{name}` is
+    /// percent-decoded, so `..%2Fpilot` lands here too and answers 400).
     pub repo: String,
     /// Snapshot id to serialize; an unknown id is the typed 404.
     pub id: String,
@@ -6793,8 +6797,10 @@ mod tests {
     /// `refs/heads/noa/<workspace>`, answering `{ commit, ref }` (40-hex
     /// commit; the scratch's ref resolves to it and the file round-trips).
     /// Unknown repo and unknown snapshot are the typed 404s carrying the
-    /// REST route's own messages and `http_status`; a blank or
-    /// path-separating repo is INVALID_PARAMS.
+    /// REST route's own messages and `http_status`; a repo the shared
+    /// `validate_export_repo` refuses (blank, separator, NUL, `:`, `.`, `..`)
+    /// is INVALID_PARAMS before any lookup; a git/storage failure is
+    /// INTERNAL_ERROR carrying the REST 500's message with `http_status 500`.
     #[tokio::test]
     async fn snapshots_export_writes_the_scratch_as_a_git_commit_and_maps_refusals() {
         let (_tmp, app, reader, operator, state) = fixture_with_operator().await;
