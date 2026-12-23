@@ -1,6 +1,7 @@
 // The issue tracker's own anatomy (slice 4e): the create form, the dialog
-// footer, the labels line + checklist and the discussion composer/comment
-// list. Tokens only: the shared page rhythm (.noa-page, .noa-stack,
+// footer, the labels line + checklist, the discussion composer/comment list
+// and the detail page's inline title / description edit (slice 7c). Tokens
+// only: the shared page rhythm (.noa-page, .noa-stack,
 // .noa-split, .noa-prose, .noa-facts / .noa-fact, .noa-muted, .noa-link,
 // .noa-mono) lives in src/styles/app.scss and is deliberately not copied.
 
@@ -11,6 +12,20 @@
 }
 
 .noa-issue-dialog-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-8, 0.5rem);
+}
+
+// The inline edit form that replaces the body while it is open (the labels
+// line under it keeps the card's own rhythm).
+.noa-issue-edit {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12, 0.75rem);
+}
+
+.noa-issue-edit-actions {
   display: flex;
   justify-content: flex-end;
   gap: var(--space-8, 0.5rem);

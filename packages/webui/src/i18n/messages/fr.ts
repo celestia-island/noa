@@ -616,6 +616,14 @@ const messages: Record<string, string> = {
   "noa::issues.composer.placeholder": "Écrire un commentaire…",
   "noa::issues.composer.submit": "Commenter",
   "noa::issues.composer.posting": "Envoi…",
+
+  // The detail page's inline title / description edit (slice 7c).
+  "noa::issues.detail.edit": "Modifier le ticket",
+  "noa::issues.edit.field.title": "Titre",
+  "noa::issues.edit.field.body": "Description",
+  "noa::issues.edit.save": "Enregistrer",
+  "noa::issues.edit.saving": "Enregistrement…",
+  "noa::issues.edit.unchanged": "Modifiez le titre ou la description pour enregistrer.",
 };
 
 export default messages;
