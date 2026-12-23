@@ -10,7 +10,7 @@ use crate::{
     error::{is_snapshot_not_found, Result},
     forge::PrMetadata,
     merge::{extract_conflicts, merge_trees_recursive, ConflictResolution},
-    object::{ObjectStore, TreeId},
+    object::{BufferedObjectStore, ObjectStore, RedbObjectStore, TreeId},
     server::{
         policy::{merged_unreadable_reason, unreadable_reason, PolicyRead, POLICY_PATH},
         pr_people,
@@ -22,6 +22,7 @@ use crate::{
         content_addressed_snapshot_id_with_ts, find_merge_base, RedbSnapshotStore, Snapshot,
         SnapshotId, SnapshotStore,
     },
+    workspace::Workspace,
 };
 
 use super::handlers::AppState;
@@ -75,6 +76,25 @@ pub struct ConflictResponse {
     pub conflicts: Vec<String>,
 }
 
+/// One line of the merge preview `prs.mergeStatus` reports: a stable check
+/// id, whether it passed, and the server's one-line explanation.
+///
+/// The ids are stable wire names the console maps onto its own localized
+/// labels: `state_open`, `workspaces`, `snapshots`, `policy_readable`,
+/// `verify_claim`, `approvals`, `conflicts` and `policy_preserved`. Only
+/// the checks that apply to the request are present, in evaluation order.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/merge_check.ts")]
+pub struct MergeCheck {
+    /// Stable check id.
+    pub id: String,
+    /// Whether the check passed.
+    pub ok: bool,
+    /// The server's explanation (the merge gate's own wording where it has
+    /// one, `no gate` when a policy gate is off).
+    pub detail: String,
+}
+
 type ApiResult<T> = Result<Json<T>, (StatusCode, Json<serde_json::Value>)>;
 
 /// The policy governing a merge: the repo-carried `.noa/policy.toml` read
@@ -83,8 +103,9 @@ type ApiResult<T> = Result<Json<T>, (StatusCode, Json<serde_json::Value>)>;
 /// that snapshot (the merge reuses it as its "ours" side).
 ///
 /// ONE source for the verify-claim gate, the review gate (both in
-/// [`merge_pr`]) and the console's `prs.review.summary`, so the approval
-/// count the console explains is the count the gate enforces. The read is
+/// [`evaluate_merge`], the gate `merge_pr` and `prs.mergeStatus` share) and
+/// the console's `prs.review.summary`, so the approval count the console
+/// explains is the count the gate enforces. The read is
 /// strict: a file that does not parse comes back as [`PolicyRead::Malformed`]
 /// for the caller to fail CLOSED on, never defaulted to "no gate".
 pub async fn load_base_policy(
@@ -414,127 +435,360 @@ pub async fn close_pr(
     Ok(Json(updated))
 }
 
-pub async fn merge_pr(
-    State(state): State<AppState>,
-    Path(number): Path<u64>,
-    Json(body): Json<MergePrBody>,
-) -> ApiResult<PrRecord> {
-    let store = pr_store(&state);
-    let record = store
-        .get(number)
-        .await
-        .map_err(err_json)?
-        .ok_or_else(|| not_found(format!("PR not found: #{number}")))?;
+/// The stable check ids prs.mergeStatus reports.
+const CHECK_STATE_OPEN: &str = "state_open";
+const CHECK_WORKSPACES: &str = "workspaces";
+const CHECK_SNAPSHOTS: &str = "snapshots";
+const CHECK_POLICY_READABLE: &str = "policy_readable";
+const CHECK_VERIFY_CLAIM: &str = "verify_claim";
+const CHECK_APPROVALS: &str = "approvals";
+const CHECK_CONFLICTS: &str = "conflicts";
+const CHECK_POLICY_PRESERVED: &str = "policy_preserved";
 
-    if record.state != "open" {
-        return Err(bad_request(format!(
-            "PR #{number} is not open (state: {})",
-            record.state
-        )));
+/// The merge preview a single evaluation produces: the checks in evaluation
+/// order, the conflicted paths, and the human-readable reasons the merge is
+/// blocked. The blocking list carries the review gate's own reasons verbatim
+/// when that gate blocks (the same array merge_pr's 422 carries); every other
+/// failed check contributes its detail.
+#[derive(Debug, Default)]
+pub(crate) struct MergeReport {
+    pub(crate) checks: Vec<MergeCheck>,
+    pub(crate) conflicts: Vec<String>,
+    pub(crate) blocking: Vec<String>,
+}
+
+impl MergeReport {
+    fn pass(&mut self, id: &str, detail: impl Into<String>) {
+        self.checks.push(MergeCheck {
+            id: id.to_string(),
+            ok: true,
+            detail: detail.into(),
+        });
     }
 
-    let mgr = state.workspace_manager().map_err(err_json)?;
-    let base_ws = mgr
-        .get(&record.base)
-        .await
-        .map_err(err_json)?
-        .ok_or_else(|| not_found(format!("base workspace not found: {}", record.base)))?;
+    fn fail(&mut self, id: &str, detail: impl Into<String>) {
+        let detail = detail.into();
+        self.blocking.push(detail.clone());
+        self.checks.push(MergeCheck {
+            id: id.to_string(),
+            ok: false,
+            detail,
+        });
+    }
 
-    let head_ws = mgr
-        .get(&record.head)
-        .await
-        .map_err(err_json)?
-        .ok_or_else(|| not_found(format!("head workspace not found: {}", record.head)))?;
+    fn fail_with_blocking(&mut self, id: &str, detail: impl Into<String>, blocking: Vec<String>) {
+        self.blocking.extend(blocking);
+        self.checks.push(MergeCheck {
+            id: id.to_string(),
+            ok: false,
+            detail: detail.into(),
+        });
+    }
+}
 
-    let snap_store: RedbSnapshotStore = state.snapshot_store().map_err(err_json)?;
-    let object_store = state.object_store().map_err(err_json)?;
+/// Why the merge gate refused: the same status / message pairs merge_pr
+/// answers over HTTP, plus the report prs.mergeStatus shows instead of a
+/// refusal.
+#[derive(Debug)]
+pub(crate) enum MergeError {
+    NotFound {
+        message: String,
+        report: Box<MergeReport>,
+    },
+    BadRequest {
+        message: String,
+        report: Box<MergeReport>,
+    },
+    Unprocessable {
+        message: String,
+        blocking: Vec<String>,
+        report: Box<MergeReport>,
+    },
+    Conflict {
+        message: String,
+        files: Vec<String>,
+        report: Box<MergeReport>,
+    },
+    /// A store / policy-read fault: never a check verdict, always an internal
+    /// error on both lanes.
+    Internal(anyhow::Error),
+}
+
+/// The refusal chosen when more than one check failed, before it is paired
+/// with the report.
+enum MergeRefusal {
+    NotFound(String),
+    Unprocessable {
+        message: String,
+        blocking: Vec<String>,
+    },
+    Conflict {
+        message: String,
+        files: Vec<String>,
+    },
+}
+
+fn refused(refusal: MergeRefusal, report: MergeReport) -> MergeError {
+    let report = Box::new(report);
+    match refusal {
+        MergeRefusal::NotFound(message) => MergeError::NotFound { message, report },
+        MergeRefusal::Unprocessable { message, blocking } => MergeError::Unprocessable {
+            message,
+            blocking,
+            report,
+        },
+        MergeRefusal::Conflict { message, files } => MergeError::Conflict {
+            message,
+            files,
+            report,
+        },
+    }
+}
+
+impl MergeError {
+    /// Map the refusal onto the REST response merge_pr has always answered.
+    fn into_http(self) -> (StatusCode, Json<serde_json::Value>) {
+        match self {
+            MergeError::NotFound { message, .. } => not_found(message),
+            MergeError::BadRequest { message, .. } => bad_request(message),
+            MergeError::Unprocessable {
+                message, blocking, ..
+            } => {
+                let mut body = serde_json::Map::new();
+                body.insert("error".to_string(), serde_json::Value::String(message));
+                if !blocking.is_empty() {
+                    body.insert("blocking".to_string(), serde_json::json!(blocking));
+                }
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::Value::Object(body)),
+                )
+            }
+            MergeError::Conflict { message, files, .. } => (
+                StatusCode::CONFLICT,
+                Json(
+                    serde_json::to_value(ConflictResponse {
+                        error: message,
+                        conflicts: files,
+                    })
+                    .unwrap(),
+                ),
+            ),
+            MergeError::Internal(error) => err_json(error),
+        }
+    }
+
+    /// The preview a refused merge leaves behind. An internal fault is not a
+    /// check verdict: it stays an error so prs.mergeStatus surfaces it the
+    /// same way merge_pr does.
+    pub(crate) fn into_report(self) -> Result<MergeReport, anyhow::Error> {
+        match self {
+            MergeError::NotFound { report, .. }
+            | MergeError::BadRequest { report, .. }
+            | MergeError::Unprocessable { report, .. }
+            | MergeError::Conflict { report, .. } => Ok(*report),
+            MergeError::Internal(error) => Err(error),
+        }
+    }
+}
+
+/// What the merge gate produced: the preview report (every check passing),
+/// the workspaces the gates read (the write phase advances the base one),
+/// and the merged tree ready to pin.
+pub(crate) struct MergeEvaluation {
+    pub(crate) report: MergeReport,
+    pub(crate) base_workspace: Workspace,
+    pub(crate) head_workspace: Workspace,
+    pub(crate) merged_tree_id: TreeId,
+    /// Every object the evaluation wrote, buffered in memory: the preview
+    /// drops it, merge_pr flushes it only after every gate passed.
+    pub(crate) objects: BufferedObjectStore<RedbObjectStore>,
+}
+
+/// Evaluate every gate merge_pr enforces without performing the merge's
+/// writes. One definition shared by the REST merge and prs.mergeStatus, so
+/// the preview cannot drift from the gate.
+///
+/// Checks are gathered in the order merge_pr checks them, and the refusal the
+/// Err carries is the FIRST one in that same order (an unmet approval outranks
+/// a conflict, a malformed base policy outranks both). Checks that cannot be
+/// evaluated without an earlier passing check are omitted (a malformed base
+/// policy stops before the gates; a conflict stops before the landed-policy
+/// check), while independent gates (verify claim and approvals) both report.
+pub(crate) async fn evaluate_merge(
+    state: &AppState,
+    record: &PrRecord,
+) -> Result<MergeEvaluation, MergeError> {
+    let mut report = MergeReport::default();
+
+    if record.state != "open" {
+        let message = format!(
+            "PR #{} is not open (state: {})",
+            record.number, record.state
+        );
+        report.fail(CHECK_STATE_OPEN, message.clone());
+        return Err(MergeError::BadRequest {
+            message,
+            report: Box::new(report),
+        });
+    }
+    report.pass(CHECK_STATE_OPEN, "open");
+
+    let mgr = state.workspace_manager().map_err(MergeError::Internal)?;
+    let base_ws = match mgr.get(&record.base).await.map_err(MergeError::Internal)? {
+        Some(workspace) => workspace,
+        None => {
+            let message = format!("base workspace not found: {}", record.base);
+            report.fail(CHECK_WORKSPACES, message.clone());
+            return Err(MergeError::NotFound {
+                message,
+                report: Box::new(report),
+            });
+        }
+    };
+    let head_ws = match mgr.get(&record.head).await.map_err(MergeError::Internal)? {
+        Some(workspace) => workspace,
+        None => {
+            let message = format!("head workspace not found: {}", record.head);
+            report.fail(CHECK_WORKSPACES, message.clone());
+            return Err(MergeError::NotFound {
+                message,
+                report: Box::new(report),
+            });
+        }
+    };
+    report.pass(CHECK_WORKSPACES, "base and head workspaces found");
+
+    let snap_store: RedbSnapshotStore = state.snapshot_store().map_err(MergeError::Internal)?;
+    // Everything this preview computes (merged subtrees, blobs, the merged
+    // tree itself) lands in a write buffer, never in the object tables: a
+    // Read RPC must not persist, and a BLOCKED merge must leave no trace.
+    // merge_pr flushes the buffer after every gate passed.
+    let object_store =
+        BufferedObjectStore::new(state.object_store().map_err(MergeError::Internal)?);
+
+    let head_snap = match snap_store.get(&head_ws.head).await {
+        Ok(snapshot) => snapshot,
+        Err(error) if is_snapshot_not_found(&error) => {
+            let message = format!("head snapshot not found: {}", head_ws.head);
+            report.fail(CHECK_SNAPSHOTS, message.clone());
+            return Err(MergeError::NotFound {
+                message,
+                report: Box::new(report),
+            });
+        }
+        Err(error) => return Err(MergeError::Internal(error)),
+    };
+
+    // The merge policy is read from the BASE workspace head's snapshot tree --
+    // the trunk the merge lands on, never the PR's own head that could switch
+    // the gate off. A malformed file fails closed; a snapshot either side
+    // cannot produce is the typed 404 like its siblings.
+    let (ours_snap, policy_read) = match load_base_policy(state, &base_ws.head).await {
+        Ok(pair) => pair,
+        Err(error) if is_snapshot_not_found(&error) => {
+            let message = format!("base head snapshot not found: {}", base_ws.head);
+            report.fail(CHECK_SNAPSHOTS, message.clone());
+            return Err(MergeError::NotFound {
+                message,
+                report: Box::new(report),
+            });
+        }
+        Err(error) => return Err(MergeError::Internal(error)),
+    };
 
     // The merge base is the DAG common ancestor of the two current heads, not
     // the snapshot pinned when the PR was created (stale once either head
     // advances). Fall back to the pinned snapshot only when the heads share
     // no DAG ancestor, preserving the previous behavior for such histories.
-    //
-    // Slice 7 — the merge-time verify gate (the strong form of "declare
-    // on merge"): when the repo-carried policy demands it, a verification
-    // claim (a kind="verify" run on the PR head's tree identity) must
-    // exist server-side before the merge proceeds. Slice 3c adds the review
-    // gate beside it. Both read ONE policy: the repo-carried
-    // `.noa/policy.toml` resolved from the BASE workspace head's snapshot
-    // tree -- the trunk the merge lands on. Reading the PR's own head would
-    // hand the gate to the author it gates (a `required_approvals = 0` on
-    // the branch switches it off, and the squash then persists the weakened
-    // policy onto the base). The same source `prs.review.summary` reads, so
-    // the gate the console states is the gate the merge enforces. A policy
-    // that does not PARSE fails CLOSED (422) instead of reading as no gate.
-    // A snapshot either side cannot produce is a typed 404 like its siblings.
-    let head_snap = match snap_store.get(&head_ws.head).await {
-        Ok(s) => s,
-        Err(e) if is_snapshot_not_found(&e) => {
-            return Err(not_found(format!(
-                "head snapshot not found: {}",
-                head_ws.head
-            )))
-        }
-        Err(e) => return Err(err_json(e)),
+    let merge_base_id = find_merge_base(&snap_store, &base_ws.head, &head_ws.head)
+        .await
+        .map_err(MergeError::Internal)?;
+    let base_snap = match merge_base_id {
+        Some(id) => Some(snap_store.get(&id).await.map_err(MergeError::Internal)?),
+        None => match snap_store
+            .get(&SnapshotId(record.base_snapshot.clone()))
+            .await
+        {
+            Ok(snapshot) => Some(snapshot),
+            Err(error) if is_snapshot_not_found(&error) => None,
+            Err(error) => return Err(MergeError::Internal(error)),
+        },
     };
-    let (ours_snap, policy) = load_base_policy(&state, &base_ws.head).await.map_err(|e| {
-        if is_snapshot_not_found(&e) {
-            not_found(format!("base head snapshot not found: {}", base_ws.head))
-        } else {
-            err_json(e)
+    let base_snapshot_refusal = if base_snap.is_some() {
+        report.pass(CHECK_SNAPSHOTS, "head, base and merge-base snapshots found");
+        None
+    } else {
+        let message = format!("base snapshot not found: {}", record.base_snapshot);
+        report.fail(CHECK_SNAPSHOTS, message.clone());
+        Some(MergeRefusal::NotFound(message))
+    };
+
+    let policy = match policy_read {
+        PolicyRead::Parsed(policy) => {
+            report.pass(CHECK_POLICY_READABLE, "policy readable");
+            policy
         }
-    })?;
-    let policy = match policy {
-        PolicyRead::Parsed(policy) => policy,
         PolicyRead::Malformed(message) => {
-            return Err((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(serde_json::json!({
-                    "error": format!("merge blocked: {}", unreadable_reason(&message))
-                })),
+            let detail = unreadable_reason(&message);
+            report.fail(CHECK_POLICY_READABLE, detail.clone());
+            // A malformed base policy refuses before any gate or the merge
+            // base lookup in merge_pr; report the checks gathered so far.
+            return Err(refused(
+                MergeRefusal::Unprocessable {
+                    message: format!("merge blocked: {detail}"),
+                    blocking: Vec::new(),
+                },
+                report,
             ));
         }
     };
+
+    let mut primary: Option<MergeRefusal> = None;
+
+    // Slice 7 -- the merge-time verify gate: when the repo-carried policy
+    // demands it, a verification claim (a kind="verify" run on the PR head's
+    // tree identity) must exist server-side. Slice 3c -- the review gate
+    // beside it: required_approvals OTHER identities must carry approved as
+    // their LATEST verdict ON THE HEAD THE MERGE IS ABOUT, and no
+    // changes_requested may stand. The PR CREATOR's own verdicts never count
+    // either way -- the identity that created the record (created_by), so a
+    // fixed console author or a spoofed one cannot turn the exclusion into a
+    // free self-approval. 0 -- the default -- is no gate.
     if let Some(rules) = policy.merge.as_ref() {
         if rules.require_verify_claim {
             let runs = state
                 .run_registry
                 .list(&record.repo, 1000, 0)
                 .await
-                .map_err(err_json)?;
+                .map_err(MergeError::Internal)?;
             let claimed = runs
                 .iter()
-                .any(|r| r.kind == "verify" && r.head_sha == head_snap.tree_hash);
-            if !claimed {
-                return Err((
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(serde_json::json!({
-                        "error": format!(
-                            "merge blocked: no verification claim for PR #{} (a kind=verify run on head {} is required by .noa/policy.toml)",
-                            number, head_snap.tree_hash
-                        )
-                    })),
-                ));
+                .any(|run| run.kind == "verify" && run.head_sha == head_snap.tree_hash);
+            if claimed {
+                report.pass(CHECK_VERIFY_CLAIM, "verification claim present");
+            } else {
+                let detail = format!(
+                    "no verification claim for PR #{} (a kind=verify run on head {} is required by .noa/policy.toml)",
+                    record.number, head_snap.tree_hash
+                );
+                report.fail(CHECK_VERIFY_CLAIM, detail.clone());
+                if primary.is_none() {
+                    primary = Some(MergeRefusal::Unprocessable {
+                        message: format!("merge blocked: {detail}"),
+                        blocking: Vec::new(),
+                    });
+                }
             }
+        } else {
+            report.pass(CHECK_VERIFY_CLAIM, "no gate");
         }
-        // Slice 3c — the review gate: `required_approvals` OTHER identities
-        // must carry `approved` as their LATEST verdict ON THE HEAD THE MERGE
-        // IS ABOUT, and no `changes_requested` may stand (a change request is
-        // a veto on any head until its requester re-reviews). The head tree
-        // hash is read HERE, from the head workspace tip the merge is about:
-        // an approval stamped for an earlier head is stale and does not
-        // carry over a push. The PR CREATOR's own verdicts never count
-        // either way — the identity that created the record (`created_by`),
-        // not the display `author` the client sent, so a fixed console author
-        // or a spoofed one cannot turn the exclusion into a free
-        // self-approval. `0` — the default — is no gate, so a policy file
-        // that predates the key parses and behaves unchanged.
         if rules.required_approvals > 0 {
             let reviews = state
                 .review_store
-                .list_reviews(number)
+                .list_reviews(record.number)
                 .await
-                .map_err(err_json)?;
+                .map_err(MergeError::Internal)?;
             let gate = ReviewGate::evaluate(
                 &reviews,
                 record.gate_author(),
@@ -542,61 +796,77 @@ pub async fn merge_pr(
                 rules.required_approvals,
                 record.created_by.is_some(),
             );
-            if !gate.can_merge() {
-                return Err((
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(serde_json::json!({
-                        "error": format!(
+            if gate.can_merge() {
+                report.pass(
+                    CHECK_APPROVALS,
+                    format!(
+                        "{} of {} approvals, {} change request{}",
+                        gate.counts.approvals,
+                        rules.required_approvals,
+                        gate.counts.changes_requested,
+                        if gate.counts.changes_requested == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    ),
+                );
+            } else {
+                let detail = gate.blocking.join("; ");
+                report.fail_with_blocking(CHECK_APPROVALS, detail, gate.blocking.clone());
+                if primary.is_none() {
+                    primary = Some(MergeRefusal::Unprocessable {
+                        message: format!(
                             "merge blocked: {} ({} of {} approvals, {} change request{})",
-                            gate.blocking.first().map(String::as_str).unwrap_or("review gate"),
+                            gate.blocking
+                                .first()
+                                .map(String::as_str)
+                                .unwrap_or("review gate"),
                             gate.counts.approvals,
                             rules.required_approvals,
                             gate.counts.changes_requested,
-                            if gate.counts.changes_requested == 1 { "" } else { "s" }
+                            if gate.counts.changes_requested == 1 {
+                                ""
+                            } else {
+                                "s"
+                            }
                         ),
-                        "blocking": gate.blocking,
-                    })),
-                ));
+                        blocking: gate.blocking,
+                    });
+                }
             }
+        } else {
+            report.pass(CHECK_APPROVALS, "no gate");
         }
+    } else {
+        report.pass(CHECK_VERIFY_CLAIM, "no gate");
+        report.pass(CHECK_APPROVALS, "no gate");
     }
 
-    let merge_base_id = find_merge_base(&snap_store, &base_ws.head, &head_ws.head)
-        .await
-        .map_err(err_json)?;
-    let base_snap = match merge_base_id {
-        Some(id) => snap_store.get(&id).await.map_err(err_json)?,
-        None => match snap_store
-            .get(&SnapshotId(record.base_snapshot.clone()))
-            .await
-        {
-            Ok(s) => s,
-            Err(e) if is_snapshot_not_found(&e) => {
-                return Err(not_found(format!(
-                    "base snapshot not found: {}",
-                    record.base_snapshot
-                )))
-            }
-            Err(e) => return Err(err_json(e)),
-        },
+    let Some(base_snap) = base_snap else {
+        return Err(refused(
+            primary.or(base_snapshot_refusal).unwrap_or_else(|| {
+                MergeRefusal::NotFound(format!("base snapshot not found: {}", record.base_snapshot))
+            }),
+            report,
+        ));
     };
-    // Both heads were loaded (and their absence answered 404) by the gates
-    // above: `ours_snap` is the base head the policy came from, `head_snap`
-    // the PR head the verify claim names.
-    let theirs_snap = head_snap;
 
+    // Both heads were loaded by the checks above: ours_snap is the base head
+    // the policy came from, head_snap the PR head the gates named.
+    let theirs_snap = head_snap;
     let base_tree = object_store
         .get_tree(&TreeId(base_snap.tree_hash.clone()))
         .await
-        .map_err(err_json)?;
+        .map_err(MergeError::Internal)?;
     let ours_tree = object_store
         .get_tree(&TreeId(ours_snap.tree_hash.clone()))
         .await
-        .map_err(err_json)?;
+        .map_err(MergeError::Internal)?;
     let theirs_tree = object_store
         .get_tree(&TreeId(theirs_snap.tree_hash.clone()))
         .await
-        .map_err(err_json)?;
+        .map_err(MergeError::Internal)?;
 
     let merged = merge_trees_recursive(
         base_tree,
@@ -606,45 +876,45 @@ pub async fn merge_pr(
         &ConflictResolution::Ours,
     )
     .await
-    .map_err(err_json)?;
+    .map_err(MergeError::Internal)?;
 
     if merged.has_conflicts() {
         let conflicts: Vec<String> = extract_conflicts(&merged.output)
             .into_iter()
-            .map(|c| c.path)
+            .map(|conflict| conflict.path)
             .collect();
-        return Err((
-            StatusCode::CONFLICT,
-            Json(
-                serde_json::to_value(ConflictResponse {
-                    error: format!("merge conflict in PR #{number}"),
-                    conflicts,
-                })
-                .unwrap(),
-            ),
-        ));
+        let message = format!("merge conflict in PR #{}", record.number);
+        report.conflicts = conflicts.clone();
+        report.fail(CHECK_CONFLICTS, message.clone());
+        let refusal = primary.take().unwrap_or(MergeRefusal::Conflict {
+            message,
+            files: conflicts,
+        });
+        return Err(refused(refusal, report));
     }
+    report.pass(CHECK_CONFLICTS, "no conflicts");
 
     let entries = merged.into_tree_entries(&ConflictResolution::Ours);
-    let merged_tree_id = object_store.put_tree(&entries).await.map_err(err_json)?;
+    let merged_tree_id = object_store
+        .put_tree(&entries)
+        .await
+        .map_err(MergeError::Internal)?;
 
-    // A merge must not LAND a weaker policy than the base it replaces. The
-    // merged tree becomes the trust root every later merge reads, so an
-    // approved PR that lowers `.noa/policy.toml` would switch the gate off
-    // for good. Re-read the policy from the tree actually about to be pinned
-    // and compare every guard: an unreadable merged policy, or any guard
-    // going on -> off, is 422. A base with no `[merge]` table grants nothing
-    // to weaken, so a PR may add one freely.
+    // A merge must not LAND a weaker policy than the base it replaces. Re-read
+    // the policy from the tree actually about to be pinned and compare every
+    // guard: an unreadable merged policy, or any guard going on -> off, is
+    // 422. A base with no [merge] table grants nothing to weaken, so a PR may
+    // add one freely.
     if let Some(base_rules) = policy.merge.as_ref() {
         let merged_policy =
             crate::server::policy::load_policy_from_noa_tree(&object_store, &merged_tree_id.0)
                 .await
-                .map_err(err_json)?;
-        // EVERY guard in `[merge]` is compared (`MergeRules::weakening_of`
+                .map_err(MergeError::Internal)?;
+        // EVERY guard in [merge] is compared (MergeRules::weakening_of
         // destructures the struct exhaustively, so a guard added later cannot
-        // be forgotten). A missing `[merge]` table and an all-default one are
-        // the same gate state, so deleting a vacuous section is not a
-        // weakening — only a guard going on -> off is.
+        // be forgotten). A missing [merge] table and an all-default one are the
+        // same gate state, so deleting a vacuous section is not a weakening --
+        // only a guard going on -> off is.
         let weakened_reason = match merged_policy {
             PolicyRead::Malformed(reason) => Some(merged_unreadable_reason(&reason)),
             PolicyRead::Parsed(merged) => {
@@ -657,15 +927,63 @@ pub async fn merge_pr(
                 }
             }
         };
-        if let Some(reason) = weakened_reason {
-            return Err((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(serde_json::json!({
-                    "error": format!("merge blocked: this merge would weaken {POLICY_PATH} ({reason})")
-                })),
-            ));
+        match weakened_reason {
+            Some(reason) => {
+                let detail = format!("this merge would weaken {POLICY_PATH} ({reason})");
+                report.fail(CHECK_POLICY_PRESERVED, detail.clone());
+                if primary.is_none() {
+                    primary = Some(MergeRefusal::Unprocessable {
+                        message: format!("merge blocked: {detail}"),
+                        blocking: Vec::new(),
+                    });
+                }
+            }
+            None => report.pass(CHECK_POLICY_PRESERVED, "no weakening"),
         }
     }
+
+    if let Some(refusal) = primary {
+        return Err(refused(refusal, report));
+    }
+
+    Ok(MergeEvaluation {
+        report,
+        base_workspace: base_ws,
+        head_workspace: head_ws,
+        merged_tree_id,
+        objects: object_store,
+    })
+}
+
+pub async fn merge_pr(
+    State(state): State<AppState>,
+    Path(number): Path<u64>,
+    Json(body): Json<MergePrBody>,
+) -> ApiResult<PrRecord> {
+    let store = pr_store(&state);
+    let record = store
+        .get(number)
+        .await
+        .map_err(err_json)?
+        .ok_or_else(|| not_found(format!("PR not found: #{number}")))?;
+
+    let evaluation = evaluate_merge(&state, &record)
+        .await
+        .map_err(MergeError::into_http)?;
+    let MergeEvaluation {
+        base_workspace: base_ws,
+        head_workspace: head_ws,
+        merged_tree_id,
+        objects,
+        ..
+    } = evaluation;
+
+    // Every gate passed: persist the buffered merged trees and blobs (the
+    // merged tree itself included) before the snapshot that points at them.
+    objects.flush().await.map_err(err_json)?;
+
+    let snap_store: RedbSnapshotStore = state.snapshot_store().map_err(err_json)?;
+    let mgr = state.workspace_manager().map_err(err_json)?;
 
     let parents = if body.squash {
         vec![base_ws.head.clone()]
@@ -1018,6 +1336,7 @@ mod tests {
             .await
             .unwrap();
         let conflict: ConflictResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(conflict.error, "merge conflict in PR #1");
         assert_eq!(conflict.conflicts, vec!["a.txt"]);
 
         // PR stays open
@@ -1453,6 +1772,10 @@ mod tests {
         assert_eq!(
             body["error"],
             "merge blocked: needs 1 more approval (0 of 1 approvals, 0 change requests)"
+        );
+        assert_eq!(
+            body["blocking"],
+            serde_json::json!(["needs 1 more approval"])
         );
         assert_pr_open(&app).await;
     }

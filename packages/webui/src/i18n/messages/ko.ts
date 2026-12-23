@@ -220,6 +220,21 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "{count}개의 승인이 이전 head에 대한 것입니다",
   "noa::mr.review.overviewChip": "리뷰: 승인 {approvals} / {required}",
 
+  // ── merge checks (slice 5b) ──
+  "noa::mr.mergeStatus.title": "병합 검사",
+  "noa::mr.mergeStatus.mergeable": "병합 가능",
+  "noa::mr.mergeStatus.blocked": "차단됨",
+  "noa::mr.mergeStatus.conflicts": "충돌 파일",
+  "noa::mr.mergeStatus.conflictHint": "병합하기 전에 {files}의 충돌을 해결하세요.",
+  "noa::mr.mergeStatus.check.state_open": "요청이 열려 있음",
+  "noa::mr.mergeStatus.check.workspaces": "워크스페이스",
+  "noa::mr.mergeStatus.check.snapshots": "스냅샷",
+  "noa::mr.mergeStatus.check.policy_readable": "정책 읽기 가능",
+  "noa::mr.mergeStatus.check.verify_claim": "검증 클레임",
+  "noa::mr.mergeStatus.check.approvals": "승인 수",
+  "noa::mr.mergeStatus.check.conflicts": "병합 충돌",
+  "noa::mr.mergeStatus.check.policy_preserved": "정책 유지됨",
+
   // ── labels (slice 4a) ──
   "noa::mr.labels.title": "라벨",
   "noa::mr.labels.edit": "편집",

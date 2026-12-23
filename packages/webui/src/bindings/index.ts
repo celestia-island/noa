@@ -60,6 +60,8 @@ export * from "./pr_comments_list_result";
 export * from "./pr_review_submit_params";
 export * from "./pr_reviews_list_result";
 export * from "./review_summary";
+export * from "./merge_check";
+export * from "./merge_status_result";
 export * from "./label_record";
 export * from "./labels_list_result";
 export * from "./label_create_params";

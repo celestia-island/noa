@@ -78,6 +78,7 @@ describe("rpc gateway adapter", () => {
     await rpc.listReviews(7);
     await rpc.submitReview(7, "changes_requested");
     await rpc.reviewSummary(7);
+    await rpc.getMergeStatus(7);
     await rpc.listRepoRefs({ repo: "demo" });
     await rpc.listRepoCommits({ repo: "demo" });
     await rpc.listRepoCommits({ repo: "demo", ref: "feature/x", limit: 5 });
@@ -134,6 +135,7 @@ describe("rpc gateway adapter", () => {
       { method: "prs.reviews.list", params: { number: 7 } },
       { method: "prs.review.submit", params: { number: 7, verdict: "changes_requested" } },
       { method: "prs.review.summary", params: { number: 7 } },
+      { method: "prs.mergeStatus", params: { number: 7 } },
       { method: "repos.refs.list", params: { repo: "demo" } },
       // The optional ref and limit are pruned when absent, like every other
       // optional filter.
@@ -209,6 +211,19 @@ describe("rpc gateway adapter", () => {
     await expect(rpc.listReviews(7)).resolves.toEqual([review]);
     await expect(rpc.submitReview(7, "approved")).resolves.toEqual(review);
     await expect(rpc.reviewSummary(7)).resolves.toEqual(summary);
+  });
+
+  it("passes the merge status preview through verbatim", async () => {
+    const status = {
+      mergeable: false,
+      checks: [{ id: "conflicts", ok: false, detail: "merge conflict in PR #7" }],
+      conflicts: ["src/a.ts"],
+      blocking: ["merge conflict in PR #7"],
+    };
+    hub.respond = canned({ "prs.mergeStatus": status });
+    const rpc = createRpcGateway("http://noa.test");
+    await expect(rpc.getMergeStatus(7)).resolves.toEqual(status);
+    expect(hub.calls("prs.mergeStatus").map((call) => call.params)).toEqual([{ number: 7 }]);
   });
 
   it("passes arrays and objects through verbatim, installations as a list", async () => {
