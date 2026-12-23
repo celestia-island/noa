@@ -374,6 +374,8 @@ const messages: Record<string, string> = {
   "noa::activity.title": "动态",
   "noa::activity.empty.title": "还没有动态",
   "noa::activity.empty.description": "合并请求、评审、评论、议题、标签、里程碑与账号变动都会出现在这里。",
+
+  "noa::activity.reload": "重新加载",
   "noa::activity.kind.merge_request.created": "合并请求已打开",
   "noa::activity.kind.merge_request.closed": "合并请求已关闭",
   "noa::activity.kind.merge_request.merged": "合并请求已合并",

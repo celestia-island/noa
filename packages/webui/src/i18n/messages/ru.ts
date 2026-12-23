@@ -374,6 +374,8 @@ const messages: Record<string, string> = {
   "noa::activity.title": "Активность",
   "noa::activity.empty.title": "Активности пока нет",
   "noa::activity.empty.description": "Запросы на слияние, ревью, комментарии, задачи, метки, этапы и изменения учётных записей на этом сервере появятся здесь.",
+
+  "noa::activity.reload": "Перезагрузить",
   "noa::activity.kind.merge_request.created": "Запрос на слияние открыт",
   "noa::activity.kind.merge_request.closed": "Запрос на слияние закрыт",
   "noa::activity.kind.merge_request.merged": "Запрос на слияние слит",

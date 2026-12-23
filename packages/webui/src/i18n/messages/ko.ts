@@ -374,6 +374,8 @@ const messages: Record<string, string> = {
   "noa::activity.title": "활동",
   "noa::activity.empty.title": "아직 활동이 없습니다",
   "noa::activity.empty.description": "병합 요청, 검토, 댓글, 이슈, 라벨, 마일스톤 및 계정 변경이 여기에 표시됩니다.",
+
+  "noa::activity.reload": "다시 불러오기",
   "noa::activity.kind.merge_request.created": "병합 요청 열림",
   "noa::activity.kind.merge_request.closed": "병합 요청 닫힘",
   "noa::activity.kind.merge_request.merged": "병합 요청 병합됨",

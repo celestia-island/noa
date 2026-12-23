@@ -374,6 +374,8 @@ const messages: Record<string, string> = {
   "noa::activity.title": "النشاط",
   "noa::activity.empty.title": "لا يوجد نشاط بعد",
   "noa::activity.empty.description": "ستظهر طلبات الدمج والمراجعات والتعليقات والمشكلات والتسميات والمعالم وتغييرات الحسابات على هذا الخادم هنا.",
+
+  "noa::activity.reload": "إعادة التحميل",
   "noa::activity.kind.merge_request.created": "تم فتح طلب دمج",
   "noa::activity.kind.merge_request.closed": "تم إغلاق طلب دمج",
   "noa::activity.kind.merge_request.merged": "تم دمج طلب دمج",

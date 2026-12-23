@@ -15,8 +15,10 @@
 //!
 //! # What is recorded, and how atomic it is
 //!
-//! Every RPC write that represents a user action appends exactly one event
-//! ([`EventKind`] is the closed list). The actor is the identity name the
+//! Every HOOKED write appends exactly one event ([`EventKind`] is the closed
+//! list). NOT hooked yet (deliberately, recorded as residuals): the
+//! label/milestone setters on a request or issue (`prs.labels.set`,
+//! `issues.labels.set`, `prs.milestone.set`) and `repos.register`. The actor is the identity name the
 //! handler already has (the connection identity on the RPC lane, the
 //! middleware's identity on REST); [`SYSTEM_ACTOR`] stands in when a write
 //! carries none.
@@ -612,6 +614,58 @@ mod tests {
         assert_eq!(rows[0].created_us, 10, "the caller stamps the time");
     }
 
+    #[tokio::test]
+    async fn a_cursor_crosses_a_day_boundary_without_gaps() {
+        let (_tmp, store) = store().await;
+        // Three events on day 10 and two on day 11: paging backwards one row
+        // at a time walks the day boundary without repeating or skipping.
+        for index in 1..=3u64 {
+            record(
+                &store,
+                EventKind::IssueCreated,
+                &format!("day10-{index}"),
+                DAY_US * 10 + index as i64,
+            )
+            .await;
+        }
+        for index in 1..=2u64 {
+            record(
+                &store,
+                EventKind::IssueCreated,
+                &format!("day11-{index}"),
+                DAY_US * 11 + index as i64,
+            )
+            .await;
+        }
+        let drained = drain(&store, 1).await;
+        let titles: Vec<&str> = drained.iter().map(|event| event.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["day11-2", "day11-1", "day10-3", "day10-2", "day10-1"]
+        );
+        // A two-row page holds one row on each side of the boundary.
+        let (page, next) = store.list(2, None).await.unwrap();
+        assert_eq!(page[1].title, "day11-1");
+        let (older, _) = store.list(2, next.as_deref()).await.unwrap();
+        assert_eq!(
+            older[0].title, "day10-3",
+            "the day boundary is crossed cleanly"
+        );
+        assert_eq!(older[1].title, "day10-2");
+    }
+
+    #[tokio::test]
+    async fn a_long_multibyte_title_is_cut_on_a_character() {
+        let (_tmp, store) = store().await;
+        let title = format!("{}{}", "é".repeat(150), "x".repeat(200));
+        let stored = record(&store, EventKind::CommentCreated, &title, 1).await;
+        assert_eq!(stored.title.chars().count(), MAX_EVENT_TITLE_CHARS);
+        // 150 é + the first 50 x's: exactly 200 characters, never half a char.
+        assert_eq!(
+            stored.title,
+            format!("{}{}", "é".repeat(150), "x".repeat(50))
+        );
+    }
     #[tokio::test]
     async fn a_long_title_keeps_its_head() {
         let (_tmp, store) = store().await;

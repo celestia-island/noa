@@ -1,4 +1,4 @@
-import { computed, defineComponent, ref, shallowRef } from "vue";
+import { computed, defineComponent, ref, shallowRef, watch } from "vue";
 import { RouterLink } from "vue-router";
 
 import {
@@ -95,11 +95,31 @@ export default defineComponent({
     const olderLoading = ref(false);
     const olderError = shallowRef<GatewayError | null>(null);
 
+    // The head cursor the appended pages were fetched from. Appended pages
+    // are only valid for the head they followed: a poll that changes the
+    // head's `next` (new events pushed the window) leaves them continuing an
+    // older head, so they are dropped instead of opening a GAP between the
+    // newest page and the older ones (the union would skip the rows the new
+    // head now ends at). The anchor is what makes `Load more` honest.
+    const olderAnchor = shallowRef<string | null>(null);
+    const headNext = computed<string | null>(() => feed.data.value?.next ?? null);
+
+    const olderValid = computed(
+      () => olderAnchor.value !== null && olderAnchor.value === headNext.value,
+    );
+
+    watch(headNext, (nextHead) => {
+      if (olderAnchor.value !== null && olderAnchor.value !== nextHead) {
+        olderAnchor.value = null;
+        olderPages.value = [];
+        olderError.value = null;
+      }
+    });
+
     const next = computed<string | null>(() => {
+      if (!olderValid.value) return headNext.value;
       const pages = olderPages.value;
-      return pages.length > 0
-        ? (pages[pages.length - 1]!.next ?? null)
-        : (feed.data.value?.next ?? null);
+      return pages.length > 0 ? (pages[pages.length - 1]!.next ?? null) : headNext.value;
     });
 
     // Newest first, the appended pages behind the newest one; an id seen
@@ -110,7 +130,7 @@ export default defineComponent({
       const rows: EventRecord[] = [];
       const all = [
         ...(feed.data.value?.events ?? []),
-        ...olderPages.value.flatMap((page) => page.events),
+        ...(olderValid.value ? olderPages.value.flatMap((page) => page.events) : []),
       ];
       for (const event of all) {
         if (seen.has(event.id)) continue;
@@ -123,11 +143,17 @@ export default defineComponent({
     async function loadOlder(): Promise<void> {
       const before = next.value;
       if (before === null || olderLoading.value) return;
+      // The head this page will continue: a poll that moves the head while
+      // the read is in flight makes the page stale, and it is dropped (the
+      // pager re-reads from the new cursor).
+      const anchor = headNext.value;
       olderLoading.value = true;
       olderError.value = null;
       try {
         // Only the cursor rides: the server's default page sizes both pages.
         const page = await gateway.activityEvents({ before });
+        if (headNext.value !== anchor) return;
+        olderAnchor.value = anchor;
         olderPages.value = [...olderPages.value, page];
       } catch (caught) {
         // The rows already on screen stay; the reader retries in place.
@@ -135,6 +161,16 @@ export default defineComponent({
       } finally {
         olderLoading.value = false;
       }
+    }
+
+    /** Drop the appended pages and reload the newest page from the top. The
+     *  way back from a cursor the server no longer knows (a pruned page) or
+     *  from a walk that fell behind the poll. */
+    function reloadFromTop(): void {
+      olderAnchor.value = null;
+      olderPages.value = [];
+      olderError.value = null;
+      void feed.reload();
     }
 
     const rows = computed(() =>
@@ -233,8 +269,11 @@ export default defineComponent({
               {olderErrorText.value ? (
                 <div class="noa-activity-older" role="alert">
                   <HkAlert message={olderErrorText.value} />
-                  <HkButton variant="ghost" size="sm" onClick={loadOlder}>
+                  <HkButton variant="ghost" size="sm" onClick={() => void loadOlder()}>
                     {t("common.retry")}
+                  </HkButton>
+                  <HkButton variant="ghost" size="sm" onClick={reloadFromTop}>
+                    {t("activity.reload")}
                   </HkButton>
                 </div>
               ) : next.value === null ? (

@@ -265,10 +265,14 @@
 //! `reviewers.set`, `user.created` / `.deleted`); each record is `{ id,
 //! kind, actor, subject, title, created_us }` with the actor the identity
 //! the write was attributed to. The event rides the mutation's OWN write
-//! transaction wherever the store makes that natural (every store write
-//! above except `merge_pr` / `close_pr`, which record right after their
-//! last write and only log a failure -- never fail the user's action over
-//! an activity row). A write that changes nothing appends nothing.
+//! transaction wherever the store makes that natural (every HOOKED store
+//! write above except `merge_pr` / `close_pr`, which record right after
+//! their last write and only log a failure -- never fail the user's action
+//! over an activity row). A write that changes nothing appends nothing.
+//! NOT hooked yet (residuals): `prs.labels.set`, `issues.labels.set`,
+//! `prs.milestone.set`, `repos.register`. Account events (`user.created` /
+//! `user.deleted`) are visible only to a role that may read `users.list`
+//! (admin): a reader's page silently drops them.
 //! `limit` defaults to [event_store::DEFAULT_ACTIVITY_LIMIT] and caps at
 //! [event_store::MAX_ACTIVITY_LIMIT] (0 or above it is INVALID_PARAMS);
 //! `before` is a cursor id (`<day>:<seq>`, the previous page's `next`)
@@ -1262,8 +1266,16 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
             move |ctx: RpcRequestCtx| {
                 let state = state.clone();
                 async move {
+                    // Account events follow `users.list`'s own capability, the
+                    // same gate search.query's account corpus reads: a role
+                    // that may not list accounts does not see who was created
+                    // or deleted (or by which admin). Decided per connection
+                    // BEFORE the params consume the context.
+                    let users_admin = ctx.auth::<NoaIdentity>().is_some_and(|identity| {
+                        required_capability("users.list").allows(&identity.0)
+                    });
                     let params: ActivityEventsParams = parse_params(ctx.params)?;
-                    activity_events(&state, params).await
+                    activity_events(&state, params, users_admin).await
                 }
             }
         })
@@ -5091,6 +5103,7 @@ fn activity_store_error(context: &str, error: anyhow::Error) -> JsonRpcError {
 async fn activity_events(
     state: &AppState,
     params: ActivityEventsParams,
+    users_admin: bool,
 ) -> Result<Value, JsonRpcError> {
     let limit = params.limit.unwrap_or(event_store::DEFAULT_ACTIVITY_LIMIT);
     if limit == 0 || limit > event_store::MAX_ACTIVITY_LIMIT {
@@ -5099,11 +5112,18 @@ async fn activity_events(
             event_store::MAX_ACTIVITY_LIMIT
         )));
     }
-    let (events, next) = state
+    let (mut events, next) = state
         .event_store
         .list(limit, params.before.as_deref())
         .await
         .map_err(|error| activity_store_error("activity.events read", error))?;
+    // Account events (who was created/deleted, and by which admin) are the
+    // same class of fact `users.list` gates: a role that may not list
+    // accounts does not read them here either. The page's next cursor is
+    // still the store's -- a short page is honest, the cursor walks on.
+    if !users_admin {
+        events.retain(|event| !event.kind.starts_with("user."));
+    }
     wire_result(&ActivityEventsResult { events, next }, "activity.events")
 }
 
@@ -12026,6 +12046,35 @@ mod tests {
         assert_eq!(older["events"][0]["title"], "label 1");
         assert_eq!(older["next"], json!(null));
         assert_eq!(activity_log(&app, &reader).await.len(), 61);
+
+        // Account events are gated by the users.list capability: a reader's
+        // page drops them, the admin sees them.
+        state
+            .event_store
+            .record(
+                EventKind::UserCreated,
+                "bootstrap",
+                "user:dana",
+                "dana",
+                9_999,
+            )
+            .await
+            .unwrap();
+        let reader_page = activity(&app, &reader, json!({})).await;
+        assert!(
+            reader_page["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|event| !event["kind"].as_str().unwrap().starts_with("user.")),
+            "a reader does not read account events: {reader_page}"
+        );
+        let admin_page = activity(&app, TOKEN, json!({ "limit": 1 })).await;
+        assert_eq!(
+            admin_page["events"][0]["kind"], "user.created",
+            "{admin_page}"
+        );
+        assert_eq!(admin_page["events"][0]["actor"], "bootstrap");
     }
 
     /// Every request write appends exactly its event: the create (in the
@@ -12293,6 +12342,9 @@ mod tests {
             json!({ "number": number, "reviewers": ["bob"] }),
         )
         .await;
+        // An update that names no field: the store finds the row unchanged
+        // and appends nothing.
+        write(&app, TOKEN, "milestones.update", json!({ "name": "v1" })).await;
         write(&app, TOKEN, "milestones.delete", json!({ "name": "v1" })).await;
         write(&app, TOKEN, "labels.delete", json!({ "name": "bug" })).await;
 
@@ -12372,6 +12424,58 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS);
         assert_eq!(activity_log(&app, TOKEN).await.len(), 7);
+    }
+
+    /// The close and merge REST routes carry the middleware identity into the
+    /// after-write event: a close through /api/v1 with an operator token is
+    /// attributed to that operator, not to system and not to the RPC lane's
+    /// bootstrap.
+    #[tokio::test]
+    async fn close_and_merge_record_the_rest_identity() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let (_entry, op) = state
+            .user_registry
+            .create("op", "operator", None)
+            .await
+            .unwrap();
+        let tree = put_tree(&state, vec![blob_entry("a.txt", "111")]).await;
+        let snap = put_snapshot(&state, &tree, "master", 1000).await;
+        put_workspace(&state, "master", &snap).await;
+        put_workspace(&state, "feat-x", &snap).await;
+        let one = put_pr(&state, &snap.0, "feat-x", "open", None).await;
+        let two = put_pr(&state, &snap.0, "feat-x", "open", None).await;
+        let (status, body) = rest(&app, "POST", &format!("/api/v1/prs/{one}/close"), &op).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let merge = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/prs/{two}/merge"))
+                    .header("authorization", format!("Bearer {op}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "squash": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(merge.status(), StatusCode::OK);
+        let events = activity_log(&app, TOKEN).await;
+        assert_eq!(
+            triples(&events),
+            [
+                (
+                    "merge_request.closed".to_string(),
+                    "op".to_string(),
+                    format!("merge_request:default:{one}")
+                ),
+                (
+                    "merge_request.merged".to_string(),
+                    "op".to_string(),
+                    format!("merge_request:default:{two}")
+                ),
+            ]
+        );
     }
 
     /// The user writes are REST-only, and append their events there: a NEW

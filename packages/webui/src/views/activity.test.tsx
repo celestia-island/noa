@@ -1,6 +1,6 @@
 import { flushPromises, mount, type DOMWrapper } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { defineComponent, h, nextTick } from "vue";
 import { createMemoryHistory, createRouter, type Router } from "vue-router";
 
@@ -281,6 +281,86 @@ describe("activity page", () => {
       expect(rows(wrapper)).toHaveLength(5);
       expect(wrapper.find("[role='alert']").exists()).toBe(false);
       expect(pagerState(wrapper)).toBe("end");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("drops the appended older pages when a poll moves the head cursor, so no gap opens", async () => {
+    // 61 events: the head page is e61..e2 with next e2; the older page is
+    // [e1] (next null) -> the walk is complete. A new event e62 then lands:
+    // the head becomes e62..e3 with next e3 — the appended [e1] followed
+    // the OLD head, so it must be dropped instead of leaving e2 out.
+    let live = false;
+    const ev = (n: number): EventRecord => event("20000:" + n, "issue.created", "issue:3", "e" + n);
+    const pageOf = (from: number, to: number, next: string | null): ActivityEventsResult => {
+      const events: EventRecord[] = [];
+      for (let n = from; n >= to; n -= 1) events.push(ev(n));
+      return { events, next };
+    };
+    const responder: Responder = (call) => {
+      if (call.method !== "activity.events") return [];
+      const before = (call.params as { before?: string }).before;
+      if (before === "20000:3") return pageOf(2, 1, null);
+      if (before) return pageOf(1, 1, null);
+      return live ? pageOf(62, 3, "20000:3") : pageOf(61, 2, "20000:2");
+    };
+    hub.respond = responder;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const wrapper = await mountPage();
+    try {
+      expect(rows(wrapper)).toHaveLength(60);
+      await button(wrapper, "Load more")!.trigger("click");
+      await settle(4);
+      expect(rows(wrapper)).toHaveLength(61);
+      // The poll lands a new head with a DIFFERENT next cursor.
+      live = true;
+      await vi.advanceTimersByTimeAsync(30_000);
+      await settle(6);
+      // The appended page is dropped (it followed the old head): the new
+      // head alone (e62..e3) is shown and the pager is IDLE with the new
+      // cursor -- it does not claim the end of the log, and reading on from
+      // the new cursor still reaches e2 and e1 (no gap).
+      expect(rows(wrapper)).toHaveLength(60);
+      expect(subjects(wrapper).map((cell) => cell.text())).not.toContain("e1");
+      expect(pagerState(wrapper)).toBe("idle");
+      await button(wrapper, "Load more")!.trigger("click");
+      await settle(4);
+      expect(hub.calls("activity.events").at(-1)!.params).toEqual({ before: "20000:3" });
+      const seen = subjects(wrapper).map((cell) => cell.text());
+      expect(rows(wrapper)).toHaveLength(62);
+      expect(seen).toContain("e2");
+      expect(seen).toContain("e1");
+    } finally {
+      wrapper.unmount();
+      vi.useRealTimers();
+    }
+  });
+
+  it("lets a failed older read reload from the top when its cursor is gone", async () => {
+    let headCalls = 0;
+    const responder: Responder = (call) => {
+      if (call.method !== "activity.events") return [];
+      const before = (call.params as { before?: string }).before;
+      if (before) throw internalRefusal("activity.events");
+      headCalls += 1;
+      return FIRST;
+    };
+    hub.respond = responder;
+    const wrapper = await mountPage();
+    try {
+      await button(wrapper, "Load more")!.trigger("click");
+      await settle(4);
+      expect(rows(wrapper)).toHaveLength(3);
+      expect(headCalls).toBe(1);
+      const reload = button(wrapper, "Reload");
+      expect(reload).toBeTruthy();
+      await reload!.trigger("click");
+      await settle(4);
+      // The head is read again from the top and the inline error is gone.
+      expect(headCalls).toBe(2);
+      expect(wrapper.find(".noa-activity-older").exists()).toBe(false);
+      expect(rows(wrapper)).toHaveLength(3);
     } finally {
       wrapper.unmount();
     }

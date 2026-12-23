@@ -374,6 +374,8 @@ const messages: Record<string, string> = {
   "noa::activity.title": "Activité",
   "noa::activity.empty.title": "Aucune activité pour l'instant",
   "noa::activity.empty.description": "Les demandes de fusion, revues, commentaires, tickets, étiquettes, jalons et changements de compte de ce serveur apparaîtront ici.",
+
+  "noa::activity.reload": "Recharger",
   "noa::activity.kind.merge_request.created": "Demande de fusion ouverte",
   "noa::activity.kind.merge_request.closed": "Demande de fusion fermée",
   "noa::activity.kind.merge_request.merged": "Demande de fusion fusionnée",

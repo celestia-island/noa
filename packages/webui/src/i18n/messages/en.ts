@@ -376,6 +376,8 @@ const messages: Record<string, string> = {
   "noa::activity.title": "Activity",
   "noa::activity.empty.title": "No activity yet",
   "noa::activity.empty.description": "Merge requests, reviews, comments, issues, labels, milestones and account changes on this server will appear here.",
+
+  "noa::activity.reload": "Reload",
   "noa::activity.kind.merge_request.created": "Merge request opened",
   "noa::activity.kind.merge_request.closed": "Merge request closed",
   "noa::activity.kind.merge_request.merged": "Merge request merged",

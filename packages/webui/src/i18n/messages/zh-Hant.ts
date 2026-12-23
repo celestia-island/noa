@@ -374,6 +374,8 @@ const messages: Record<string, string> = {
   "noa::activity.title": "動態",
   "noa::activity.empty.title": "尚無動態",
   "noa::activity.empty.description": "合併請求、審批、留言、議題、標籤、里程碑與帳號變動都會出現在這裡。",
+
+  "noa::activity.reload": "重新載入",
   "noa::activity.kind.merge_request.created": "合併請求已開啟",
   "noa::activity.kind.merge_request.closed": "合併請求已關閉",
   "noa::activity.kind.merge_request.merged": "合併請求已合併",

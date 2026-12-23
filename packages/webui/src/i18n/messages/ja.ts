@@ -374,6 +374,8 @@ const messages: Record<string, string> = {
   "noa::activity.title": "アクティビティ",
   "noa::activity.empty.title": "アクティビティはまだありません",
   "noa::activity.empty.description": "マージリクエスト、レビュー、コメント、課題、ラベル、マイルストーン、アカウントの変更がここに表示されます。",
+
+  "noa::activity.reload": "再読み込み",
   "noa::activity.kind.merge_request.created": "マージリクエスト作成",
   "noa::activity.kind.merge_request.closed": "マージリクエストクローズ",
   "noa::activity.kind.merge_request.merged": "マージリクエストマージ",
