@@ -100,7 +100,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 再后面六个是标签（目录、PR 归属与列表批量读），同样只在 RPC 车道；
 接着六个是里程碑（目录、PR 的唯一里程碑与列表批量读）与四个人员方法（经办人与评审者），也只在 RPC 车道；
 最后八个是 issue 追踪（issue 列表/详情、创建/更新、关闭/重开、评论与标签），同样只在 RPC 车道；
-收尾的一个是一次搜遍全部可读语料的 `search.query`。
+收尾的两个是一次搜遍全部可读语料的 `search.query` 与读服务端活动日志的 `activity.events`。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
 （浏览器 WebSocket 唯一可用的承载）。bootstrap token 与用户 token 走同一条判定（常量时间），
@@ -169,9 +169,10 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `issues.comments.create` | — | write |
 | `issues.labels.set` | — | write |
 | `search.query` | — | read |
+| `activity.events` | — | read |
 
 参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那十六个方法的结果就是对应 REST 响应的 JSON 体
-（例如 `repos.list` 返回 `{"repos": [...]}`）；其余四十个方法（仓库引用两个、浏览/比较七个、评审六个、标签六个、里程碑六个、人员四个、issue 八个、搜索一个）的形状见下。
+（例如 `repos.list` 返回 `{"repos": [...]}`）；其余四十一个方法（仓库引用两个、浏览/比较七个、评审六个、标签六个、里程碑六个、人员四个、issue 八个、搜索一个、活动日志一个）的形状见下。
 
 浏览/比较七个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`、`diff.file`
 在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
@@ -384,6 +385,22 @@ issue 的 `title` + `body` + `project` + `author` + `#number`；标签的 `name`
 **用户语料跟随 `users.list` 自己的能力**：方法本身是 read，但只有能调 `users.list` 的身份（admin）会搜账号表；其他身份得到空的 `users` 数组
 且 `users_searchable: false`——不是拒绝，其余六个语料照常应答。用户命中是存储行的公开投影 `{ name, role }`，token 哈希从不离开注册表。
 返回 `{ query, projects: RepoEntry[], merge_requests: PrRecord[], issues: IssueRecord[], labels: LabelRecord[], milestones: MilestoneRecord[], runs: RunRecord[], users: UserHit[], users_searchable: bool }`。
+`activity.events { limit?, before? }`（read）是控制台活动页的**一次调用**：读服务端的活动日志——一张只追加的 `events` 表
+（键 `(day, seq)`：`day` 为 Unix 天、`seq` 为当天单调递增的序号，所以键按时间排序，保留策略可整天删除）。
+控制台不再在浏览器里对 `repos.list` + `prs.list` + `snapshots.list` + 十个 `runs.list` 扇出再合并。
+每个**被挂钩的**写方法都恰好追加一条事件，`actor` 是处理程序已握有的身份名（RPC 车道为连接身份，REST 车道为中间件解析的身份；没有身份时记 `system`）。**尚未挂钩**（记作残余）：`prs.labels.set`、`issues.labels.set`、`prs.milestone.set`、`repos.register`。**账号事件**（`user.created` / `user.deleted`）只对能读 `users.list` 的角色（admin）可见：其他角色的活动页会静默过滤掉它们（游标照常前进）。
+事件的 `kind` 是稳定字符串：`merge_request.created` / `.closed` / `.merged`、`review.submitted`、`comment.created`
+（**只有一种**，由 `subject` 区分是合并请求的评论还是 issue 的评论）、`issue.created` / `.updated` / `.closed` / `.reopened`、
+`label.created` / `.deleted`、`milestone.created` / `.updated` / `.deleted`、`assignee.set`、`reviewers.set`、`user.created` / `.deleted`。
+每条记录为 `{ id, kind, actor, subject, title, created_us }`：`id` 为 `<day>:<seq>`（翻页游标）；`subject` 是事件发生在什么上
+（`merge_request:<repo>:<n>`、`issue:<n>`、`label:<name>`、`milestone:<name>`、`user:<name>`，页面据此深链）；`title` 是当时的记录标题（名称），最多 200 字符。
+**原子性**：在存储写法自然的地方，事件与变更写入**同一个写事务**（记录插入 / 评审 / 评论 / 状态变更 / 标签 / 里程碑 / 人员 / 用户——事件写失败则一起回滚）；
+`prs.merge` 与 `prs.close` 不是单事务（合并落三个存储，关闭走通用 `put`），它们在最后一次写成功**之后**记录，记录失败只写日志、绝不让用户的动作失败。
+没有改变任何东西的写（重复关闭、同值更新、同一位经办人、已有用户的 token 轮换）不追加事件。
+`limit` 缺省 60、上限 200（0 或超过 200 → `-32602`）；`before` 是上一页 `next` 给出的游标 id，只返回**严格更早**的事件；
+格式不对或指向不存在的行（例如已被保留清理删掉）→ `-32602`。
+返回 `{ events: EventRecord[], next: string | null }`：`next` 是更早一页的起点，没有更早的行时为 `null`——不会出现空的尾页。
+**保留策略目前是手动的**：`EventStore::prune_before(day)` 暴露在存储上并有测试，但没有定时器调用它。
 `#[derive(TS)]` 在 `cargo test` 时导出到 `packages/webui/src/bindings/`（每类型一个文件），
 测试还会核对 bindings 目录里的文件与 `#[ts(export_to)]` 声明**完全一致**（无缺、无孤儿）。
 改了 Rust 结构而不提交生成的 TS，CI 会红。

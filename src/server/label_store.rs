@@ -22,6 +22,11 @@
 //! A refusal the lane states itself (bad name or colour, a duplicate name, an
 //! attachment to an unknown label) is a [`LabelRefusal`]: the RPC lane maps it
 //! to INVALID_PARAMS with this message, never to an opaque 500.
+//!
+//! The two catalog writes are also activity events (slice 6a): with an
+//! `EventHook`, `create` and `delete` append `label.created` /
+//! `label.deleted` in the SAME write transaction as the catalog row, on the
+//! subject `label:<name>` titled with the (canonical) name.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -29,6 +34,8 @@ use std::sync::Arc;
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
 use crate::error::Result;
+
+use super::event_store::{label_subject, EventHook, EventStore};
 
 /// The catalog table. `pub(crate)` so `IssueStore::labels_of` /
 /// `IssueStore::set_labels` validate and resolve against the SAME catalog.
@@ -169,12 +176,14 @@ impl LabelStore {
     }
 
     /// Add one catalog label. A duplicate name (case-insensitive, because the
-    /// name is canonicalised first) is refused and nothing is written.
+    /// name is canonicalised first) is refused and nothing is written. With a
+    /// hook, the `label.created` event rides the same transaction.
     pub async fn create(
         &self,
         name: &str,
         color: &str,
         description: Option<&str>,
+        hook: Option<EventHook>,
     ) -> Result<LabelRecord> {
         let name = canonical_name(name)?;
         let color = canonical_color(color)?;
@@ -196,6 +205,15 @@ impl LabelStore {
                 labels.insert(name.as_str(), data.as_slice())?;
                 record
             };
+            if let Some(hook) = &hook {
+                EventStore::append_in(
+                    &txn,
+                    hook,
+                    &label_subject(&record.name),
+                    &record.name,
+                    crate::now_micros() as i64,
+                )?;
+            }
             txn.commit()?;
             Ok(record)
         })
@@ -205,7 +223,8 @@ impl LabelStore {
     /// Delete a catalog label AND every attachment naming it in the SAME
     /// write transaction (the cascade). Returns `false` when no catalog row
     /// held that name (a name that cannot even be a catalog key is unknown).
-    pub async fn delete(&self, name: &str) -> Result<bool> {
+    /// With a hook, the `label.deleted` event rides the same transaction.
+    pub async fn delete(&self, name: &str, hook: Option<EventHook>) -> Result<bool> {
         let Ok(name) = canonical_name(name) else {
             return Ok(false);
         };
@@ -215,6 +234,17 @@ impl LabelStore {
             let removed = {
                 let mut labels = txn.open_table(LABELS)?;
                 let removed = labels.remove(name.as_str())?.is_some();
+                if removed {
+                    if let Some(hook) = &hook {
+                        EventStore::append_in(
+                            &txn,
+                            hook,
+                            &label_subject(&name),
+                            &name,
+                            crate::now_micros() as i64,
+                        )?;
+                    }
+                }
                 removed
             };
             if !removed {
@@ -373,15 +403,18 @@ mod tests {
     async fn create_lists_the_catalog_sorted_by_name() {
         let (_tmp, store) = store().await;
         let zebra = store
-            .create("Zebra", "#2563EB", Some("  striped  "))
+            .create("Zebra", "#2563EB", Some("  striped  "), None)
             .await
             .unwrap();
         assert_eq!(zebra.name, "zebra", "names are stored canonical");
         assert_eq!(zebra.color, "#2563eb", "colours are stored lowercase");
         assert_eq!(zebra.description.as_deref(), Some("striped"));
-        let blank = store.create("alpha", "#059669", Some("   ")).await.unwrap();
+        let blank = store
+            .create("alpha", "#059669", Some("   "), None)
+            .await
+            .unwrap();
         assert_eq!(blank.description, None, "a blank description is absent");
-        store.create("mid", "#dc2626", None).await.unwrap();
+        store.create("mid", "#dc2626", None, None).await.unwrap();
 
         let listed = store.list().await.unwrap();
         let names: Vec<&str> = listed.iter().map(|label| label.name.as_str()).collect();
@@ -392,8 +425,11 @@ mod tests {
     #[tokio::test]
     async fn duplicate_names_are_case_insensitive_and_nothing_is_written() {
         let (_tmp, store) = store().await;
-        store.create("bug", "#dc2626", None).await.unwrap();
-        let error = store.create("Bug", "#2563eb", None).await.unwrap_err();
+        store.create("bug", "#dc2626", None, None).await.unwrap();
+        let error = store
+            .create("Bug", "#2563eb", None, None)
+            .await
+            .unwrap_err();
         assert_eq!(
             refusal_message(&error).as_deref(),
             Some("label 'bug' already exists")
@@ -413,24 +449,27 @@ mod tests {
             ("bug_x", "must match"),
             ("bug x", "must match"),
         ] {
-            let error = store.create(name, "#dc2626", None).await.unwrap_err();
+            let error = store.create(name, "#dc2626", None, None).await.unwrap_err();
             assert!(
                 refusal_message(&error).unwrap().contains(reason),
                 "name {name:?}: {error}"
             );
         }
         let too_long = "a".repeat(MAX_LABEL_NAME_CHARS + 1);
-        let error = store.create(&too_long, "#dc2626", None).await.unwrap_err();
+        let error = store
+            .create(&too_long, "#dc2626", None, None)
+            .await
+            .unwrap_err();
         assert!(refusal_message(&error).unwrap().contains("33 characters"));
         // Exactly at the cap is accepted; a digit may lead and dashes may trail.
         store
-            .create(&"a".repeat(MAX_LABEL_NAME_CHARS), "#dc2626", None)
+            .create(&"a".repeat(MAX_LABEL_NAME_CHARS), "#dc2626", None, None)
             .await
             .unwrap();
-        store.create("1-bug-", "#dc2626", None).await.unwrap();
+        store.create("1-bug-", "#dc2626", None, None).await.unwrap();
 
         for color in ["", "dc2626", "#dc262", "#gggggg", "#dc2626ff", "red"] {
-            let error = store.create("ok", color, None).await.unwrap_err();
+            let error = store.create("ok", color, None, None).await.unwrap_err();
             assert!(
                 refusal_message(&error).unwrap().contains("#rrggbb"),
                 "color {color:?}: {error}"
@@ -451,7 +490,7 @@ mod tests {
     async fn set_labels_replaces_the_whole_set_and_refuses_unknown_names() {
         let (_tmp, store) = store().await;
         for (name, color) in [("bug", "#dc2626"), ("docs", "#059669"), ("ui", "#7c3aed")] {
-            store.create(name, color, None).await.unwrap();
+            store.create(name, color, None, None).await.unwrap();
         }
 
         let set = store
@@ -522,8 +561,8 @@ mod tests {
     #[tokio::test]
     async fn labels_of_skips_names_whose_catalog_row_is_gone() {
         let (_tmp, store) = store().await;
-        store.create("bug", "#dc2626", None).await.unwrap();
-        store.create("docs", "#059669", None).await.unwrap();
+        store.create("bug", "#dc2626", None, None).await.unwrap();
+        store.create("docs", "#059669", None, None).await.unwrap();
         store
             .set_labels(7, &["bug".to_string(), "docs".to_string()])
             .await
@@ -544,8 +583,8 @@ mod tests {
     #[tokio::test]
     async fn delete_cascades_to_every_pull_request_in_one_transaction() {
         let (_tmp, store) = store().await;
-        store.create("bug", "#dc2626", None).await.unwrap();
-        store.create("docs", "#059669", None).await.unwrap();
+        store.create("bug", "#dc2626", None, None).await.unwrap();
+        store.create("docs", "#059669", None, None).await.unwrap();
         store.set_labels(1, &["bug".to_string()]).await.unwrap();
         store
             .set_labels(2, &["bug".to_string(), "docs".to_string()])
@@ -553,12 +592,12 @@ mod tests {
             .unwrap();
 
         assert!(
-            store.delete("BUG").await.unwrap(),
+            store.delete("BUG", None).await.unwrap(),
             "delete is case-insensitive"
         );
-        assert!(!store.delete("bug").await.unwrap(), "already gone");
+        assert!(!store.delete("bug", None).await.unwrap(), "already gone");
         assert!(
-            !store.delete("not-a-name!").await.unwrap(),
+            !store.delete("not-a-name!", None).await.unwrap(),
             "not a catalog key"
         );
         // The catalog row is gone and both requests lost the attachment;
@@ -586,7 +625,7 @@ mod tests {
         );
         // The ATTACHMENTS are gone, not merely hidden: a label re-created
         // under the same name must not resurrect on a request that had it.
-        store.create("bug", "#dc2626", None).await.unwrap();
+        store.create("bug", "#dc2626", None, None).await.unwrap();
         assert!(
             store.labels_of(1).await.unwrap().is_empty(),
             "re-creating a deleted label must not reattach it to PR 1"
@@ -607,7 +646,7 @@ mod tests {
         let (_tmp, store) = store().await;
         let over = "x".repeat(MAX_LABEL_DESCRIPTION_BYTES + 1);
         let error = store
-            .create("longdesc", "#dc2626", Some(&over))
+            .create("longdesc", "#dc2626", Some(&over), None)
             .await
             .expect_err("an oversize description is refused");
         assert!(
@@ -618,7 +657,7 @@ mod tests {
         // Exactly at the cap is fine.
         let at_cap = "x".repeat(MAX_LABEL_DESCRIPTION_BYTES);
         let made = store
-            .create("capdesc", "#dc2626", Some(&at_cap))
+            .create("capdesc", "#dc2626", Some(&at_cap), None)
             .await
             .unwrap();
         assert_eq!(

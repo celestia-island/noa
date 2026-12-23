@@ -4,7 +4,7 @@
 
 .noa-activity-row {
   display: grid;
-  grid-template-columns: 8rem 8rem minmax(4rem, 9rem) minmax(0, 1fr);
+  grid-template-columns: 8rem 12rem minmax(4rem, 9rem) minmax(0, 1fr);
   gap: var(--space-12, 0.75rem);
   align-items: baseline;
   min-width: 0;
@@ -23,9 +23,28 @@
   white-space: nowrap;
 }
 
+// A failed older read: the alert and its Retry sit side by side under the
+// rows that stayed on screen.
+.noa-activity-older {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12, 0.75rem);
+  margin-top: var(--space-12, 0.75rem);
+
+  > .hk-alert {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+}
+
 @media (max-width: 720px) {
   .noa-activity-row {
     grid-template-columns: minmax(0, 1fr);
     gap: 2px;
+  }
+
+  .noa-activity-older {
+    flex-direction: column;
+    align-items: stretch;
   }
 }

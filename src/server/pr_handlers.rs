@@ -12,6 +12,7 @@ use crate::{
     merge::{extract_conflicts, merge_trees_recursive, ConflictResolution},
     object::{BufferedObjectStore, ObjectStore, RedbObjectStore, TreeId},
     server::{
+        event_store::{merge_request_subject, EventHook, EventKind, SYSTEM_ACTOR},
         policy::{merged_unreadable_reason, unreadable_reason, PolicyRead, POLICY_PATH},
         pr_people,
         pr_store::{PrFilters, PrRecord, PrStore},
@@ -159,6 +160,37 @@ fn pr_store(state: &AppState) -> &PrStore {
     &state.pr_store
 }
 
+/// Append one activity event AFTER a write that is not one transaction (the
+/// merge lands a snapshot, a workspace and the record; the close rewrites
+/// through the generic `put`). The user's action already stands, so a
+/// failure here is logged and never surfaced. The actor is the identity the
+/// lane resolved (`None` = no middleware on the path, recorded as
+/// `system`).
+async fn record_event(
+    state: &AppState,
+    kind: EventKind,
+    identity: Option<&Extension<Identity>>,
+    record: &PrRecord,
+) {
+    let actor = identity
+        .map(|identity| identity.0.name.as_str())
+        .unwrap_or(SYSTEM_ACTOR);
+    let subject = merge_request_subject(&record.repo, record.number);
+    if let Err(error) = state
+        .event_store
+        .record(
+            kind,
+            actor,
+            &subject,
+            &record.title,
+            crate::now_micros() as i64,
+        )
+        .await
+    {
+        tracing::warn!("activity event not recorded ({}): {error}", kind.as_str());
+    }
+}
+
 /// Create a PR record. `author` is the client's free-text display name (the
 /// console sends a fixed `"noa"`); `created_by` is the RESOLVED identity the
 /// auth middleware inserted into the request -- stamped by the server over
@@ -206,6 +238,9 @@ pub async fn create_pr(
     let reviewers = pr_people::canonical_reviewers(body.reviewers.as_deref().unwrap_or(&[]))
         .map_err(|refusal| bad_request(refusal.to_string()))?;
 
+    // The created event rides the create's own transaction, attributed to
+    // the identity the lane resolved (never the body's `created_by`).
+    let hook = EventHook::new(EventKind::MergeRequestCreated, &identity.name);
     let record = state
         .milestone_store
         .create_pr(
@@ -231,6 +266,7 @@ pub async fn create_pr(
                 metadata: body.metadata,
             },
             milestone.as_deref(),
+            Some(hook),
         )
         .await
         .map_err(|error| store_refusal(error, "pull request create"))?;
@@ -406,10 +442,13 @@ pub async fn get_pr(State(state): State<AppState>, Path(number): Path<u64>) -> A
 /// an already-closed ticket is IDEMPOTENT — it answers the unchanged
 /// closed record with 200, because a revoke that already stands is the
 /// desired state, not a client error (panel retries and reconcile loops
-/// re-issue revocations; they must converge, not 400).
+/// re-issue revocations; they must converge, not 400). A real transition
+/// appends `merge_request.closed` after the write; the idempotent path
+/// appends nothing.
 pub async fn close_pr(
     State(state): State<AppState>,
     Path(number): Path<u64>,
+    identity: Option<Extension<Identity>>,
 ) -> ApiResult<PrRecord> {
     let store = pr_store(&state);
     let record = store
@@ -431,6 +470,13 @@ pub async fn close_pr(
     let mut updated = record;
     updated.state = "closed".to_string();
     store.put(&updated).await.map_err(err_json)?;
+    record_event(
+        &state,
+        EventKind::MergeRequestClosed,
+        identity.as_ref(),
+        &updated,
+    )
+    .await;
 
     Ok(Json(updated))
 }
@@ -958,6 +1004,7 @@ pub(crate) async fn evaluate_merge(
 pub async fn merge_pr(
     State(state): State<AppState>,
     Path(number): Path<u64>,
+    identity: Option<Extension<Identity>>,
     Json(body): Json<MergePrBody>,
 ) -> ApiResult<PrRecord> {
     let store = pr_store(&state);
@@ -1020,6 +1067,13 @@ pub async fn merge_pr(
     updated.state = "merged".to_string();
     updated.merge_snapshot = Some(id.0);
     store.put(&updated).await.map_err(err_json)?;
+    record_event(
+        &state,
+        EventKind::MergeRequestMerged,
+        identity.as_ref(),
+        &updated,
+    )
+    .await;
 
     Ok(Json(updated))
 }
@@ -1603,7 +1657,7 @@ mod tests {
     async fn operator(db: &Arc<redb::Database>, name: &str) -> String {
         AppState::new(Arc::clone(db))
             .user_registry
-            .create(name, "operator")
+            .create(name, "operator", None)
             .await
             .unwrap()
             .1
@@ -1711,7 +1765,7 @@ mod tests {
             .unwrap();
         state
             .review_store
-            .set_review(pr, author, verdict, &snapshot.tree_hash, 1)
+            .set_review(pr, author, verdict, &snapshot.tree_hash, 1, None)
             .await
             .unwrap();
     }

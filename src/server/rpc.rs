@@ -71,6 +71,7 @@
 //! | issues.comments.create | -- | write |
 //! | issues.labels.set | -- | write |
 //! | search.query | -- | read |
+//! | activity.events | -- | read |
 //!
 //! Deliberately NOT exposed: github.token (it mints a live GitHub
 //! credential; that blast radius stays on the HTTP lane) and admin.export
@@ -251,6 +252,36 @@
 //! user hit is `{ name, role }` projected from the stored row
 //! ([UserHit]); the token hash never leaves the registry.
 //!
+//! One further read row is the console's Activity page (slice 6a):
+//! `activity.events { limit?, before? }` answers the server-side activity
+//! log -- one append-only table every hooked write appends to, so the page
+//! no longer fans out over `repos.list` + `prs.list` + `snapshots.list` +
+//! ten `runs.list` calls and merges in the browser. The kinds are stable
+//! strings (`merge_request.created` / `.closed` / `.merged`,
+//! `review.submitted`, `comment.created` -- ONE kind, the subject says
+//! whether it is a request's or an issue's -- `issue.created` / `.updated`
+//! / `.closed` / `.reopened`, `label.created` / `.deleted`,
+//! `milestone.created` / `.updated` / `.deleted`, `assignee.set`,
+//! `reviewers.set`, `user.created` / `.deleted`); each record is `{ id,
+//! kind, actor, subject, title, created_us }` with the actor the identity
+//! the write was attributed to. The event rides the mutation's OWN write
+//! transaction wherever the store makes that natural (every HOOKED store
+//! write above except `merge_pr` / `close_pr`, which record right after
+//! their last write and only log a failure -- never fail the user's action
+//! over an activity row). A write that changes nothing appends nothing.
+//! NOT hooked yet (residuals): `prs.labels.set`, `issues.labels.set`,
+//! `prs.milestone.set`, `repos.register`. Account events (`user.created` /
+//! `user.deleted`) are visible only to a role that may read `users.list`
+//! (admin): a reader's page silently drops them.
+//! `limit` defaults to [event_store::DEFAULT_ACTIVITY_LIMIT] and caps at
+//! [event_store::MAX_ACTIVITY_LIMIT] (0 or above it is INVALID_PARAMS);
+//! `before` is a cursor id (`<day>:<seq>`, the previous page's `next`)
+//! answering only events strictly older, and a malformed or unknown cursor
+//! (one the manual retention prune removed) is INVALID_PARAMS. `next` is
+//! the cursor the older page starts at, `null` once nothing older is
+//! stored -- never an empty trailing page. Retention is manual:
+//! `EventStore::prune_before` is exposed and tested, no timer calls it.
+//!
 //! Two further read rows have no REST twin either: `repos.refs.list` derives
 //! a repo's branches and tags from the shared RefStore -- branches are
 //! `mirror/<repo>/<rest>` where `<rest>` starts with neither `tags/` nor `pr/`,
@@ -299,7 +330,9 @@ use plana_rpc_server::{
 };
 
 use super::{
-    constant_time_eq, github_broker,
+    constant_time_eq,
+    event_store::{self, EventHook, EventKind, EventRecord},
+    github_broker,
     handlers::{self, AppState, PaginationParams},
     health,
     issue_store::{self, IssueComment, IssueRecord},
@@ -380,7 +413,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 56] = [
+pub const METHOD_TABLE: [(&str, Capability); 57] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -463,6 +496,9 @@ pub const METHOD_TABLE: [(&str, Capability); 56] = [
     // like each corpus it draws from; the account list inside it follows
     // `users.list`'s own capability instead of refusing the whole answer.
     ("search.query", Capability::Read),
+    // The activity row (slice 6a): the server-side log the Activity page
+    // reads newest first, one call, instead of a client-side fan-out.
+    ("activity.events", Capability::Read),
 ];
 
 /// The capability a method requires. TOTAL by construction: an unknown name
@@ -727,14 +763,26 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
             move |ctx: RpcRequestCtx| {
                 let state = state.clone();
                 async move {
+                    // The identity the `merge_request.merged` event is
+                    // attributed to, replayed as the REST middleware's
+                    // extension (the handler reads it the same way); read
+                    // before the params consume the context.
+                    let identity = ctx
+                        .auth::<NoaIdentity>()
+                        .map(|identity| (*identity.0).clone());
                     let params: MergePrParams = parse_params(ctx.params)?;
                     let body = MergePrBody {
                         squash: params.squash,
                     };
                     finish(
-                        pr_handlers::merge_pr(State(state), Path(params.number), Json(body))
-                            .await
-                            .map(|r| r.into_response()),
+                        pr_handlers::merge_pr(
+                            State(state),
+                            Path(params.number),
+                            identity.map(Extension),
+                            Json(body),
+                        )
+                        .await
+                        .map(|r| r.into_response()),
                     )
                     .await
                 }
@@ -745,11 +793,20 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
             move |ctx: RpcRequestCtx| {
                 let state = state.clone();
                 async move {
+                    // As above: the `merge_request.closed` actor, read
+                    // before the params consume the context.
+                    let identity = ctx
+                        .auth::<NoaIdentity>()
+                        .map(|identity| (*identity.0).clone());
                     let params: PrNumberParams = parse_params(ctx.params)?;
                     finish(
-                        pr_handlers::close_pr(State(state), Path(params.number))
-                            .await
-                            .map(|r| r.into_response()),
+                        pr_handlers::close_pr(
+                            State(state),
+                            Path(params.number),
+                            identity.map(Extension),
+                        )
+                        .await
+                        .map(|r| r.into_response()),
                     )
                     .await
                 }
@@ -944,8 +1001,9 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
             move |ctx: RpcRequestCtx| {
                 let state = state.clone();
                 async move {
+                    let actor = connection_name(&ctx)?;
                     let params: LabelCreateParams = parse_params(ctx.params)?;
-                    label_create(&state, params).await
+                    label_create(&state, params, &actor).await
                 }
             }
         })
@@ -954,8 +1012,9 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
             move |ctx: RpcRequestCtx| {
                 let state = state.clone();
                 async move {
+                    let actor = connection_name(&ctx)?;
                     let params: LabelDeleteParams = parse_params(ctx.params)?;
-                    label_delete(&state, params).await
+                    label_delete(&state, params, &actor).await
                 }
             }
         })
@@ -1005,8 +1064,9 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
             move |ctx: RpcRequestCtx| {
                 let state = state.clone();
                 async move {
+                    let actor = connection_name(&ctx)?;
                     let params: MilestoneCreateParams = parse_params(ctx.params)?;
-                    milestone_create(&state, params).await
+                    milestone_create(&state, params, &actor).await
                 }
             }
         })
@@ -1015,8 +1075,9 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
             move |ctx: RpcRequestCtx| {
                 let state = state.clone();
                 async move {
+                    let actor = connection_name(&ctx)?;
                     let params: MilestoneUpdateParams = parse_params(ctx.params)?;
-                    milestone_update(&state, params).await
+                    milestone_update(&state, params, &actor).await
                 }
             }
         })
@@ -1025,8 +1086,9 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
             move |ctx: RpcRequestCtx| {
                 let state = state.clone();
                 async move {
+                    let actor = connection_name(&ctx)?;
                     let params: MilestoneDeleteParams = parse_params(ctx.params)?;
-                    milestone_delete(&state, params).await
+                    milestone_delete(&state, params, &actor).await
                 }
             }
         })
@@ -1056,8 +1118,9 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
             move |ctx: RpcRequestCtx| {
                 let state = state.clone();
                 async move {
+                    let actor = connection_name(&ctx)?;
                     let params: PrAssigneeSetParams = parse_params(ctx.params)?;
-                    pr_assignee_set(&state, params).await
+                    pr_assignee_set(&state, params, &actor).await
                 }
             }
         })
@@ -1066,8 +1129,9 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
             move |ctx: RpcRequestCtx| {
                 let state = state.clone();
                 async move {
+                    let actor = connection_name(&ctx)?;
                     let params: PrReviewersSetParams = parse_params(ctx.params)?;
-                    pr_reviewers_set(&state, params).await
+                    pr_reviewers_set(&state, params, &actor).await
                 }
             }
         })
@@ -1128,8 +1192,9 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
             move |ctx: RpcRequestCtx| {
                 let state = state.clone();
                 async move {
+                    let actor = connection_name(&ctx)?;
                     let params: IssueUpdateParams = parse_params(ctx.params)?;
-                    issue_update(&state, params).await
+                    issue_update(&state, params, &actor).await
                 }
             }
         })
@@ -1138,8 +1203,9 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
             move |ctx: RpcRequestCtx| {
                 let state = state.clone();
                 async move {
+                    let actor = connection_name(&ctx)?;
                     let params: IssueNumberParams = parse_params(ctx.params)?;
-                    issue_set_state(&state, params, "closed", "issues.close").await
+                    issue_set_state(&state, params, "closed", "issues.close", &actor).await
                 }
             }
         })
@@ -1148,8 +1214,9 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
             move |ctx: RpcRequestCtx| {
                 let state = state.clone();
                 async move {
+                    let actor = connection_name(&ctx)?;
                     let params: IssueNumberParams = parse_params(ctx.params)?;
-                    issue_set_state(&state, params, "open", "issues.reopen").await
+                    issue_set_state(&state, params, "open", "issues.reopen", &actor).await
                 }
             }
         })
@@ -1191,6 +1258,24 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                     });
                     let params: SearchQueryParams = parse_params(ctx.params)?;
                     search_query(&state, params, users_searchable).await
+                }
+            }
+        })
+        .method_ctx("activity.events", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    // Account events follow `users.list`'s own capability, the
+                    // same gate search.query's account corpus reads: a role
+                    // that may not list accounts does not see who was created
+                    // or deleted (or by which admin). Decided per connection
+                    // BEFORE the params consume the context.
+                    let users_admin = ctx.auth::<NoaIdentity>().is_some_and(|identity| {
+                        required_capability("users.list").allows(&identity.0)
+                    });
+                    let params: ActivityEventsParams = parse_params(ctx.params)?;
+                    activity_events(&state, params, users_admin).await
                 }
             }
         })
@@ -2184,6 +2269,43 @@ pub struct UserHit {
     pub name: String,
     /// `admin` | `operator` | `reader`.
     pub role: String,
+}
+
+// --- activity: the server-side log ------------------------------------------
+
+/// activity.events params: one page of the log, newest first.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/activity_events_params.ts"
+)]
+pub struct ActivityEventsParams {
+    /// Page size (default 60, ceiling 200; 0 and anything above 200 are
+    /// refused as INVALID_PARAMS).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub limit: Option<usize>,
+    /// The cursor the previous page's `next` named: only events strictly
+    /// older than that row come back. Absent = the newest.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub before: Option<String>,
+}
+
+/// activity.events result: one page plus the cursor the older page starts
+/// at.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/activity_events_result.ts"
+)]
+pub struct ActivityEventsResult {
+    /// The page, newest first.
+    pub events: Vec<EventRecord>,
+    /// The cursor the next (older) page starts at; `null` once nothing
+    /// older is stored. Always on the wire (never omitted), so the contract
+    /// spells the null.
+    pub next: Option<String>,
 }
 
 /// One entry of `tree.list`, with its full path from the tree root.
@@ -3747,6 +3869,7 @@ async fn comment_create(
             author,
             body,
             jiff::Timestamp::now().as_microsecond(),
+            Some(EventHook::new(EventKind::CommentCreated, author)),
         )
         .await
         .map_err(|error| internal_error("prs.comments.create write", error))?;
@@ -3785,6 +3908,7 @@ async fn review_submit(
             params.verdict,
             &head,
             jiff::Timestamp::now().as_microsecond(),
+            Some(EventHook::new(EventKind::ReviewSubmitted, author)),
         )
         .await
         .map_err(|error| internal_error("prs.review.submit write", error))?;
@@ -3987,22 +4111,40 @@ async fn labels_list(state: &AppState) -> Result<Value, JsonRpcError> {
 
 /// `labels.create`: add one catalog label; a bad name or colour, or a
 /// duplicate name (case-insensitive), is INVALID_PARAMS carrying the store's
-/// message and writes nothing.
-async fn label_create(state: &AppState, params: LabelCreateParams) -> Result<Value, JsonRpcError> {
+/// message and writes nothing. The `label.created` event rides the create's
+/// transaction, attributed to the connection identity.
+async fn label_create(
+    state: &AppState,
+    params: LabelCreateParams,
+    actor: &str,
+) -> Result<Value, JsonRpcError> {
     let label = state
         .label_store
-        .create(&params.name, &params.color, params.description.as_deref())
+        .create(
+            &params.name,
+            &params.color,
+            params.description.as_deref(),
+            Some(EventHook::new(EventKind::LabelCreated, actor)),
+        )
         .await
         .map_err(|error| label_store_error("labels.create write", error))?;
     wire_result(&label, "labels.create")
 }
 
 /// `labels.delete`: delete one catalog label and cascade every attachment in
-/// the same write transaction; an unknown name is the typed 404.
-async fn label_delete(state: &AppState, params: LabelDeleteParams) -> Result<Value, JsonRpcError> {
+/// the same write transaction; an unknown name is the typed 404. The
+/// `label.deleted` event rides that transaction.
+async fn label_delete(
+    state: &AppState,
+    params: LabelDeleteParams,
+    actor: &str,
+) -> Result<Value, JsonRpcError> {
     let deleted = state
         .label_store
-        .delete(&params.name)
+        .delete(
+            &params.name,
+            Some(EventHook::new(EventKind::LabelDeleted, actor)),
+        )
         .await
         .map_err(|error| internal_error("labels.delete write", error))?;
     if !deleted {
@@ -4116,10 +4258,12 @@ async fn milestones_list(state: &AppState) -> Result<Value, JsonRpcError> {
 
 /// `milestones.create`: add one catalog milestone; a bad name or title, a
 /// duplicate name (case-insensitive) or an over-long description is
-/// INVALID_PARAMS carrying the store's message and writes nothing.
+/// INVALID_PARAMS carrying the store's message and writes nothing. The
+/// `milestone.created` event rides the create's transaction.
 async fn milestone_create(
     state: &AppState,
     params: MilestoneCreateParams,
+    actor: &str,
 ) -> Result<Value, JsonRpcError> {
     let milestone = state
         .milestone_store
@@ -4128,6 +4272,7 @@ async fn milestone_create(
             &params.title,
             params.description.as_deref(),
             params.due_us,
+            Some(EventHook::new(EventKind::MilestoneCreated, actor)),
         )
         .await
         .map_err(|error| milestone_store_error("milestones.create write", error))?;
@@ -4137,10 +4282,12 @@ async fn milestone_create(
 /// `milestones.update`: change ONLY the fields the params carry; an
 /// explicit `null` on `description` / `due_us` clears it. An unknown
 /// milestone is the typed 404; a refused field (a blank title) is
-/// INVALID_PARAMS and changes nothing.
+/// INVALID_PARAMS and changes nothing. A real change appends
+/// `milestone.updated` in the same transaction.
 async fn milestone_update(
     state: &AppState,
     params: MilestoneUpdateParams,
+    actor: &str,
 ) -> Result<Value, JsonRpcError> {
     let updated = state
         .milestone_store
@@ -4152,6 +4299,7 @@ async fn milestone_update(
                 due_us: params.due_us,
                 state: params.state,
             },
+            Some(EventHook::new(EventKind::MilestoneUpdated, actor)),
         )
         .await
         .map_err(|error| milestone_store_error("milestones.update write", error))?;
@@ -4166,14 +4314,19 @@ async fn milestone_update(
 
 /// `milestones.delete`: delete one catalog milestone and CLEAR the field on
 /// every request naming it in the same write transaction; the answer says
-/// how many. An unknown name is the typed 404.
+/// how many. An unknown name is the typed 404. The `milestone.deleted`
+/// event rides that transaction.
 async fn milestone_delete(
     state: &AppState,
     params: MilestoneDeleteParams,
+    actor: &str,
 ) -> Result<Value, JsonRpcError> {
     let cleared = state
         .milestone_store
-        .delete(&params.name)
+        .delete(
+            &params.name,
+            Some(EventHook::new(EventKind::MilestoneDeleted, actor)),
+        )
         .await
         .map_err(|error| internal_error("milestones.delete write", error))?;
     let Some(cleared_requests) = cleared else {
@@ -4268,14 +4421,21 @@ fn people_store_error(context: &str, error: anyhow::Error) -> JsonRpcError {
 /// `prs.assignee.set`: assign one request to an identity, or unassign it,
 /// in one write transaction that also checks the user registry. An unknown
 /// request is the typed 404; an unknown user is INVALID_PARAMS naming them
-/// and the record stands untouched. The answer is the stored `PrRecord`.
+/// and the record stands untouched. The answer is the stored `PrRecord`. A
+/// changed assignee appends `assignee.set` in the same transaction.
 async fn pr_assignee_set(
     state: &AppState,
     params: PrAssigneeSetParams,
+    actor: &str,
 ) -> Result<Value, JsonRpcError> {
-    let updated = pr_people::set_assignee(state, params.number, params.assignee.as_deref())
-        .await
-        .map_err(|error| people_store_error("prs.assignee.set write", error))?;
+    let updated = pr_people::set_assignee(
+        state,
+        params.number,
+        params.assignee.as_deref(),
+        Some(EventHook::new(EventKind::AssigneeSet, actor)),
+    )
+    .await
+    .map_err(|error| people_store_error("prs.assignee.set write", error))?;
     match updated {
         Some(record) => wire_result(&record, "prs.assignee.set"),
         None => Err(not_found_error(format!(
@@ -4290,10 +4450,12 @@ async fn pr_assignee_set(
 /// request is the typed 404; an unknown user, the request's own author,
 /// or more than [MAX_REVIEWERS] raw entries is INVALID_PARAMS naming the
 /// reason and the stored list stands untouched. The answer is the stored
-/// `PrRecord` (the list distinct and sorted).
+/// `PrRecord` (the list distinct and sorted). A changed list appends
+/// `reviewers.set` in the same transaction.
 async fn pr_reviewers_set(
     state: &AppState,
     params: PrReviewersSetParams,
+    actor: &str,
 ) -> Result<Value, JsonRpcError> {
     if params.reviewers.len() > MAX_REVIEWERS {
         return Err(JsonRpcError::invalid_params(&format!(
@@ -4301,9 +4463,14 @@ async fn pr_reviewers_set(
             params.reviewers.len()
         )));
     }
-    let updated = pr_people::set_reviewers(state, params.number, &params.reviewers)
-        .await
-        .map_err(|error| people_store_error("prs.reviewers.set write", error))?;
+    let updated = pr_people::set_reviewers(
+        state,
+        params.number,
+        &params.reviewers,
+        Some(EventHook::new(EventKind::ReviewersSet, actor)),
+    )
+    .await
+    .map_err(|error| people_store_error("prs.reviewers.set write", error))?;
     match updated {
         Some(record) => wire_result(&record, "prs.reviewers.set"),
         None => Err(not_found_error(format!(
@@ -4463,7 +4630,8 @@ async fn issues_get(state: &AppState, params: IssueNumberParams) -> Result<Value
 
 /// `issues.create`: open one issue as the connection identity (the author is
 /// never client-sent). A refused project / title / body is INVALID_PARAMS
-/// carrying the store's message and writes nothing.
+/// carrying the store's message and writes nothing. The `issue.created`
+/// event rides the create's transaction.
 async fn issue_create(
     state: &AppState,
     params: IssueCreateParams,
@@ -4477,6 +4645,7 @@ async fn issue_create(
             &params.body,
             author,
             jiff::Timestamp::now().as_microsecond(),
+            Some(EventHook::new(EventKind::IssueCreated, author)),
         )
         .await
         .map_err(|error| issue_store_error("issues.create write", error))?;
@@ -4487,8 +4656,13 @@ async fn issue_create(
 /// keep); a field equal to the stored value and a no-field call are no-ops
 /// that leave `updated_us` alone, a REAL change bumps it. An unknown issue is
 /// the typed 404 (checked first); a refused field is INVALID_PARAMS and
-/// changes nothing.
-async fn issue_update(state: &AppState, params: IssueUpdateParams) -> Result<Value, JsonRpcError> {
+/// changes nothing. A real change appends `issue.updated` in the same
+/// transaction; a no-op appends nothing.
+async fn issue_update(
+    state: &AppState,
+    params: IssueUpdateParams,
+    actor: &str,
+) -> Result<Value, JsonRpcError> {
     // The typed 404 wins over a refused field: an unknown issue names itself
     // first, exactly like `issues.labels.set` (a caller looking at #999
     // hears "not found", not "title is blank", whichever way it is wrong).
@@ -4508,6 +4682,7 @@ async fn issue_update(state: &AppState, params: IssueUpdateParams) -> Result<Val
             params.title.as_deref(),
             params.body.as_deref(),
             jiff::Timestamp::now().as_microsecond(),
+            Some(EventHook::new(EventKind::IssueUpdated, actor)),
         )
         .await
         .map_err(|error| issue_store_error("issues.update write", error))?;
@@ -4519,19 +4694,28 @@ async fn issue_update(state: &AppState, params: IssueUpdateParams) -> Result<Val
 
 /// `issues.close` / `issues.reopen`: set the issue's state. Closing a closed
 /// issue (or reopening an open one) returns the same record unchanged; a real
-/// transition bumps `updated_us`. An unknown issue is the typed 404.
+/// transition bumps `updated_us` and appends `issue.closed` /
+/// `issue.reopened` in the same transaction. An unknown issue is the typed
+/// 404.
 async fn issue_set_state(
     state: &AppState,
     params: IssueNumberParams,
     target: &str,
     method: &str,
+    actor: &str,
 ) -> Result<Value, JsonRpcError> {
+    let kind = if target == "closed" {
+        EventKind::IssueClosed
+    } else {
+        EventKind::IssueReopened
+    };
     let updated = state
         .issue_store
         .set_state(
             params.number,
             target,
             jiff::Timestamp::now().as_microsecond(),
+            Some(EventHook::new(kind, actor)),
         )
         .await
         .map_err(|error| issue_store_error(&format!("{method} write"), error))?;
@@ -4543,7 +4727,8 @@ async fn issue_set_state(
 
 /// `issues.comments.create`: append a comment as the connection identity. The
 /// body is trimmed, non-empty and at most [MAX_COMMENT_BYTES]; a refused body
-/// is INVALID_PARAMS, an unknown issue the typed 404.
+/// is INVALID_PARAMS, an unknown issue the typed 404. The `comment.created`
+/// event rides the comment's transaction.
 async fn issue_comment_create(
     state: &AppState,
     params: IssueCommentCreateParams,
@@ -4567,6 +4752,7 @@ async fn issue_comment_create(
             author,
             &params.body,
             jiff::Timestamp::now().as_microsecond(),
+            Some(EventHook::new(EventKind::CommentCreated, author)),
         )
         .await
         .map_err(|error| issue_store_error("issues.comments.create write", error))?;
@@ -4893,6 +5079,54 @@ async fn search_query(
     )
 }
 
+// --- activity: the server-side log ------------------------------------------
+//
+// `activity.events` has no REST twin: the log is this lane's. The
+// conventions hold -- ONE named object in, a [wire_result]-typed struct out
+// -- and a refusal the store states itself (a malformed or unknown cursor)
+// is INVALID_PARAMS carrying its message, like the label / milestone groups.
+
+/// Map an event-store failure: a stated refusal (the cursor) is the caller's
+/// INVALID_PARAMS with the store's message; anything else is the server's
+/// internal error.
+fn activity_store_error(context: &str, error: anyhow::Error) -> JsonRpcError {
+    match event_store::refusal_message(&error) {
+        Some(message) => JsonRpcError::invalid_params(&message),
+        None => internal_error(context, error),
+    }
+}
+
+/// `activity.events`: the newest events, newest first, one page at a time.
+/// `limit` defaults to [event_store::DEFAULT_ACTIVITY_LIMIT] and must be
+/// 1..=[event_store::MAX_ACTIVITY_LIMIT]; `before` is a cursor id answering
+/// only events strictly older than that row.
+async fn activity_events(
+    state: &AppState,
+    params: ActivityEventsParams,
+    users_admin: bool,
+) -> Result<Value, JsonRpcError> {
+    let limit = params.limit.unwrap_or(event_store::DEFAULT_ACTIVITY_LIMIT);
+    if limit == 0 || limit > event_store::MAX_ACTIVITY_LIMIT {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "limit must be 1..={}",
+            event_store::MAX_ACTIVITY_LIMIT
+        )));
+    }
+    let (mut events, next) = state
+        .event_store
+        .list(limit, params.before.as_deref())
+        .await
+        .map_err(|error| activity_store_error("activity.events read", error))?;
+    // Account events (who was created/deleted, and by which admin) are the
+    // same class of fact `users.list` gates: a role that may not list
+    // accounts does not read them here either. The page's next cursor is
+    // still the store's -- a short page is honest, the cursor walks on.
+    if !users_admin {
+        events.retain(|event| !event.kind.starts_with("user."));
+    }
+    wire_result(&ActivityEventsResult { events, next }, "activity.events")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4933,7 +5167,7 @@ mod tests {
         let state = AppState::new(db).with_api_token(TOKEN.to_string());
         let (_entry, reader_token) = state
             .user_registry
-            .create("viewer", "reader")
+            .create("viewer", "reader", None)
             .await
             .unwrap();
         let seed = state.clone();
@@ -6813,6 +7047,7 @@ mod tests {
             "repos.refs.list",
             "repos.commits",
             "search.query",
+            "activity.events",
         ] {
             assert_eq!(required_capability(method), Capability::Read, "{method}");
         }
@@ -6979,6 +7214,7 @@ mod tests {
             "search.query",
             "repos.refs.list",
             "repos.commits",
+            "activity.events",
         ];
         expected.sort_unstable();
         assert_eq!(names, expected);
@@ -7012,7 +7248,11 @@ mod tests {
     /// review lane admits beside the bootstrap admin.
     async fn fixture_with_operator() -> (tempfile::TempDir, Router, String, String, AppState) {
         let (tmp, app, reader, state) = fixture().await;
-        let (_entry, operator) = state.user_registry.create("op", "operator").await.unwrap();
+        let (_entry, operator) = state
+            .user_registry
+            .create("op", "operator", None)
+            .await
+            .unwrap();
         (tmp, app, reader, operator, state)
     }
 
@@ -7337,8 +7577,16 @@ mod tests {
         // The PR creator is `lab` (put_pr); give that name a token so the
         // self-approval case can be driven through the lane.
         let number = put_pr(&state, &base_snap.0, "feat-x", "open", None).await;
-        let (_lab, lab) = state.user_registry.create("lab", "operator").await.unwrap();
-        let (_bob, bob) = state.user_registry.create("bob", "operator").await.unwrap();
+        let (_lab, lab) = state
+            .user_registry
+            .create("lab", "operator", None)
+            .await
+            .unwrap();
+        let (_bob, bob) = state
+            .user_registry
+            .create("bob", "operator", None)
+            .await
+            .unwrap();
 
         let submit = |token: &str, verdict: &str| {
             let app = app.clone();
@@ -7446,7 +7694,11 @@ mod tests {
         put_workspace(&state, "master", &base_snap).await;
         put_workspace(&state, "feat-x", &head_snap).await;
         let number = put_pr(&state, &base_snap.0, "feat-x", "open", None).await;
-        let (_bob, bob) = state.user_registry.create("bob", "operator").await.unwrap();
+        let (_bob, bob) = state
+            .user_registry
+            .create("bob", "operator", None)
+            .await
+            .unwrap();
         let (status, body) = post(
             &app,
             RPC_PATH,
@@ -7513,7 +7765,11 @@ mod tests {
         let snap = put_snapshot(&state, &tree, "master", 1000).await;
         put_workspace(&state, "master", &snap).await;
         put_workspace(&state, "feat-x", &snap).await;
-        let (_lab, lab) = state.user_registry.create("lab", "operator").await.unwrap();
+        let (_lab, lab) = state
+            .user_registry
+            .create("lab", "operator", None)
+            .await
+            .unwrap();
 
         // `prs.create` as lab: the record is created_by the CONNECTION,
         // whatever the params say.
@@ -7605,7 +7861,11 @@ mod tests {
     async fn review_summary_reports_stale_verdicts_after_the_head_moves() {
         let (_tmp, app, _reader, state) = fixture().await;
         let number = seed_gated_pr(&state, vec![blob_entry("a.txt", "111")]).await;
-        let (_bob, bob) = state.user_registry.create("bob", "operator").await.unwrap();
+        let (_bob, bob) = state
+            .user_registry
+            .create("bob", "operator", None)
+            .await
+            .unwrap();
 
         let submit = |token: &str, verdict: &str| {
             let app = app.clone();
@@ -7708,10 +7968,14 @@ mod tests {
     async fn a_change_request_from_an_older_head_still_blocks() {
         let (_tmp, app, _reader, state) = fixture().await;
         let number = seed_gated_pr(&state, vec![blob_entry("a.txt", "111")]).await;
-        let (_bob, bob) = state.user_registry.create("bob", "operator").await.unwrap();
+        let (_bob, bob) = state
+            .user_registry
+            .create("bob", "operator", None)
+            .await
+            .unwrap();
         let (_carol, carol) = state
             .user_registry
-            .create("carol", "operator")
+            .create("carol", "operator", None)
             .await
             .unwrap();
 
@@ -7953,7 +8217,7 @@ mod tests {
         let head = head_tree_hash(state, "feat-x").await;
         state
             .review_store
-            .set_review(number, reviewer, ReviewVerdict::Approved, &head, 1)
+            .set_review(number, reviewer, ReviewVerdict::Approved, &head, 1, None)
             .await
             .unwrap();
     }
@@ -8471,7 +8735,7 @@ mod tests {
         let number = put_pr(&state, &snap.0, "feat-x", "merged", None).await;
         state
             .review_store
-            .add_comment(number, "op", "landed", 5)
+            .add_comment(number, "op", "landed", 5, None)
             .await
             .unwrap();
         let (status, body) = post(
@@ -8876,12 +9140,12 @@ mod tests {
     async fn seed_labels(state: &AppState) -> u64 {
         state
             .label_store
-            .create("bug", "#dc2626", Some("something is broken"))
+            .create("bug", "#dc2626", Some("something is broken"), None)
             .await
             .unwrap();
         state
             .label_store
-            .create("docs", "#059669", None)
+            .create("docs", "#059669", None, None)
             .await
             .unwrap();
         seed_reviewable_pr(state).await
@@ -9295,12 +9559,13 @@ mod tests {
                 "Version 1",
                 Some("first cut"),
                 Some(1_800_000_000_000_000),
+                None,
             )
             .await
             .unwrap();
         state
             .milestone_store
-            .create("v2", "Version 2", None, None)
+            .create("v2", "Version 2", None, None, None)
             .await
             .unwrap();
         seed_reviewable_pr(state).await
@@ -9741,7 +10006,7 @@ mod tests {
         // Re-creating the name must not resurrect it on any request.
         state
             .milestone_store
-            .create("v1", "Version one again", None, None)
+            .create("v1", "Version one again", None, None, None)
             .await
             .unwrap();
         let record = body_get(&app, "prs.get", json!({ "number": first })).await;
@@ -9763,7 +10028,7 @@ mod tests {
         // A milestone no request names deletes with a zero count.
         state
             .milestone_store
-            .create("v3", "Version 3", None, None)
+            .create("v3", "Version 3", None, None, None)
             .await
             .unwrap();
         let (status, body) = post(
@@ -10166,23 +10431,28 @@ mod tests {
         let first = seed_reviewable_pr(&state).await;
         let second = seed_reviewable_pr(&state).await;
         let third = seed_reviewable_pr(&state).await;
-        pr_people::set_assignee(&state, first, Some("viewer"))
+        pr_people::set_assignee(&state, first, Some("viewer"), None)
             .await
             .unwrap()
             .unwrap();
-        pr_people::set_reviewers(&state, first, &["op".to_string()])
+        pr_people::set_reviewers(&state, first, &["op".to_string()], None)
             .await
             .unwrap()
             .unwrap();
-        pr_people::set_assignee(&state, second, Some("viewer"))
+        pr_people::set_assignee(&state, second, Some("viewer"), None)
             .await
             .unwrap()
             .unwrap();
-        pr_people::set_reviewers(&state, second, &["op".to_string(), "bootstrap".to_string()])
-            .await
-            .unwrap()
-            .unwrap();
-        pr_people::set_assignee(&state, third, Some("op"))
+        pr_people::set_reviewers(
+            &state,
+            second,
+            &["op".to_string(), "bootstrap".to_string()],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        pr_people::set_assignee(&state, third, Some("op"), None)
             .await
             .unwrap()
             .unwrap();
@@ -10465,7 +10735,12 @@ mod tests {
 
         // Deleting a user through the store clears both fields in the same
         // transaction and reports both counts.
-        let viewer = state.user_registry.delete("viewer").await.unwrap().unwrap();
+        let viewer = state
+            .user_registry
+            .delete("viewer", None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             viewer,
             PeopleCascade {
@@ -10517,7 +10792,11 @@ mod tests {
         // A user re-created under the same name must not resurrect on any
         // request that named them: the FIELDS are gone, not hidden. The
         // re-created name is assignable again.
-        state.user_registry.create("op", "operator").await.unwrap();
+        state
+            .user_registry
+            .create("op", "operator", None)
+            .await
+            .unwrap();
         let record = body_get(&app, "prs.get", json!({ "number": first })).await;
         assert_eq!(record["result"]["assignee"], JsonValue::Null, "{record}");
         let listed = body_get(&app, "prs.list", json!({ "assignee": "op" })).await;
@@ -10574,20 +10853,32 @@ mod tests {
         // verdict and one comment went with the operator.
         state
             .user_registry
-            .create("dana", "operator")
+            .create("dana", "operator", None)
             .await
             .unwrap();
         state
             .review_store
-            .set_review(number, "dana", ReviewVerdict::Approved, &"x".repeat(64), 1)
+            .set_review(
+                number,
+                "dana",
+                ReviewVerdict::Approved,
+                &"x".repeat(64),
+                1,
+                None,
+            )
             .await
             .unwrap();
         state
             .review_store
-            .add_comment(number, "dana", "one more", 2)
+            .add_comment(number, "dana", "one more", 2, None)
             .await
             .unwrap();
-        let dana = state.user_registry.delete("dana").await.unwrap().unwrap();
+        let dana = state
+            .user_registry
+            .delete("dana", None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(dana.verdicts, 1, "one verdict cleared");
         assert_eq!(dana.comments, 1, "one comment cleared");
     }
@@ -10610,7 +10901,7 @@ mod tests {
         let (_tmp, app, reader, _operator, state) = fixture_with_operator().await;
         let issue = state
             .issue_store
-            .create("demo", "First issue", "the body", "ada", 1)
+            .create("demo", "First issue", "the body", "ada", 1, None)
             .await
             .unwrap();
 
@@ -10914,27 +11205,27 @@ mod tests {
         let (_tmp, app, reader, _operator, state) = fixture_with_operator().await;
         let a = state
             .issue_store
-            .create("demo", "a", "", "ada", 1)
+            .create("demo", "a", "", "ada", 1, None)
             .await
             .unwrap();
         let b = state
             .issue_store
-            .create("other", "b", "", "ada", 2)
+            .create("other", "b", "", "ada", 2, None)
             .await
             .unwrap();
         let c = state
             .issue_store
-            .create("demo", "c", "", "ada", 3)
+            .create("demo", "c", "", "ada", 3, None)
             .await
             .unwrap();
         state
             .issue_store
-            .set_state(b.number, "closed", 4)
+            .set_state(b.number, "closed", 4, None)
             .await
             .unwrap();
         state
             .issue_store
-            .set_state(c.number, "closed", 5)
+            .set_state(c.number, "closed", 5, None)
             .await
             .unwrap();
 
@@ -11002,6 +11293,7 @@ mod tests {
                     "",
                     "ada",
                     10 + index as i64,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -11222,17 +11514,17 @@ mod tests {
             .number;
         state
             .issue_store
-            .create("demo", "calm", "the zephyr notes", "ada", 1)
+            .create("demo", "calm", "the zephyr notes", "ada", 1, None)
             .await
             .unwrap();
         state
             .label_store
-            .create("breeze", "#112233", Some("zephyr tag"))
+            .create("breeze", "#112233", Some("zephyr tag"), None)
             .await
             .unwrap();
         state
             .milestone_store
-            .create("gust", "spring release", Some("zephyr plan"), None)
+            .create("gust", "spring release", Some("zephyr plan"), None, None)
             .await
             .unwrap();
         state
@@ -11253,7 +11545,7 @@ mod tests {
             .unwrap();
         state
             .user_registry
-            .create("zephyr-fan", "reader")
+            .create("zephyr-fan", "reader", None)
             .await
             .unwrap();
         request
@@ -11367,7 +11659,7 @@ mod tests {
             put_pr(&state, "noa_empty", "feat", "open", None).await;
             state
                 .issue_store
-                .create("demo", "quiet", "", "ada", 1)
+                .create("demo", "quiet", "", "ada", 1, None)
                 .await
                 .unwrap();
         }
@@ -11396,7 +11688,7 @@ mod tests {
         for index in 0..seeded {
             state
                 .label_store
-                .create(&format!("cap-{index}"), "#112233", None)
+                .create(&format!("cap-{index}"), "#112233", None, None)
                 .await
                 .unwrap();
             state
@@ -11633,7 +11925,11 @@ mod tests {
     #[tokio::test]
     async fn search_reads_the_account_corpus_only_for_an_admin() {
         let (_tmp, app, reader, state) = fixture().await;
-        let (_entry, operator) = state.user_registry.create("op", "operator").await.unwrap();
+        let (_entry, operator) = state
+            .user_registry
+            .create("op", "operator", None)
+            .await
+            .unwrap();
         seed_searchable(&state).await;
 
         for token in [&reader, &operator] {
@@ -11652,6 +11948,688 @@ mod tests {
             json!([{ "name": "zephyr-fan", "role": "reader" }]),
             "{result}"
         );
+    }
+
+    // --- activity: the server-side log ---
+
+    /// One page of the activity log through the POST lane.
+    async fn activity(app: &Router, token: &str, params: JsonValue) -> JsonValue {
+        let (status, body) =
+            post(app, RPC_PATH, call("activity.events", params), Some(token)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("error").is_none(), "{body}");
+        body["result"].clone()
+    }
+
+    /// Every event of the log, OLDEST first: the pages walk back to the
+    /// start through each `next`, so a paging fault would show up here as
+    /// a missing or doubled row.
+    async fn activity_log(app: &Router, token: &str) -> Vec<JsonValue> {
+        let mut all = Vec::new();
+        let mut before = JsonValue::Null;
+        loop {
+            let mut params = json!({});
+            if !before.is_null() {
+                params["before"] = before.clone();
+            }
+            let page = activity(app, token, params).await;
+            all.extend(page["events"].as_array().cloned().unwrap_or_default());
+            match page["next"].as_str() {
+                Some(next) => before = JsonValue::String(next.to_string()),
+                None => {
+                    all.reverse();
+                    return all;
+                }
+            }
+        }
+    }
+
+    /// The `(kind, actor, subject)` of each event, in the order given.
+    fn triples(events: &[JsonValue]) -> Vec<(String, String, String)> {
+        events
+            .iter()
+            .map(|event| {
+                (
+                    event["kind"].as_str().unwrap().to_string(),
+                    event["actor"].as_str().unwrap().to_string(),
+                    event["subject"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// One write call through the lane, asserting it succeeded.
+    async fn write(app: &Router, token: &str, method: &str, params: JsonValue) -> JsonValue {
+        let (status, body) = post(app, RPC_PATH, call(method, params), Some(token)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("error").is_none(), "{method}: {body}");
+        body["result"].clone()
+    }
+
+    /// A reader reads the log (a read capability), one page at a time: the
+    /// default page is 60, `next` names the page's last row, and the page
+    /// behind it holds only older rows.
+    #[tokio::test]
+    async fn a_reader_reads_the_activity_log_in_default_pages() {
+        let (_tmp, app, reader, state) = fixture().await;
+        assert_eq!(
+            activity(&app, &reader, json!({})).await,
+            json!({ "events": [], "next": null }),
+            "a fresh server has an empty log"
+        );
+        for index in 1..=61u64 {
+            state
+                .event_store
+                .record(
+                    EventKind::LabelCreated,
+                    "ada",
+                    &format!("label:l{index}"),
+                    &format!("label {index}"),
+                    index as i64,
+                )
+                .await
+                .unwrap();
+        }
+        let page = activity(&app, &reader, json!({})).await;
+        let events = page["events"].as_array().unwrap();
+        assert_eq!(events.len(), event_store::DEFAULT_ACTIVITY_LIMIT);
+        assert_eq!(events[0]["title"], "label 61", "newest first");
+        assert_eq!(events[0]["id"], "0:61");
+        assert_eq!(
+            page["next"],
+            json!(events[59]["id"]),
+            "the cursor is the page's last row"
+        );
+        // Older rows only, and no trailing empty page behind them.
+        let older = activity(&app, &reader, json!({ "before": events[59]["id"] })).await;
+        assert_eq!(older["events"].as_array().unwrap().len(), 1);
+        assert_eq!(older["events"][0]["title"], "label 1");
+        assert_eq!(older["next"], json!(null));
+        assert_eq!(activity_log(&app, &reader).await.len(), 61);
+
+        // Account events are gated by the users.list capability: a reader's
+        // page drops them, the admin sees them.
+        state
+            .event_store
+            .record(
+                EventKind::UserCreated,
+                "bootstrap",
+                "user:dana",
+                "dana",
+                9_999,
+            )
+            .await
+            .unwrap();
+        let reader_page = activity(&app, &reader, json!({})).await;
+        assert!(
+            reader_page["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|event| !event["kind"].as_str().unwrap().starts_with("user.")),
+            "a reader does not read account events: {reader_page}"
+        );
+        let admin_page = activity(&app, TOKEN, json!({ "limit": 1 })).await;
+        assert_eq!(
+            admin_page["events"][0]["kind"], "user.created",
+            "{admin_page}"
+        );
+        assert_eq!(admin_page["events"][0]["actor"], "bootstrap");
+    }
+
+    /// Every request write appends exactly its event: the create (in the
+    /// create's own transaction, attributed to the CONNECTION identity over
+    /// the body's text), a verdict, a comment, the merge (after the write,
+    /// the merger's name) and a close (after the write).
+    #[tokio::test]
+    async fn request_writes_each_append_their_event() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let (_entry, op) = state
+            .user_registry
+            .create("op", "operator", None)
+            .await
+            .unwrap();
+        let (_entry, bob) = state
+            .user_registry
+            .create("bob", "operator", None)
+            .await
+            .unwrap();
+        let policy = put_blob(&state, b"[merge]\nrequired_approvals = 1\n".to_vec()).await;
+        let tree = put_tree(
+            &state,
+            vec![
+                blob_entry("a.txt", "111"),
+                blob_entry(".noa/policy.toml", &policy),
+            ],
+        )
+        .await;
+        let snap = put_snapshot(&state, &tree, "master", 1000).await;
+        put_workspace(&state, "master", &snap).await;
+        put_workspace(&state, "feat-x", &snap).await;
+
+        let create = |title: &str| {
+            json!({
+                "title": title,
+                "body": "",
+                "base": "master",
+                "head": "feat-x",
+                "author": "noa",
+                "created_by": "ghost",
+                "repo": "demo",
+            })
+        };
+        let landed = write(&app, &op, "prs.create", create("Glider")).await["number"]
+            .as_u64()
+            .unwrap();
+        write(
+            &app,
+            &bob,
+            "prs.review.submit",
+            json!({ "number": landed, "verdict": "approved" }),
+        )
+        .await;
+        write(
+            &app,
+            &bob,
+            "prs.comments.create",
+            json!({ "number": landed, "body": "looks good" }),
+        )
+        .await;
+        assert_eq!(
+            write(
+                &app,
+                TOKEN,
+                "prs.merge",
+                json!({ "number": landed, "squash": true })
+            )
+            .await["state"],
+            "merged"
+        );
+        let retired = write(&app, &op, "prs.create", create("Drifter")).await["number"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            write(&app, &op, "prs.close", json!({ "number": retired })).await["state"],
+            "closed"
+        );
+
+        let events = activity_log(&app, TOKEN).await;
+        assert_eq!(
+            triples(&events),
+            [
+                (
+                    "merge_request.created".to_string(),
+                    "op".to_string(),
+                    format!("merge_request:demo:{landed}")
+                ),
+                (
+                    "review.submitted".to_string(),
+                    "bob".to_string(),
+                    format!("merge_request:demo:{landed}")
+                ),
+                (
+                    "comment.created".to_string(),
+                    "bob".to_string(),
+                    format!("merge_request:demo:{landed}")
+                ),
+                (
+                    "merge_request.merged".to_string(),
+                    "bootstrap".to_string(),
+                    format!("merge_request:demo:{landed}")
+                ),
+                (
+                    "merge_request.created".to_string(),
+                    "op".to_string(),
+                    format!("merge_request:demo:{retired}")
+                ),
+                (
+                    "merge_request.closed".to_string(),
+                    "op".to_string(),
+                    format!("merge_request:demo:{retired}")
+                ),
+            ]
+        );
+        // The title is the record's own; a comment's event is titled with
+        // the request it was posted on, not the comment body.
+        assert_eq!(events[0]["title"], "Glider");
+        assert_eq!(events[2]["title"], "Glider");
+        assert_eq!(events[5]["title"], "Drifter");
+        assert!(
+            events[3]["created_us"].as_i64().unwrap() > 1_000_000_000_000_000,
+            "stamped in microseconds since the epoch"
+        );
+
+        // The idempotent re-close appends nothing.
+        write(&app, &op, "prs.close", json!({ "number": retired })).await;
+        assert_eq!(activity_log(&app, TOKEN).await.len(), 6);
+    }
+
+    /// Every issue write appends its event on `issue:<n>`, titled with the
+    /// issue's title as it stood; a no-op appends nothing.
+    #[tokio::test]
+    async fn issue_writes_each_append_their_event() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let (_entry, op) = state
+            .user_registry
+            .create("op", "operator", None)
+            .await
+            .unwrap();
+        let issue = write(
+            &app,
+            &op,
+            "issues.create",
+            json!({ "project": "demo", "title": "Calm skies", "body": "" }),
+        )
+        .await;
+        let number = issue["number"].as_u64().unwrap();
+        assert_eq!(number, 1);
+        write(
+            &app,
+            &op,
+            "issues.update",
+            json!({ "number": number, "title": "Calm skies, later" }),
+        )
+        .await;
+        write(
+            &app,
+            &op,
+            "issues.comments.create",
+            json!({ "number": number, "body": "first" }),
+        )
+        .await;
+        write(&app, &op, "issues.close", json!({ "number": number })).await;
+        write(&app, &op, "issues.reopen", json!({ "number": number })).await;
+
+        let events = activity_log(&app, TOKEN).await;
+        assert_eq!(
+            triples(&events),
+            [
+                (
+                    "issue.created".to_string(),
+                    "op".to_string(),
+                    "issue:1".to_string()
+                ),
+                (
+                    "issue.updated".to_string(),
+                    "op".to_string(),
+                    "issue:1".to_string()
+                ),
+                (
+                    "comment.created".to_string(),
+                    "op".to_string(),
+                    "issue:1".to_string()
+                ),
+                (
+                    "issue.closed".to_string(),
+                    "op".to_string(),
+                    "issue:1".to_string()
+                ),
+                (
+                    "issue.reopened".to_string(),
+                    "op".to_string(),
+                    "issue:1".to_string()
+                ),
+            ]
+        );
+        assert_eq!(events[0]["title"], "Calm skies");
+        assert_eq!(
+            events[1]["title"], "Calm skies, later",
+            "the title as it stood after the edit"
+        );
+        assert_eq!(
+            events[2]["title"], "Calm skies, later",
+            "a comment is titled with its issue"
+        );
+
+        // Equal fields and the state it already holds are no-ops: no events.
+        write(
+            &app,
+            &op,
+            "issues.update",
+            json!({ "number": number, "title": "Calm skies, later" }),
+        )
+        .await;
+        write(&app, &op, "issues.reopen", json!({ "number": number })).await;
+        assert_eq!(activity_log(&app, TOKEN).await.len(), 5);
+    }
+
+    /// The catalog and people writes each append their event on the row's
+    /// own subject; a write that moves nothing appends none.
+    #[tokio::test]
+    async fn catalog_and_people_writes_each_append_their_event() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let (_entry, _bob) = state
+            .user_registry
+            .create("bob", "operator", None)
+            .await
+            .unwrap();
+        let tree = put_tree(&state, vec![blob_entry("a.txt", "111")]).await;
+        let snap = put_snapshot(&state, &tree, "master", 1000).await;
+        let number = put_pr(&state, &snap.0, "feat-x", "open", None).await;
+
+        write(
+            &app,
+            TOKEN,
+            "labels.create",
+            json!({ "name": "bug", "color": "#dc2626" }),
+        )
+        .await;
+        write(
+            &app,
+            TOKEN,
+            "milestones.create",
+            json!({ "name": "v1", "title": "Version 1" }),
+        )
+        .await;
+        write(
+            &app,
+            TOKEN,
+            "milestones.update",
+            json!({ "name": "v1", "title": "Version one" }),
+        )
+        .await;
+        write(
+            &app,
+            TOKEN,
+            "prs.assignee.set",
+            json!({ "number": number, "assignee": "bob" }),
+        )
+        .await;
+        write(
+            &app,
+            TOKEN,
+            "prs.reviewers.set",
+            json!({ "number": number, "reviewers": ["bob"] }),
+        )
+        .await;
+        // An update that names no field: the store finds the row unchanged
+        // and appends nothing.
+        write(&app, TOKEN, "milestones.update", json!({ "name": "v1" })).await;
+        write(&app, TOKEN, "milestones.delete", json!({ "name": "v1" })).await;
+        write(&app, TOKEN, "labels.delete", json!({ "name": "bug" })).await;
+
+        let subject = format!("merge_request:default:{number}");
+        assert_eq!(
+            triples(&activity_log(&app, TOKEN).await),
+            [
+                (
+                    "label.created".to_string(),
+                    "bootstrap".to_string(),
+                    "label:bug".to_string()
+                ),
+                (
+                    "milestone.created".to_string(),
+                    "bootstrap".to_string(),
+                    "milestone:v1".to_string()
+                ),
+                (
+                    "milestone.updated".to_string(),
+                    "bootstrap".to_string(),
+                    "milestone:v1".to_string()
+                ),
+                (
+                    "assignee.set".to_string(),
+                    "bootstrap".to_string(),
+                    subject.clone()
+                ),
+                (
+                    "reviewers.set".to_string(),
+                    "bootstrap".to_string(),
+                    subject.clone()
+                ),
+                (
+                    "milestone.deleted".to_string(),
+                    "bootstrap".to_string(),
+                    "milestone:v1".to_string()
+                ),
+                (
+                    "label.deleted".to_string(),
+                    "bootstrap".to_string(),
+                    "label:bug".to_string()
+                ),
+            ]
+        );
+        let events = activity_log(&app, TOKEN).await;
+        assert_eq!(events[2]["title"], "Version one");
+        assert_eq!(events[5]["title"], "Version one", "titled as it stood");
+        assert_eq!(events[6]["title"], "bug", "a label is titled with its name");
+        assert_eq!(
+            events[3]["title"], "diff fixture",
+            "the request's own title"
+        );
+
+        // The same assignee, the same reviewers, an empty milestone update
+        // and an unknown label are no-ops: nothing appended.
+        write(
+            &app,
+            TOKEN,
+            "prs.assignee.set",
+            json!({ "number": number, "assignee": "bob" }),
+        )
+        .await;
+        write(
+            &app,
+            TOKEN,
+            "prs.reviewers.set",
+            json!({ "number": number, "reviewers": ["bob"] }),
+        )
+        .await;
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("labels.delete", json!({ "name": "nope" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS);
+        assert_eq!(activity_log(&app, TOKEN).await.len(), 7);
+    }
+
+    /// The close and merge REST routes carry the middleware identity into the
+    /// after-write event: a close through /api/v1 with an operator token is
+    /// attributed to that operator, not to system and not to the RPC lane's
+    /// bootstrap.
+    #[tokio::test]
+    async fn close_and_merge_record_the_rest_identity() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let (_entry, op) = state
+            .user_registry
+            .create("op", "operator", None)
+            .await
+            .unwrap();
+        let tree = put_tree(&state, vec![blob_entry("a.txt", "111")]).await;
+        let snap = put_snapshot(&state, &tree, "master", 1000).await;
+        put_workspace(&state, "master", &snap).await;
+        put_workspace(&state, "feat-x", &snap).await;
+        let one = put_pr(&state, &snap.0, "feat-x", "open", None).await;
+        let two = put_pr(&state, &snap.0, "feat-x", "open", None).await;
+        let (status, body) = rest(&app, "POST", &format!("/api/v1/prs/{one}/close"), &op).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let merge = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/prs/{two}/merge"))
+                    .header("authorization", format!("Bearer {op}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "squash": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(merge.status(), StatusCode::OK);
+        let events = activity_log(&app, TOKEN).await;
+        assert_eq!(
+            triples(&events),
+            [
+                (
+                    "merge_request.closed".to_string(),
+                    "op".to_string(),
+                    format!("merge_request:default:{one}")
+                ),
+                (
+                    "merge_request.merged".to_string(),
+                    "op".to_string(),
+                    format!("merge_request:default:{two}")
+                ),
+            ]
+        );
+    }
+
+    /// The user writes are REST-only, and append their events there: a NEW
+    /// account is `user.created`, a token rotation of an existing name is
+    /// not, and the delete appends `user.deleted` -- all attributed to the
+    /// admin the middleware resolved.
+    #[tokio::test]
+    async fn user_writes_append_their_events_through_the_rest_lane() {
+        let (_tmp, app, _reader, _state) = fixture().await;
+        let rest = |method: &str, uri: &str, body: Option<JsonValue>| {
+            let app = app.clone();
+            let method = method.to_string();
+            let uri = uri.to_string();
+            async move {
+                let mut request = HttpRequest::builder()
+                    .method(method.as_str())
+                    .uri(uri.as_str())
+                    .header("authorization", format!("Bearer {TOKEN}"));
+                let body = match body {
+                    Some(json) => {
+                        request = request.header("content-type", "application/json");
+                        Body::from(json.to_string())
+                    }
+                    None => Body::empty(),
+                };
+                app.oneshot(request.body(body).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        assert_eq!(
+            rest(
+                "POST",
+                "/api/v1/users",
+                Some(json!({ "name": "dana", "role": "reader" }))
+            )
+            .await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            activity_log(&app, TOKEN).await.len(),
+            1,
+            "the fixture's own seed row recorded nothing"
+        );
+        // A rotation of the same name: not a create.
+        assert_eq!(
+            rest(
+                "POST",
+                "/api/v1/users",
+                Some(json!({ "name": "dana", "role": "operator" }))
+            )
+            .await,
+            StatusCode::CREATED
+        );
+        assert_eq!(activity_log(&app, TOKEN).await.len(), 1);
+        assert_eq!(
+            rest("DELETE", "/api/v1/users/dana", None).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            triples(&activity_log(&app, TOKEN).await),
+            [
+                (
+                    "user.created".to_string(),
+                    "bootstrap".to_string(),
+                    "user:dana".to_string()
+                ),
+                (
+                    "user.deleted".to_string(),
+                    "bootstrap".to_string(),
+                    "user:dana".to_string()
+                ),
+            ]
+        );
+    }
+
+    /// The page refuses a limit out of range and a malformed or unknown
+    /// cursor as INVALID_PARAMS naming why; the ceiling itself is a page.
+    #[tokio::test]
+    async fn activity_events_validates_its_limit_and_cursor() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        for (params, message) in [
+            (json!({ "limit": 0 }), "limit must be 1..=200"),
+            (json!({ "limit": 201 }), "limit must be 1..=200"),
+            (
+                json!({ "before": "not-a-cursor" }),
+                "malformed activity cursor",
+            ),
+            (
+                json!({ "before": "0:0" }),
+                "unknown activity cursor \"0:0\"",
+            ),
+        ] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call("activity.events", params.clone()),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{params}: {body}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{params}: {body}"
+            );
+            assert!(
+                body["error"]["message"].as_str().unwrap().contains(message),
+                "{params}: {body}"
+            );
+        }
+        assert_eq!(
+            (activity(&app, TOKEN, json!({ "limit": 200 })).await)["next"],
+            json!(null)
+        );
+        assert_eq!(
+            (activity(&app, TOKEN, json!({ "limit": 1 })).await)["events"],
+            json!([])
+        );
+
+        // Retention is manual: a pruned day is gone from the page, and a
+        // cursor naming it is refused as unknown rather than answered empty.
+        for day in 1..=3u64 {
+            state
+                .event_store
+                .record(
+                    EventKind::LabelCreated,
+                    "ada",
+                    &format!("label:day{day}"),
+                    &format!("day {day}"),
+                    event_store::DAY_US * day as i64,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(state.event_store.prune_before(3).await.unwrap(), 2);
+        let page = activity(&app, TOKEN, json!({})).await;
+        assert_eq!(page["events"].as_array().unwrap().len(), 1);
+        assert_eq!(page["events"][0]["title"], "day 3");
+        assert_eq!(page["next"], json!(null));
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("activity.events", json!({ "before": "1:1" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown activity cursor"));
     }
 
     /// Binding files the `ts(export_to = ...)` attribute declares into the

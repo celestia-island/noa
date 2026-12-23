@@ -104,3 +104,6 @@ export * from "./issue_labels_set_result";
 export * from "./search_query_params";
 export * from "./search_result";
 export * from "./user_hit";
+export * from "./event_record";
+export * from "./activity_events_params";
+export * from "./activity_events_result";

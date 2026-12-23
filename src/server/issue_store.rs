@@ -27,12 +27,19 @@
 //! [`IssueRefusal`]: the RPC lane maps it to INVALID_PARAMS carrying this
 //! message, never to an opaque 500. An unknown issue is `None`, which the
 //! lane maps to the typed 404.
+//!
+//! The four issue writes are also activity events (slice 6a): a caller that
+//! hands `create` / `update` / `set_state` / `add_comment` an `EventHook`
+//! gets the event appended in the SAME write transaction as the row. A write
+//! that changes nothing (equal fields, the state it already has) appends
+//! none -- the log is what happened, not what was asked.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
+use super::event_store::{issue_subject, EventHook, EventStore};
 use super::label_store::{self, LabelRecord};
 use crate::error::Result;
 
@@ -214,7 +221,9 @@ impl IssueStore {
 
     /// Create one issue with the next sequential number. The title and body
     /// are trimmed (title 1..=200 characters, body at most 64 KiB); the author
-    /// is the connection identity the caller stamps.
+    /// is the connection identity the caller stamps. With a hook, the
+    /// `issue.created` event rides the same transaction (the number it
+    /// names is the one this write assigned).
     pub async fn create(
         &self,
         project: &str,
@@ -222,6 +231,7 @@ impl IssueStore {
         body: &str,
         author: &str,
         now_us: i64,
+        hook: Option<EventHook>,
     ) -> Result<IssueRecord> {
         let project = canonical_project(project)?;
         let title = canonical_title(title)?;
@@ -247,10 +257,32 @@ impl IssueStore {
                 table.insert(number, data.as_slice())?;
                 record
             };
+            if let Some(hook) = &hook {
+                Self::append_event(&txn, hook, &record, now_us)?;
+            }
             txn.commit()?;
             Ok(record)
         })
         .await?
+    }
+
+    /// Append one activity event about an issue inside the caller's
+    /// transaction: the subject is `issue:<number>`, the title the
+    /// issue's own.
+    fn append_event(
+        txn: &redb::WriteTransaction,
+        hook: &EventHook,
+        issue: &IssueRecord,
+        now_us: i64,
+    ) -> Result<()> {
+        EventStore::append_in(
+            txn,
+            hook,
+            &issue_subject(issue.number),
+            &issue.title,
+            now_us,
+        )?;
+        Ok(())
     }
 
     /// One issue by number; `None` when no row holds it.
@@ -308,13 +340,15 @@ impl IssueStore {
     /// given fields are validated BEFORE anything is written, and a REAL
     /// change bumps `updated_us`. Calling it with neither field, or with
     /// values equal to the stored ones, returns the stored record unchanged
-    /// and leaves `updated_us` alone. `None` = no issue by that number.
+    /// and leaves `updated_us` alone (and appends no event). `None` = no
+    /// issue by that number.
     pub async fn update(
         &self,
         number: u64,
         title: Option<&str>,
         body: Option<&str>,
         now_us: i64,
+        hook: Option<EventHook>,
     ) -> Result<Option<IssueRecord>> {
         let title = match title {
             Some(raw) => Some(canonical_title(raw)?),
@@ -359,6 +393,9 @@ impl IssueStore {
                 record.updated_us = now_us;
                 let data = rmp_serde::to_vec_named(&record)?;
                 table.insert(number, data.as_slice())?;
+                if let Some(hook) = &hook {
+                    Self::append_event(&txn, hook, &record, now_us)?;
+                }
                 record
             };
             txn.commit()?;
@@ -369,12 +406,15 @@ impl IssueStore {
 
     /// Set one issue's state (`open` | `closed`). Setting the state it
     /// already has is a no-op that leaves `updated_us` alone; a real
-    /// transition bumps it. An unknown state is refused; `None` = no issue.
+    /// transition bumps it and, with a hook, appends that hook's event
+    /// (`issue.closed` or `issue.reopened`, the caller's to name) in the
+    /// same transaction. An unknown state is refused; `None` = no issue.
     pub async fn set_state(
         &self,
         number: u64,
         state: &str,
         now_us: i64,
+        hook: Option<EventHook>,
     ) -> Result<Option<IssueRecord>> {
         let state = canonical_state(state)?;
         let db = Arc::clone(&self.db);
@@ -394,6 +434,9 @@ impl IssueStore {
                 record.updated_us = now_us;
                 let data = rmp_serde::to_vec_named(&record)?;
                 table.insert(number, data.as_slice())?;
+                if let Some(hook) = &hook {
+                    Self::append_event(&txn, hook, &record, now_us)?;
+                }
                 record
             };
             txn.commit()?;
@@ -404,13 +447,16 @@ impl IssueStore {
 
     /// Append a comment to an issue with the issue's next sequence (trimmed,
     /// non-empty, at most [MAX_ISSUE_COMMENT_BYTES]), atomically. `None` =
-    /// no issue by that number, in which case nothing is written.
+    /// no issue by that number, in which case nothing is written. With a
+    /// hook, the `comment.created` event rides the same transaction,
+    /// titled with the issue's title.
     pub async fn add_comment(
         &self,
         issue: u64,
         author: &str,
         body: &str,
         now_us: i64,
+        hook: Option<EventHook>,
     ) -> Result<Option<IssueComment>> {
         let body = canonical_comment_body(body)?;
         let author = author.to_string();
@@ -418,14 +464,14 @@ impl IssueStore {
         tokio::task::spawn_blocking(move || {
             let txn = db.begin_write()?;
             let comment = {
-                let exists = {
+                let issue_record = {
                     let issues = txn.open_table(ISSUES)?;
-                    let exists = issues.get(issue)?.is_some();
-                    exists
+                    let stored = issues.get(issue)?.map(|guard| guard.value().to_vec());
+                    match stored {
+                        Some(data) => rmp_serde::from_slice::<IssueRecord>(&data)?,
+                        None => return Ok(None),
+                    }
                 };
-                if !exists {
-                    return Ok(None);
-                }
                 let mut table = txn.open_table(ISSUE_COMMENTS)?;
                 let last = table
                     .range((issue, 0)..=(issue, u64::MAX))?
@@ -440,6 +486,9 @@ impl IssueStore {
                 };
                 let data = rmp_serde::to_vec_named(&comment)?;
                 table.insert((issue, next), data.as_slice())?;
+                if let Some(hook) = &hook {
+                    Self::append_event(&txn, hook, &issue_record, now_us)?;
+                }
                 comment
             };
             txn.commit()?;
@@ -576,7 +625,14 @@ mod tests {
     async fn create_numbers_sequentially_and_trims_title_and_body() {
         let (_tmp, _db, store, _labels) = store().await;
         let first = store
-            .create(" demo ", "  First issue  ", "  body text  ", "ada", 100)
+            .create(
+                " demo ",
+                "  First issue  ",
+                "  body text  ",
+                "ada",
+                100,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(first.number, 1);
@@ -588,7 +644,7 @@ mod tests {
         assert_eq!((first.created_us, first.updated_us), (100, 100));
 
         let second = store
-            .create("other", "Second", "", "bob", 200)
+            .create("other", "Second", "", "bob", 200, None)
             .await
             .unwrap();
         assert_eq!(second.number, 2);
@@ -600,11 +656,14 @@ mod tests {
     #[tokio::test]
     async fn list_filters_by_project_and_state_and_sorts_by_number() {
         let (_tmp, _db, store, _labels) = store().await;
-        let a = store.create("demo", "a", "", "ada", 1).await.unwrap();
-        let b = store.create("other", "b", "", "ada", 2).await.unwrap();
-        let c = store.create("demo", "c", "", "ada", 3).await.unwrap();
-        store.set_state(c.number, "closed", 4).await.unwrap();
-        store.set_state(b.number, "closed", 5).await.unwrap();
+        let a = store.create("demo", "a", "", "ada", 1, None).await.unwrap();
+        let b = store
+            .create("other", "b", "", "ada", 2, None)
+            .await
+            .unwrap();
+        let c = store.create("demo", "c", "", "ada", 3, None).await.unwrap();
+        store.set_state(c.number, "closed", 4, None).await.unwrap();
+        store.set_state(b.number, "closed", 5, None).await.unwrap();
 
         let all = store.list(None, None).await.unwrap();
         assert_eq!(
@@ -633,11 +692,11 @@ mod tests {
     async fn update_changes_only_given_fields_and_bumps_updated_us() {
         let (_tmp, _db, store, _labels) = store().await;
         let created = store
-            .create("demo", "Title", "Body", "ada", 100)
+            .create("demo", "Title", "Body", "ada", 100, None)
             .await
             .unwrap();
         let updated = store
-            .update(created.number, Some("  New title  "), None, 200)
+            .update(created.number, Some("  New title  "), None, 200, None)
             .await
             .unwrap()
             .unwrap();
@@ -647,7 +706,7 @@ mod tests {
         assert_eq!(updated.updated_us, 200);
 
         let updated = store
-            .update(created.number, None, Some("New body"), 300)
+            .update(created.number, None, Some("New body"), 300, None)
             .await
             .unwrap()
             .unwrap();
@@ -657,7 +716,7 @@ mod tests {
 
         // Neither field named: the stored record is returned unchanged.
         let same = store
-            .update(created.number, None, None, 400)
+            .update(created.number, None, None, 400, None)
             .await
             .unwrap()
             .unwrap();
@@ -665,7 +724,13 @@ mod tests {
         // A supplied field equal to the stored value is not a change either:
         // the record comes back with its updated_us untouched.
         let same = store
-            .update(created.number, Some("  New title "), Some("New body"), 500)
+            .update(
+                created.number,
+                Some("  New title "),
+                Some("New body"),
+                500,
+                None,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -673,13 +738,13 @@ mod tests {
         assert_eq!(same.updated_us, 300);
 
         assert!(store
-            .update(999, Some("x"), None, 500)
+            .update(999, Some("x"), None, 500, None)
             .await
             .unwrap()
             .is_none());
         // A refused field writes nothing.
         let error = store
-            .update(created.number, Some("   "), Some("never"), 600)
+            .update(created.number, Some("   "), Some("never"), 600, None)
             .await
             .unwrap_err();
         assert!(refusal_message(&error).unwrap().contains("title"));
@@ -693,10 +758,13 @@ mod tests {
     #[tokio::test]
     async fn state_transitions_are_idempotent_and_validate_the_spelling() {
         let (_tmp, _db, store, _labels) = store().await;
-        let created = store.create("demo", "Title", "", "ada", 100).await.unwrap();
+        let created = store
+            .create("demo", "Title", "", "ada", 100, None)
+            .await
+            .unwrap();
 
         let closed = store
-            .set_state(created.number, "closed", 200)
+            .set_state(created.number, "closed", 200, None)
             .await
             .unwrap()
             .unwrap();
@@ -705,14 +773,14 @@ mod tests {
 
         // Closing an already-closed issue returns the same record.
         let same = store
-            .set_state(created.number, " CLOSED ", 300)
+            .set_state(created.number, " CLOSED ", 300, None)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(same, closed);
 
         let reopened = store
-            .set_state(created.number, "open", 400)
+            .set_state(created.number, "open", 400, None)
             .await
             .unwrap()
             .unwrap();
@@ -720,36 +788,40 @@ mod tests {
         assert_eq!(reopened.updated_us, 400);
 
         let error = store
-            .set_state(created.number, "merged", 500)
+            .set_state(created.number, "merged", 500, None)
             .await
             .unwrap_err();
         assert!(refusal_message(&error).unwrap().contains("state"));
-        assert!(store.set_state(999, "closed", 600).await.unwrap().is_none());
+        assert!(store
+            .set_state(999, "closed", 600, None)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
     async fn comments_have_a_per_issue_sequence_and_validate_the_body() {
         let (_tmp, _db, store, _labels) = store().await;
-        let first = store.create("demo", "a", "", "ada", 1).await.unwrap();
-        let second = store.create("demo", "b", "", "ada", 2).await.unwrap();
+        let first = store.create("demo", "a", "", "ada", 1, None).await.unwrap();
+        let second = store.create("demo", "b", "", "ada", 2, None).await.unwrap();
         assert!(store
-            .add_comment(999, "ada", "ghost", 3)
+            .add_comment(999, "ada", "ghost", 3, None)
             .await
             .unwrap()
             .is_none());
 
         let a1 = store
-            .add_comment(first.number, "ada", "  first  ", 10)
+            .add_comment(first.number, "ada", "  first  ", 10, None)
             .await
             .unwrap()
             .unwrap();
         let b1 = store
-            .add_comment(second.number, "bob", "other issue", 11)
+            .add_comment(second.number, "bob", "other issue", 11, None)
             .await
             .unwrap()
             .unwrap();
         let a2 = store
-            .add_comment(first.number, "bob", "second", 12)
+            .add_comment(first.number, "bob", "second", 12, None)
             .await
             .unwrap()
             .unwrap();
@@ -766,7 +838,7 @@ mod tests {
         assert!(store.list_comments(999).await.unwrap().is_empty());
 
         let empty = store
-            .add_comment(first.number, "ada", "   ", 13)
+            .add_comment(first.number, "ada", "   ", 13, None)
             .await
             .unwrap_err();
         assert!(refusal_message(&empty)
@@ -774,7 +846,7 @@ mod tests {
             .contains("must not be empty"));
         let over = "x".repeat(MAX_ISSUE_COMMENT_BYTES + 1);
         let error = store
-            .add_comment(first.number, "ada", &over, 14)
+            .add_comment(first.number, "ada", &over, 14, None)
             .await
             .unwrap_err();
         assert!(refusal_message(&error).unwrap().contains("at most"));
@@ -790,7 +862,7 @@ mod tests {
             ("demo", &"a".repeat(MAX_ISSUE_TITLE_CHARS + 1), "title"),
         ] {
             let error = store
-                .create(project, title, "", "ada", 1)
+                .create(project, title, "", "ada", 1, None)
                 .await
                 .unwrap_err();
             assert!(
@@ -800,7 +872,7 @@ mod tests {
         }
         let over = "x".repeat(MAX_ISSUE_BODY_BYTES + 1);
         let error = store
-            .create("demo", "ok", &over, "ada", 1)
+            .create("demo", "ok", &over, "ada", 1, None)
             .await
             .unwrap_err();
         assert!(refusal_message(&error).unwrap().contains("at most"));
@@ -813,7 +885,7 @@ mod tests {
         let at_title = "a".repeat(MAX_ISSUE_TITLE_CHARS);
         let at_body = "b".repeat(MAX_ISSUE_BODY_BYTES);
         let created = store
-            .create("demo", &at_title, &at_body, "ada", 1)
+            .create("demo", &at_title, &at_body, "ada", 1, None)
             .await
             .unwrap();
         assert_eq!(created.title.len(), MAX_ISSUE_TITLE_CHARS);
@@ -824,10 +896,10 @@ mod tests {
     async fn labels_set_validate_against_the_catalog_and_replace_the_whole_set() {
         let (_tmp, _db, store, labels) = store().await;
         for (name, color) in [("bug", "#dc2626"), ("docs", "#059669"), ("ui", "#7c3aed")] {
-            labels.create(name, color, None).await.unwrap();
+            labels.create(name, color, None, None).await.unwrap();
         }
-        let issue = store.create("demo", "t", "", "ada", 1).await.unwrap();
-        let other = store.create("demo", "u", "", "ada", 2).await.unwrap();
+        let issue = store.create("demo", "t", "", "ada", 1, None).await.unwrap();
+        let other = store.create("demo", "u", "", "ada", 2, None).await.unwrap();
 
         let set = store
             .set_labels(
@@ -901,10 +973,16 @@ mod tests {
     #[tokio::test]
     async fn deleting_a_catalog_label_cascades_to_issue_labels_in_one_transaction() {
         let (_tmp, _db, store, labels) = store().await;
-        labels.create("bug", "#dc2626", None).await.unwrap();
-        labels.create("docs", "#059669", None).await.unwrap();
-        let one = store.create("demo", "one", "", "ada", 1).await.unwrap();
-        let two = store.create("demo", "two", "", "ada", 2).await.unwrap();
+        labels.create("bug", "#dc2626", None, None).await.unwrap();
+        labels.create("docs", "#059669", None, None).await.unwrap();
+        let one = store
+            .create("demo", "one", "", "ada", 1, None)
+            .await
+            .unwrap();
+        let two = store
+            .create("demo", "two", "", "ada", 2, None)
+            .await
+            .unwrap();
         store
             .set_labels(one.number, &["bug".to_string()])
             .await
@@ -915,7 +993,7 @@ mod tests {
             .unwrap();
 
         assert!(
-            labels.delete("BUG").await.unwrap(),
+            labels.delete("BUG", None).await.unwrap(),
             "case-insensitive delete"
         );
         assert!(store.labels_of(one.number).await.unwrap().is_empty());
@@ -932,7 +1010,7 @@ mod tests {
 
         // The attachment rows are GONE, not merely hidden: re-creating the
         // label under the same name must not resurrect it on either issue.
-        labels.create("bug", "#dc2626", None).await.unwrap();
+        labels.create("bug", "#dc2626", None, None).await.unwrap();
         assert!(store.labels_of(one.number).await.unwrap().is_empty());
         assert_eq!(
             store
@@ -949,9 +1027,9 @@ mod tests {
     #[tokio::test]
     async fn labels_of_skips_names_whose_catalog_row_is_gone() {
         let (_tmp, _db, store, labels) = store().await;
-        labels.create("bug", "#dc2626", None).await.unwrap();
-        labels.create("docs", "#059669", None).await.unwrap();
-        let issue = store.create("demo", "t", "", "ada", 1).await.unwrap();
+        labels.create("bug", "#dc2626", None, None).await.unwrap();
+        labels.create("docs", "#059669", None, None).await.unwrap();
+        let issue = store.create("demo", "t", "", "ada", 1, None).await.unwrap();
         store
             .set_labels(issue.number, &["bug".to_string(), "docs".to_string()])
             .await
