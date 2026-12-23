@@ -336,7 +336,7 @@ export interface NoaGateway {
   /** Trigger a mirror run (`mirror.run`, write): one job by name, or every
    *  enabled job when the name is absent. The answer is only `{ started }`
    *  -- the run is asynchronous, and an unknown job name still starts (the
-   *  engine records the failed run). */
+   *  engine logs `unknown job` and returns, recording nothing). */
   runMirrorJob(job?: string): Promise<MirrorRunResult>;
   getGithubConfig(): Promise<{ configured: boolean }>;
   listGithubInstallations(): Promise<unknown[]>;
