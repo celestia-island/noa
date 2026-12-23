@@ -10767,8 +10767,6 @@ mod tests {
         );
     }
 
-    /// `prs.create` carries an optional `milestone`: a catalog name lands
-    /// on the new record (stored canonical); an unknown one is refused by
     /// Both PR write lanes share ONE spelling rule: a request created with a
     /// padded title and description is STORED trimmed, and an over-long
     /// title is refused at create exactly as `prs.update` refuses it -- so a
@@ -10828,6 +10826,8 @@ mod tests {
         }
     }
 
+    /// `prs.create` carries an optional `milestone`: a catalog name lands
+    /// on the new record (stored canonical); an unknown one is refused by
     /// name and creates nothing.
     #[tokio::test]
     async fn prs_create_accepts_a_catalog_milestone_and_refuses_an_unknown_one() {

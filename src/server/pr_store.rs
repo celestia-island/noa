@@ -22,16 +22,17 @@ use crate::forge::PrMetadata;
 
 const PRS: TableDefinition<u64, &[u8]> = TableDefinition::new("prs");
 
-/// Longest pull-request title an edit accepts, in characters (any script):
-/// the issue lane's cap.
+/// Longest pull-request title a write accepts (create and edit alike), in
+/// characters (any script): the issue lane's cap.
 pub const MAX_PR_TITLE_CHARS: usize = 200;
 
-/// Longest pull-request body an edit accepts, in UTF-8 bytes: the issue
-/// lane's cap.
+/// Longest pull-request body a write accepts (create and edit alike), in
+/// UTF-8 bytes: the issue lane's cap.
 pub const MAX_PR_BODY_BYTES: usize = 64 * 1024;
 
-/// A refusal the edit lane states itself: a blank or over-long title, an
-/// over-long body, or an edit of a MERGED request. The message is the
+/// A refusal a PR write states itself: a blank or over-long title, an
+/// over-long body (either lane), or an edit of a MERGED request (the edit
+/// lane alone). The message is the
 /// caller-facing reason; the RPC lane turns it into INVALID_PARAMS with this
 /// text.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1115,13 +1116,13 @@ mod tests {
         let mut closed = record(0);
         closed.state = "closed".to_string();
         let closed = store.create(closed).await.unwrap();
-        let reopened_edit = store
+        let closed_edit = store
             .update_fields(closed.number, Some("A typo fixed"), None, hook())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(reopened_edit.title, "A typo fixed");
-        assert_eq!(reopened_edit.state, "closed", "the edit moves no state");
+        assert_eq!(closed_edit.title, "A typo fixed");
+        assert_eq!(closed_edit.state, "closed", "the edit moves no state");
         let mut merged = record(0);
         merged.state = "merged".to_string();
         let merged = store.create(merged).await.unwrap();
