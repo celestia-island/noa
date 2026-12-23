@@ -19,6 +19,9 @@ import { router } from "./router";
 //   * every sidebar route exists in the router table,
 //   * views read data through the gateway only — never `fetch` (MUT: M15) —
 //     so the PLANA transport swap touches one adapter and no page.
+//   * the console writes no markup of its own — no `v-html`, no `innerHTML`:
+//     a user-authored body reaches the page only through ProseBody, i.e.
+//     through hikari's sanitising renderer (MUT: M22).
 //   * the adapter itself carries no REST either: its one transport is the
 //     PLANA RPC client on `/api/rpc`, so the console has a single lane.
 //
@@ -126,6 +129,16 @@ describe("console chrome contracts", () => {
     for (const [path, source] of VIEW_ENTRIES) {
       expect(source, path).not.toMatch(/\bfetch\s*\(/);
     }
+  });
+
+  it("writes no markup of its own: bodies render only through the sanitising renderer", () => {
+    // ProseBody is the one way a stored body becomes DOM, and what it mounts
+    // (hikari's HMarkdownRenderer) parses and sanitises. A `v-html` or an
+    // `innerHTML` anywhere else would be a second sink no sanitiser guards.
+    for (const [path, source] of ENTRIES) {
+      expect(source, path).not.toMatch(/v-html|innerHTML/);
+    }
+    expect(RAW["./components/ProseBody.tsx"] ?? "").toContain("HMarkdownRenderer");
   });
 
   it("carries one transport: the gateway speaks the PLANA RPC client, not REST", () => {

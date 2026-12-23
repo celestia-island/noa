@@ -1,6 +1,6 @@
 import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { defineComponent, h, nextTick } from "vue";
 import { createMemoryHistory, createRouter, type Router } from "vue-router";
 
@@ -10,6 +10,7 @@ import { setRpcClientFactory } from "@/api/gateway";
 import type { MergeStatusResult, ReviewSummary } from "@/bindings";
 import { installNoaI18n } from "@/i18n";
 import { useSessionStore } from "@/stores/session";
+import { PROSE_WARM_UP_MS, warmProse } from "@/test/prose";
 import { FakeRpcHub, internalRefusal, statusRefusal, type Responder } from "@/test/rpcFake";
 import MergeRequestDetailView from "./MergeRequestDetailView";
 
@@ -141,6 +142,12 @@ function responder(shelf: Shelf): Responder {
 
 describe("merge request merge status", () => {
   let hub: FakeRpcHub;
+
+  // The renderer's engines load once per file (see @/test/prose); the
+  // description a test reads on the page lands within this suite's settle.
+  beforeAll(async () => {
+    await warmProse();
+  }, PROSE_WARM_UP_MS);
 
   beforeEach(() => {
     installNoaI18n();

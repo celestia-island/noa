@@ -1,6 +1,6 @@
 import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { defineComponent, h, nextTick } from "vue";
 import { createMemoryHistory, createRouter, type Router } from "vue-router";
 
@@ -11,6 +11,7 @@ import type { MergeRequestRecord } from "@/api/types";
 import { installNoaI18n } from "@/i18n";
 import { useSessionStore } from "@/stores/session";
 import MergeRequestDetailView from "./MergeRequestDetailView";
+import { PROSE_WARM_UP_MS, warmProse } from "@/test/prose";
 import {
   FakeRpcHub,
   internalRefusal,
@@ -232,6 +233,12 @@ function deferred() {
 
 describe("merge request detail: edit the title and description in place", () => {
   let hub: FakeRpcHub;
+
+  // The renderer's engines load once per file (see @/test/prose); every body
+  // after that lands within this suite's settle.
+  beforeAll(async () => {
+    await warmProse();
+  }, PROSE_WARM_UP_MS);
 
   beforeEach(() => {
     installNoaI18n();

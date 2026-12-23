@@ -1,7 +1,7 @@
 // The browse folder's own layer: the file viewer and the snapshot tree.
 // Everything shared -- .noa-page, .noa-stack, .noa-split, .noa-facts,
-// .noa-prose, .noa-mono, .noa-muted, .noa-link -- lives once in
-// src/styles/app.scss and is deliberately NOT copied here.
+// .noa-prose, .noa-prose-plain, .noa-mono, .noa-muted, .noa-link -- lives
+// once in src/styles/app.scss and is deliberately NOT copied here.
 //
 // Tokens only: hikari's CSS variables. No colour literals, no magic sizes.
 

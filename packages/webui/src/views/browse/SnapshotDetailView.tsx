@@ -131,7 +131,7 @@ export default defineComponent({
                   <div class="noa-stack">
                     <HkCard>
                       {record.message.trim().length > 0 ? (
-                        <div class="noa-prose">{record.message}</div>
+                        <div class="noa-prose noa-prose-plain">{record.message}</div>
                       ) : (
                         <p class="noa-muted">{t("common.none")}</p>
                       )}
