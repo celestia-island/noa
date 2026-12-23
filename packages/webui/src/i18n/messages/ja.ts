@@ -616,6 +616,14 @@ const messages: Record<string, string> = {
   "noa::issues.composer.placeholder": "コメントを書く…",
   "noa::issues.composer.submit": "コメント",
   "noa::issues.composer.posting": "投稿中…",
+
+  // The detail page's inline title / description edit (slice 7c).
+  "noa::issues.detail.edit": "課題を編集",
+  "noa::issues.edit.field.title": "タイトル",
+  "noa::issues.edit.field.body": "説明",
+  "noa::issues.edit.save": "保存",
+  "noa::issues.edit.saving": "保存中…",
+  "noa::issues.edit.unchanged": "タイトルまたは説明を変更すると保存できます。",
 };
 
 export default messages;

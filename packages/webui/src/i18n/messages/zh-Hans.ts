@@ -616,6 +616,14 @@ const messages: Record<string, string> = {
   "noa::issues.composer.placeholder": "写一条评论…",
   "noa::issues.composer.submit": "评论",
   "noa::issues.composer.posting": "发布中…",
+
+  // The detail page's inline title / description edit (slice 7c).
+  "noa::issues.detail.edit": "编辑议题",
+  "noa::issues.edit.field.title": "标题",
+  "noa::issues.edit.field.body": "描述",
+  "noa::issues.edit.save": "保存",
+  "noa::issues.edit.saving": "保存中…",
+  "noa::issues.edit.unchanged": "修改标题或描述后即可保存。",
 };
 
 export default messages;
