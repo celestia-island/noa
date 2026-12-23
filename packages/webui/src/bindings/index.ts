@@ -107,3 +107,8 @@ export * from "./user_hit";
 export * from "./event_record";
 export * from "./activity_events_params";
 export * from "./activity_events_result";
+export * from "./user_create_params";
+export * from "./user_create_result";
+export * from "./user_delete_params";
+export * from "./user_delete_result";
+export * from "./people_cascade";

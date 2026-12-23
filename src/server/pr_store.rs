@@ -410,7 +410,8 @@ pub struct PrFilters<'a> {
 }
 
 /// What the people cascade of a user delete changed, for the answer.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../packages/webui/src/bindings/people_cascade.ts")]
 pub struct PeopleCascade {
     /// Requests whose `assignee` named the user and lost the field.
     pub assignee: u32,

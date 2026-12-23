@@ -91,6 +91,10 @@ import type {
   SnapshotGetParams,
   TreeListParams,
   TreeListResult,
+  UserCreateParams,
+  UserCreateResult,
+  UserDeleteParams,
+  UserDeleteResult,
 } from "@/bindings";
 
 import {
@@ -308,6 +312,15 @@ export interface NoaGateway {
   listSnapshots(): Promise<SnapshotRecord[]>;
   listWorkspaces(): Promise<WorkspaceRecord[]>;
   listUsers(): Promise<UserRecord[]>;
+  /** Mint a token for a new account (`users.create`, admin only); the raw
+   *  token rides the answer ONCE -- the server keeps only its hash. The
+   *  SAME name again rotates the token and re-applies the given role
+   *  (`created: false`), so a rotation must always state the role. */
+  createUser(input: { name: string; role: string }): Promise<UserCreateResult>;
+  /** Delete an account (`users.delete`, admin only); the server cascades
+   *  every record that named the user in the same transaction and the
+   *  answer carries the four counts. An unknown name is the typed 404. */
+  deleteUser(name: string): Promise<UserDeleteResult>;
   listRuns(repo: string): Promise<RunRecord[]>;
   /** A repo's branches and tags, derived from the shared ref namespace
    *  (`repos.refs.list`): branches default-first then alphabetical, tags
@@ -835,6 +848,12 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
     listSnapshots: () => invoke<SnapshotRecord[]>("snapshots.list", {}),
     listWorkspaces: () => invoke<WorkspaceRecord[]>("workspaces.list", {}),
     listUsers: async () => envelope<UserRecord>(await invoke<unknown>("users.list", {}), "users"),
+    // Both members always ride (no pruning): the server re-applies the
+    // role on a rotation, so a create without one is refused rather than
+    // silently defaulted.
+    createUser: (input) =>
+      invoke<UserCreateResult>("users.create", { name: input.name, role: input.role } satisfies UserCreateParams),
+    deleteUser: (name) => invoke<UserDeleteResult>("users.delete", { name } satisfies UserDeleteParams),
     listRuns: (repo) => invoke<RunRecord[]>("runs.list", { repo } satisfies RunsListParams),
     listRepoRefs: (params) =>
       invoke<RepoRefsResult>("repos.refs.list", { repo: params.repo } satisfies RepoRefsParams),
