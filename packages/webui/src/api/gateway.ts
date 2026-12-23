@@ -26,6 +26,8 @@ import type {
   DiffFileResult,
   DiffPrParams,
   DiffPrResult,
+  DiffSnapshotsParams,
+  DiffSnapshotsResult,
   IssueComment,
   IssueCommentCreateParams,
   IssueCreateParams,
@@ -279,6 +281,11 @@ export interface NoaGateway {
   /** The changed files of a pull request (`diff.pr`): the pair that was
    *  actually compared, named by `source`, never a guessed one. */
   diffPr(params: DiffPrParams): Promise<DiffPrResult>;
+  /** The changed files between any two snapshots (`diff.snapshots`): the
+   *  primitive a commit's own diff reuses (its first parent -- or the
+   *  `noa_empty` sentinel for a root commit, which the server reads as the
+   *  empty tree -- against the commit). Sorted by path. */
+  diffSnapshots(params: DiffSnapshotsParams): Promise<DiffSnapshotsResult>;
   /** The line hunks of ONE file between two snapshots (`diff.file`): the
    *  pair `diffPr` named plus the path. `binary` and `truncated` each
    *  preclude hunks -- a bound is a verdict, never partial content -- and a
@@ -803,6 +810,8 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
       invoke<TreeListResult>("tree.list", prune({ hash: params.hash, path: params.path } satisfies TreeListParams)),
     getBlob: (params) => invoke<BlobGetResult>("blob.get", params satisfies BlobGetParams),
     diffPr: (params) => invoke<DiffPrResult>("diff.pr", params satisfies DiffPrParams),
+    diffSnapshots: (params) =>
+      invoke<DiffSnapshotsResult>("diff.snapshots", params satisfies DiffSnapshotsParams),
     diffFile: (params) => invoke<DiffFileResult>("diff.file", params satisfies DiffFileParams),
     listSnapshots: () => invoke<SnapshotRecord[]>("snapshots.list", {}),
     listWorkspaces: () => invoke<WorkspaceRecord[]>("workspaces.list", {}),

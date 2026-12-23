@@ -13,7 +13,10 @@
 //              history endpoint yet, but every snapshot record carries the
 //              workspace it was committed to, so the branch's own snapshots
 //              are the merge request's commits (one read, filtered here,
-//              newest ten rendered),
+//              newest ten rendered) -- each expandable into its own diff in
+//              MrCommitDiff, over the parents the same records carry,
+//              `?commit=` / `?file=` naming the expansion (this tab's own
+//              `file`, distinct from the Changes tab's),
 //   changes  — the server's diff (`diff.pr`), in MrChanges: paths grouped by
 //              kind and the head content of a file on demand,
 //   discussion — the review model (slice 3c), in MrDiscussion: comments,
@@ -47,7 +50,6 @@ import {
   HkCard,
   HkPageHeader,
   HkStatusPill,
-  HkTable,
   PageActionSlot,
   formatDateTime,
   useActionBar,
@@ -63,6 +65,7 @@ import { toGatewayError, useAsyncData, useErrorCopy } from "@/composables/useAsy
 import { useT } from "@/i18n";
 
 import { MrChanges } from "./MrChanges";
+import { MrCommitDiff, type CommitRow } from "./MrCommitDiff";
 import { MrDiscussion, firstBlockingReason, gatePill } from "./MrDiscussion";
 import { MrLabels } from "./MrLabels";
 import { MrMergeStatus, mergeConflictPaths } from "./MrMergeStatus";
@@ -179,6 +182,14 @@ export default defineComponent({
       const query = { ...route.query };
       if (next === "overview") delete query["tab"];
       else query["tab"] = next;
+      // The COMMITS tab's selection -- `commit`, and the `file` open inside
+      // it -- is that tab's own: on the Changes tab `file` names a file of
+      // the request's whole diff, so leaving the commits tab drops both
+      // rather than handing the next tab a path to read with its own meaning.
+      if (activeTab.value === "commits") {
+        delete query["commit"];
+        delete query["file"];
+      }
       void router.replace({ query });
     }
 
@@ -209,9 +220,11 @@ export default defineComponent({
     // snapshots are the merge request's commits. One read, filtered
     // client-side; the read is bounded by the server's page limit
     // (`listSnapshots` defaults to a capped page) and the card renders the
-    // newest ten.
+    // newest ten. Each row carries its snapshot's parents: the first one (or
+    // the empty sentinel for a root commit) is the base of the commit's own
+    // diff, which the row expands into on demand.
     const snapshots = useAsyncData(() => gateway.listSnapshots(), { poll: false });
-    const commits = computed(() => {
+    const commits = computed<CommitRow[]>(() => {
       const record = mergeRequest.value;
       if (!record) return [];
       return (snapshots.data.value ?? [])
@@ -219,19 +232,15 @@ export default defineComponent({
         .sort((a, b) => b.timestamp - a.timestamp)
         .slice(0, 10)
         .map((snapshot) => ({
+          key: snapshot.id,
           sha: snapshot.id,
           message: snapshot.message,
           author: snapshot.author,
           // Snapshot timestamps are microseconds (crate::now_micros).
           when: formatDateTime(snapshot.timestamp / 1000),
+          parents: snapshot.parents,
         }));
     });
-    const commitColumns = computed(() => [
-      { key: "sha", title: t("commits.col.sha"), width: "9rem", copyable: true },
-      { key: "message", title: t("commits.col.message"), singleLine: true, minWidth: "14rem" },
-      { key: "author", title: t("commits.col.author"), width: "8rem", singleLine: true },
-      { key: "when", title: t("commits.col.date"), width: "12rem", singleLine: true },
-    ]);
 
     const busy = ref<MrJob | null>(null);
     const actionError = ref<GatewayError | null>(null);
@@ -491,11 +500,7 @@ export default defineComponent({
             // would claim the branch has no commits.
             <PageState error={snapshots.error.value} onRetry={() => void snapshots.reload()} />
           ) : commits.value.length > 0 ? (
-            <HkTable
-              columns={commitColumns.value}
-              rows={commits.value}
-              rowKey="sha"
-            />
+            <MrCommitDiff commits={commits.value} />
           ) : (
             <p class="noa-muted">{t("mr.detail.commits.empty")}</p>
           )}
