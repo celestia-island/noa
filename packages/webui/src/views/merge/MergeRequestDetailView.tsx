@@ -469,10 +469,10 @@ export default defineComponent({
           </HkButton>,
         );
       }
-      // The edit is the one write a CLOSED request still admits (it can be
-      // reopened, so a typo fix on it is legitimate); a MERGED one is
-      // history the server refuses to rewrite, so it shows no Edit, and a
-      // reader writes nothing. The action opens the form: while it is open,
+      // The edit is the one write a CLOSED request still admits (a typo fix
+      // moves no state; this console has no reopen, so closed is final);
+      // a MERGED one is history the server refuses to rewrite, so it shows
+      // no Edit, and a reader writes nothing. The action opens the form: while it is open,
       // or its save is in flight, there is nothing to open, and re-seeding
       // it would drop the draft.
       if (record.state !== "merged" && !readOnly.value) {
@@ -575,9 +575,11 @@ export default defineComponent({
         // flight, and a late merge / close / edit answer for the old one
         // lands on nothing.
         lane.data.value = null;
+        // Only the record is re-read here: the watcher on the record is
+        // what loads the review summary and the merge checks (null ->
+        // record), so reloading them here as well fired both reads twice per
+        // navigation and made the chip arrive one round trip later.
         void lane.reload();
-        void reviewSummary.reload();
-        void mergeStatus.reload();
       },
     );
 

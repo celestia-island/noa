@@ -488,7 +488,7 @@ describe("merge request detail: edit the title and description in place", () => 
     const { wrapper } = await mountPage("/merge-requests/7");
     try {
       // A closed request is immutable history for merge / close, but not for
-      // a typo fix: it can be reopened.
+      // a typo fix: the edit moves no state.
       expect(actionButton(wrapper, "Merge (squash)")).toBeUndefined();
       expect(actionButton(wrapper, "Close merge request")).toBeUndefined();
       await openEdit(wrapper);
@@ -701,6 +701,35 @@ describe("merge request detail: edit the title and description in place", () => 
       expect(closed.wrapper.find(".noa-mr-edit").exists()).toBe(false);
     } finally {
       closed.wrapper.unmount();
+    }
+  });
+
+  it("reads the review summary and the merge checks once per request on a same-route change", async () => {
+    const shelf: Shelf = { records: [MR, OTHER] };
+    hub.respond = responder(shelf);
+    const { wrapper, router } = await mountPage("/merge-requests/7");
+    try {
+      // One load of #7: one summary and one checks read, driven by the
+      // record arriving -- not by a second reload from the route watcher.
+      expect(hub.count("prs.review.summary")).toBe(1);
+      expect(hub.count("prs.mergeStatus")).toBe(1);
+
+      void router.push("/merge-requests/8");
+      await settle(5);
+      expect(wrapper.text()).toContain("#8 Second request");
+      // Exactly one more of each for #8: both read the record that is on
+      // screen, once. (Two reloads per navigation doubled the reads and
+      // made the review chip arrive one round trip late.)
+      expect(hub.calls("prs.review.summary").map((call) => call.params)).toEqual([
+        { number: 7 },
+        { number: 8 },
+      ]);
+      expect(hub.calls("prs.mergeStatus").map((call) => call.params)).toEqual([
+        { number: 7 },
+        { number: 8 },
+      ]);
+    } finally {
+      wrapper.unmount();
     }
   });
 });

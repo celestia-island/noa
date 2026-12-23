@@ -50,7 +50,11 @@ fn refuse(message: impl Into<String>) -> anyhow::Error {
     PrRefusal(message.into()).into()
 }
 
-fn canonical_title(raw: &str) -> std::result::Result<String, PrRefusal> {
+/// The stored spelling of a request title: trimmed, 1..=200 characters.
+/// BOTH write lanes go through here (`create` and `update_fields`), so a
+/// record can never hold a padded or over-long title that the edit lane
+/// would then refuse to put back.
+pub fn canonical_title(raw: &str) -> std::result::Result<String, PrRefusal> {
     let title = raw.trim();
     if title.is_empty() {
         return Err(PrRefusal(
@@ -66,7 +70,9 @@ fn canonical_title(raw: &str) -> std::result::Result<String, PrRefusal> {
     Ok(title.to_string())
 }
 
-fn canonical_body(raw: &str) -> std::result::Result<String, PrRefusal> {
+/// The stored spelling of a request description: trimmed, at most
+/// [MAX_PR_BODY_BYTES]. Shared by both write lanes (see [canonical_title]).
+pub fn canonical_body(raw: &str) -> std::result::Result<String, PrRefusal> {
     let body = raw.trim();
     if body.len() > MAX_PR_BODY_BYTES {
         return Err(PrRefusal(format!(
@@ -264,8 +270,9 @@ impl PrStore {
     /// write transaction, the issue lane's `update` on the request side.
     /// Only the fields given change (absent / `None` keeps the stored one).
     /// A MERGED request is immutable history and refused naming it -- a
-    /// CLOSED one is editable, since it can be reopened; the state is
-    /// decided BEFORE any field is looked at, exactly as the review lane
+    /// CLOSED one is editable (a typo fix on it is legitimate and moves no
+    /// state); the state is decided BEFORE any field is looked at, exactly
+    /// as the review lane
     /// refuses a request that is no longer open before it reads the body.
     /// The given fields are then canonicalised BEFORE anything is written
     /// (the title trimmed, 1..=[MAX_PR_TITLE_CHARS] characters; the body
@@ -1103,8 +1110,8 @@ mod tests {
         assert_eq!(at_cap.body.len(), MAX_PR_BODY_BYTES);
         assert_eq!(log(&events).await.len(), 4);
 
-        // A CLOSED request is editable (it can be reopened); a MERGED one is
-        // immutable history and refused naming it, record untouched.
+        // A CLOSED request is editable (the edit moves no state); a MERGED
+        // one is immutable history and refused naming it, record untouched.
         let mut closed = record(0);
         closed.state = "closed".to_string();
         let closed = store.create(closed).await.unwrap();

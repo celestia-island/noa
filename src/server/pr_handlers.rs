@@ -202,9 +202,15 @@ pub async fn create_pr(
     Extension(identity): Extension<Identity>,
     Json(body): Json<CreatePrBody>,
 ) -> Result<(StatusCode, Json<PrRecord>), (StatusCode, Json<serde_json::Value>)> {
-    if body.title.trim().is_empty() {
-        return Err(bad_request("title must not be empty"));
-    }
+    // The SAME spelling rule the edit lane enforces (trimmed, 1..=200
+    // characters; description trimmed and capped), so a record created here
+    // can always be edited afterwards: a padded legacy title would otherwise
+    // light Save on an untouched form, and an over-long one could not get a
+    // description-only fix.
+    let title =
+        crate::server::pr_store::canonical_title(&body.title).map_err(|e| bad_request(e.0))?;
+    let description =
+        crate::server::pr_store::canonical_body(&body.body).map_err(|e| bad_request(e.0))?;
     if body.base.trim().is_empty() || body.head.trim().is_empty() {
         return Err(bad_request("base and head workspace names are required"));
     }
@@ -247,8 +253,8 @@ pub async fn create_pr(
             PrRecord {
                 number: 0,
                 repo: body.repo.clone().unwrap_or_else(|| "default".to_string()),
-                title: body.title,
-                body: body.body,
+                title,
+                body: description,
                 state: "open".to_string(),
                 base: body.base,
                 head: body.head,

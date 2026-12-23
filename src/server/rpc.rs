@@ -211,8 +211,8 @@
 //! fields it carries change (absent / `null` = keep); each is canonicalised
 //! (the title trimmed to 1..=200 characters, the body trimmed and at most
 //! [pr_store::MAX_PR_BODY_BYTES] bytes) and a bad one is INVALID_PARAMS naming
-//! it with nothing written. An OPEN or CLOSED request is editable -- a closed
-//! one can be reopened, so a typo fix on it is legitimate -- while a MERGED
+//! it with nothing written. An OPEN or CLOSED request is editable (a typo fix
+//! on a closed one is legitimate and moves no state) while a MERGED
 //! one is immutable history and refused with INVALID_PARAMS naming it (the
 //! close lane's rule; the state is decided before any field is looked at).
 //! The record rewrite and the `merge_request.updated` event commit in ONE
@@ -10769,6 +10769,65 @@ mod tests {
 
     /// `prs.create` carries an optional `milestone`: a catalog name lands
     /// on the new record (stored canonical); an unknown one is refused by
+    /// Both PR write lanes share ONE spelling rule: a request created with a
+    /// padded title and description is STORED trimmed, and an over-long
+    /// title is refused at create exactly as `prs.update` refuses it -- so a
+    /// record this lane writes can always be edited afterwards (a padded
+    /// legacy title would light Save on an untouched form).
+    #[tokio::test]
+    async fn prs_create_stores_the_canonical_spelling_and_refuses_an_over_long_title() {
+        let (_tmp, app, _reader, _operator, state) = fixture_with_operator().await;
+        // The create lane needs a base and a head workspace to point at.
+        let tree = put_tree(&state, vec![blob_entry("a.txt", "111")]).await;
+        let snap = put_snapshot(&state, &tree, "master", 1000).await;
+        put_workspace(&state, "master", &snap).await;
+        put_workspace(&state, "feat-x", &snap).await;
+        let request = |title: &str, body: &str| {
+            json!({
+                "title": title,
+                "body": body,
+                "base": "master",
+                "head": "feat-x",
+                "author": "noa",
+            })
+        };
+        let (status, created) = post(
+            &app,
+            RPC_PATH,
+            call("prs.create", request("  Ship it  ", "  Details  ")),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert!(created.get("error").is_none(), "{created}");
+        let number = created["result"]["number"].as_u64().unwrap();
+        let stored = state.pr_store.get(number).await.unwrap().unwrap();
+        assert_eq!(stored.title, "Ship it");
+        assert_eq!(stored.body, "Details");
+
+        for (title, named) in [
+            ("   ", "must not be empty"),
+            (&"x".repeat(201), "at most 200 are allowed"),
+        ] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call("prs.create", request(title, "")),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(named),
+                "{body}"
+            );
+        }
+    }
+
     /// name and creates nothing.
     #[tokio::test]
     async fn prs_create_accepts_a_catalog_milestone_and_refuses_an_unknown_one() {
@@ -11695,8 +11754,8 @@ mod tests {
             "diff fixture"
         );
 
-        // A CLOSED request is editable: it can be reopened, so a typo fix on
-        // it is legitimate -- and the edit moves no state.
+        // A CLOSED request is editable: a typo fix on it is legitimate,
+        // and the edit moves no state.
         let answer = write(
             &app,
             &operator,
