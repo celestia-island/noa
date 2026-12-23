@@ -76,6 +76,7 @@ import { gateway } from "@/api/gateway";
 import { GatewayError, type MergeRequestRecord } from "@/api/types";
 import type { MergeStatusResult, ReviewSummary } from "@/bindings";
 import { PageState } from "@/components/PageState";
+import { ProseBody } from "@/components/ProseBody";
 import { toGatewayError, useAsyncData, useErrorCopy } from "@/composables/useAsyncData";
 import { useT } from "@/i18n";
 import { useSessionStore } from "@/stores/session";
@@ -645,7 +646,7 @@ export default defineComponent({
             {editing.value
               ? renderEditForm()
               : record.body && record.body.trim().length > 0 ? (
-                  <div class="noa-prose">{record.body}</div>
+                  <ProseBody content={record.body} />
                 ) : (
                   <p class="noa-muted">{t("mr.detail.noBody")}</p>
                 )}

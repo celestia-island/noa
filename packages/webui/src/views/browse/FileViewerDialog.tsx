@@ -47,9 +47,9 @@ export const FileViewerDialog = defineComponent({
       const state = props.state;
       switch (state.kind) {
         case "ready":
-          // `.noa-prose` gives the block its pre-wrap reading rhythm; the
-          // view's own rule makes it monospace and scrollable.
-          return <pre class="noa-file-view noa-prose">{state.text}</pre>;
+          // A file is shown VERBATIM: the plain-text measure, never rendered
+          // markdown (the view's own rule makes it monospace and scrollable).
+          return <pre class="noa-file-view noa-prose noa-prose-plain">{state.text}</pre>;
         case "loading":
           return <p class="noa-muted">{t("common.loading")}</p>;
         case "error":

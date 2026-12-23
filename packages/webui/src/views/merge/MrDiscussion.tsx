@@ -40,6 +40,7 @@ import { gateway } from "@/api/gateway";
 import type { GatewayError } from "@/api/types";
 import type { PrComment, PrReview, ReviewSummary, ReviewVerdict } from "@/bindings";
 import { PageState } from "@/components/PageState";
+import { ProseBody } from "@/components/ProseBody";
 import { toGatewayError, useAsyncData, useErrorCopy } from "@/composables/useAsyncData";
 import { useRelativeTime, useT } from "@/i18n";
 import { useSessionStore } from "@/stores/session";
@@ -384,7 +385,7 @@ export const MrDiscussion = defineComponent({
                           <span class="noa-comment-author">{comment.author}</span>
                           <span class="noa-muted">{relative(comment.created_us / 1000)}</span>
                         </div>
-                        <div class="noa-prose">{comment.body}</div>
+                        <ProseBody content={comment.body} />
                       </li>
                     ))}
                   </ul>

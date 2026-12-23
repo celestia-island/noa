@@ -119,13 +119,44 @@ body {
   text-decoration: underline;
 }
 
-// Body text that came from a merge request description (pre-wrapped
-// markdown-lite until the renderer lands).
+// A user-authored body rendered as markdown (ProseBody over hikari's
+// HMarkdownRenderer). The wrapper carries the console's reading measure;
+// the renderer sets its own font-size and line-height on the element it
+// renders, which an inherited measure cannot reach, so the two flow in.
 .noa-prose {
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
   line-height: 1.55;
   font-size: var(--text-sm, 0.875rem);
+
+  .hk-markdown {
+    font-size: inherit;
+    line-height: inherit;
+  }
+
+  // A one-shot body is not a streaming reply: the renderer reserves a
+  // reply's height for text still to come, which under a one-line comment
+  // reads as a blank second paragraph.
+  .hk-markdown-body {
+    min-height: 0;
+  }
+
+  // The body sits flush in its card the way the pre-wrap text did: the
+  // renderer's block margins (paragraphs, headings, lists, code) begin
+  // inside the body, not around it.
+  .hk-markdown-body > :first-child {
+    margin-top: 0;
+  }
+
+  .hk-markdown-body > :last-child {
+    margin-bottom: 0;
+  }
+}
+
+// The plain sibling: a body the console shows VERBATIM (a commit message, a
+// file) keeps the pre-wrap reading rhythm. Rendered markup must never carry
+// it — the source's own line breaks would double-space the output.
+.noa-prose-plain {
+  white-space: pre-wrap;
 }
 
 // ── status band ──────────────────────────────────────────────────────
