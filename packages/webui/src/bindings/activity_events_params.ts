@@ -13,4 +13,16 @@ limit?: number | null,
  * The cursor the previous page's `next` named: only events strictly
  * older than that row come back. Absent = the newest.
  */
-before?: string | null, };
+before?: string | null, 
+/**
+ * Optional kind filter: exact kind spellings (see [EventKind::as_str]),
+ * deduped. Absent or empty = all kinds; an unknown spelling is
+ * INVALID_PARAMS naming it.
+ */
+kinds?: Array<string> | null, 
+/**
+ * Optional actor filter: one exact identity name, trimmed; blank =
+ * every actor; at most [event_store::MAX_ACTIVITY_ACTOR_CHARS]
+ * characters (longer is INVALID_PARAMS).
+ */
+actor?: string | null, };
