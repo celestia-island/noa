@@ -19,6 +19,12 @@
 //! request keeps its veto across heads until its author re-reviews.
 //! ['ReviewGate'] turns a tally plus the policy's requirement into the
 //! decision and the human-readable reasons the console shows.
+//!
+//! Both writes are also activity events (slice 6a): a caller that hands
+//! `set_review` / `add_comment` an `EventHook` gets the event appended in
+//! the SAME write transaction as the row -- `review.submitted` and
+//! `comment.created`, both on the subject `merge_request:<repo>:<n>` titled
+//! with the request's own title, read inside that transaction.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -26,6 +32,11 @@ use std::sync::Arc;
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
 use crate::error::Result;
+
+use super::{
+    event_store::{merge_request_subject, EventHook, EventStore},
+    pr_store::PrStore,
+};
 
 const PR_COMMENTS: TableDefinition<(u64, u64), &[u8]> = TableDefinition::new("pr_comments");
 const PR_REVIEWS: TableDefinition<(u64, &str), &[u8]> = TableDefinition::new("pr_reviews");
@@ -243,13 +254,15 @@ impl ReviewStore {
         .await?
     }
 
-    /// Append a comment with the PR's next sequence, atomically.
+    /// Append a comment with the PR's next sequence, atomically. With a
+    /// hook, the `comment.created` event rides the same transaction.
     pub async fn add_comment(
         &self,
         pr: u64,
         author: &str,
         body: &str,
         now_us: i64,
+        hook: Option<EventHook>,
     ) -> Result<PrComment> {
         let db = self.db.clone();
         let author = author.to_string();
@@ -273,10 +286,30 @@ impl ReviewStore {
                 table.insert((pr, next), data.as_slice())?;
                 comment
             };
+            if let Some(hook) = &hook {
+                Self::append_subject_event(&txn, hook, pr, now_us)?;
+            }
             txn.commit()?;
             Ok(comment)
         })
         .await?
+    }
+
+    /// Append one activity event about the pull request a review write
+    /// names, inside the caller's transaction: the subject is
+    /// `merge_request:<repo>:<pr>` and the title the request's own, read
+    /// here so the event and the row commit together.
+    fn append_subject_event(
+        txn: &redb::WriteTransaction,
+        hook: &EventHook,
+        pr: u64,
+        now_us: i64,
+    ) -> Result<()> {
+        let (repo, title) = PrStore::read_in(txn, pr)?
+            .map(|record| (record.repo, record.title))
+            .unwrap_or_default();
+        EventStore::append_in(txn, hook, &merge_request_subject(&repo, pr), &title, now_us)?;
+        Ok(())
     }
 
     /// Remove every verdict the named identity cast, INSIDE a caller's write
@@ -340,7 +373,8 @@ impl ReviewStore {
         .await?
     }
 
-    /// Record a reviewer's verdict, replacing their previous one.
+    /// Record a reviewer's verdict, replacing their previous one. With a
+    /// hook, the `review.submitted` event rides the same transaction.
     pub async fn set_review(
         &self,
         pr: u64,
@@ -348,6 +382,7 @@ impl ReviewStore {
         verdict: ReviewVerdict,
         head: &str,
         now_us: i64,
+        hook: Option<EventHook>,
     ) -> Result<PrReview> {
         let db = self.db.clone();
         let review = PrReview {
@@ -362,6 +397,9 @@ impl ReviewStore {
             {
                 let mut table = txn.open_table(PR_REVIEWS)?;
                 table.insert((pr, review.author.as_str()), data.as_slice())?;
+            }
+            if let Some(hook) = &hook {
+                Self::append_subject_event(&txn, hook, pr, now_us)?;
             }
             txn.commit()?;
             Ok(review)
@@ -404,9 +442,18 @@ mod tests {
     #[tokio::test]
     async fn test_comment_sequence_is_per_pr_and_lists_in_order() {
         let (_tmp, store) = store().await;
-        let a1 = store.add_comment(1, "ada", "first", 10).await.unwrap();
-        let b1 = store.add_comment(2, "bob", "other pr", 11).await.unwrap();
-        let a2 = store.add_comment(1, "bob", "  second  ", 12).await.unwrap();
+        let a1 = store
+            .add_comment(1, "ada", "first", 10, None)
+            .await
+            .unwrap();
+        let b1 = store
+            .add_comment(2, "bob", "other pr", 11, None)
+            .await
+            .unwrap();
+        let a2 = store
+            .add_comment(1, "bob", "  second  ", 12, None)
+            .await
+            .unwrap();
         assert_eq!((a1.seq, a2.seq), (1, 2));
         assert_eq!(b1.seq, 1, "the sequence is per PR");
         assert_eq!(a1.author, "ada");
@@ -426,16 +473,16 @@ mod tests {
     async fn test_latest_review_wins_per_author() {
         let (_tmp, store) = store().await;
         store
-            .set_review(1, "ada", ReviewVerdict::ChangesRequested, HEAD, 10)
+            .set_review(1, "ada", ReviewVerdict::ChangesRequested, HEAD, 10, None)
             .await
             .unwrap();
         store
-            .set_review(1, "bob", ReviewVerdict::Approved, HEAD, 11)
+            .set_review(1, "bob", ReviewVerdict::Approved, HEAD, 11, None)
             .await
             .unwrap();
         // ada re-reviews: the new verdict replaces the old one.
         let updated = store
-            .set_review(1, "ada", ReviewVerdict::Approved, HEAD, 20)
+            .set_review(1, "ada", ReviewVerdict::Approved, HEAD, 20, None)
             .await
             .unwrap();
         assert_eq!(updated.created_us, 20);
@@ -456,15 +503,15 @@ mod tests {
     async fn test_summary_counts_latest_verdicts_and_excludes_the_author() {
         let (_tmp, store) = store().await;
         store
-            .set_review(1, "lab", ReviewVerdict::Approved, HEAD, 1)
+            .set_review(1, "lab", ReviewVerdict::Approved, HEAD, 1, None)
             .await
             .unwrap();
         store
-            .set_review(1, "ada", ReviewVerdict::Approved, HEAD, 2)
+            .set_review(1, "ada", ReviewVerdict::Approved, HEAD, 2, None)
             .await
             .unwrap();
         store
-            .set_review(1, "bob", ReviewVerdict::ChangesRequested, HEAD, 3)
+            .set_review(1, "bob", ReviewVerdict::ChangesRequested, HEAD, 3, None)
             .await
             .unwrap();
 
@@ -480,7 +527,7 @@ mod tests {
         );
         // bob changes his mind: the latest verdict is the one counted.
         store
-            .set_review(1, "bob", ReviewVerdict::Approved, HEAD, 4)
+            .set_review(1, "bob", ReviewVerdict::Approved, HEAD, 4, None)
             .await
             .unwrap();
         let counts = store.review_summary(1, "lab", HEAD).await.unwrap();

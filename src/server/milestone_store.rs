@@ -37,6 +37,11 @@
 //! the same transaction as the catalog check and the insert -- an unknown
 //! name (or the author as a reviewer) refuses the create and nothing is
 //! written, exactly like an unknown milestone.
+//!
+//! The catalog writes are also activity events (slice 6a): with an
+//! `EventHook`, `create` / `update` / `delete` append the milestone's
+//! event and `create_pr` appends `merge_request.created` in the SAME write
+//! transaction as the row. An update that changes nothing appends none.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -45,6 +50,7 @@ use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
 use crate::error::Result;
 
+use super::event_store::{merge_request_subject, milestone_subject, EventHook, EventStore};
 use super::pr_store::{PrRecord, PrStore};
 
 const MILESTONES: TableDefinition<&str, &[u8]> = TableDefinition::new("milestones");
@@ -274,12 +280,14 @@ impl MilestoneStore {
     /// because the name is canonicalised first) is refused and nothing is
     /// written; so are a malformed name, a blank or over-long title, an
     /// over-long description and a due instant outside the renderable range.
+    /// With a hook, the `milestone.created` event rides the same transaction.
     pub async fn create(
         &self,
         name: &str,
         title: &str,
         description: Option<&str>,
         due_us: Option<i64>,
+        hook: Option<EventHook>,
     ) -> Result<MilestoneRecord> {
         let name = canonical_name(name)?;
         let title = canonical_title(title)?;
@@ -304,6 +312,15 @@ impl MilestoneStore {
                 milestones.insert(name.as_str(), data.as_slice())?;
                 record
             };
+            if let Some(hook) = &hook {
+                EventStore::append_in(
+                    &txn,
+                    hook,
+                    &milestone_subject(&record.name),
+                    &record.title,
+                    crate::now_micros() as i64,
+                )?;
+            }
             txn.commit()?;
             Ok(record)
         })
@@ -314,10 +331,13 @@ impl MilestoneStore {
     /// every provided field is validated BEFORE anything is written (a
     /// refused title changes nothing), and `description` / `due_us` given
     /// as `Some(None)` are cleared. `None` = no catalog row by that name.
+    /// With a hook, a change that moved the row appends `milestone.updated`
+    /// in the same transaction; a patch that changed nothing appends none.
     pub async fn update(
         &self,
         name: &str,
         patch: MilestonePatch,
+        hook: Option<EventHook>,
     ) -> Result<Option<MilestoneRecord>> {
         // Validate the incoming fields up front: a bad title must refuse
         // the whole edit, never half of it.
@@ -349,6 +369,7 @@ impl MilestoneStore {
                 else {
                     return Ok(None);
                 };
+                let before = record.clone();
                 if let Some(title) = title {
                     record.title = title;
                 }
@@ -363,6 +384,17 @@ impl MilestoneStore {
                 }
                 let data = rmp_serde::to_vec_named(&record)?;
                 milestones.insert(name.as_str(), data.as_slice())?;
+                if record != before {
+                    if let Some(hook) = &hook {
+                        EventStore::append_in(
+                            &txn,
+                            hook,
+                            &milestone_subject(&record.name),
+                            &record.title,
+                            crate::now_micros() as i64,
+                        )?;
+                    }
+                }
                 record
             };
             txn.commit()?;
@@ -385,6 +417,7 @@ impl MilestoneStore {
                 state: Some(state),
                 ..MilestonePatch::default()
             },
+            None,
         )
         .await
     }
@@ -392,21 +425,35 @@ impl MilestoneStore {
     /// Delete a catalog milestone AND clear the `milestone` field of every
     /// request naming it, in the SAME write transaction (the cascade).
     /// Answers `None` when no catalog row held that name, else `Some(n)`
-    /// with the number of requests the cascade cleared.
-    pub async fn delete(&self, name: &str) -> Result<Option<u32>> {
+    /// with the number of requests the cascade cleared. With a hook, the
+    /// `milestone.deleted` event (titled with the row as it stood) rides
+    /// the same transaction.
+    pub async fn delete(&self, name: &str, hook: Option<EventHook>) -> Result<Option<u32>> {
         let Ok(name) = canonical_name(name) else {
             return Ok(None);
         };
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || {
             let txn = db.begin_write()?;
-            let removed = {
+            let removed_title = {
                 let mut milestones = txn.open_table(MILESTONES)?;
-                let removed = milestones.remove(name.as_str())?.is_some();
-                removed
+                let removed = milestones.remove(name.as_str())?;
+                match removed {
+                    Some(guard) => decode_row(Some(guard.value().to_vec()))?.map(|row| row.title),
+                    None => None,
+                }
             };
-            if !removed {
+            let Some(title) = removed_title else {
                 return Ok(None);
+            };
+            if let Some(hook) = &hook {
+                EventStore::append_in(
+                    &txn,
+                    hook,
+                    &milestone_subject(&name),
+                    &title,
+                    crate::now_micros() as i64,
+                )?;
             }
             let cleared = PrStore::clear_milestone_in(&txn, &name)?;
             txn.commit()?;
@@ -428,10 +475,13 @@ impl MilestoneStore {
     /// record's `assignee` / `reviewers` are validated in the same
     /// transaction (`pr_people::check_in`), so an unknown user refuses the
     /// create the same way and nothing is written.
+    /// With a hook, the `merge_request.created` event rides the same
+    /// transaction, naming the number this write assigned.
     pub async fn create_pr(
         &self,
         mut record: PrRecord,
         milestone: Option<&str>,
+        hook: Option<EventHook>,
     ) -> Result<PrRecord> {
         let wanted = milestone.map(lookup_name);
         let db = Arc::clone(&self.db);
@@ -449,6 +499,15 @@ impl MilestoneStore {
                 record.milestone = wanted.clone();
                 record.number = PrStore::next_number_in(&txn)?;
                 PrStore::write_in(&txn, &record)?;
+                if let Some(hook) = &hook {
+                    EventStore::append_in(
+                        &txn,
+                        hook,
+                        &merge_request_subject(&record.repo, record.number),
+                        &record.title,
+                        crate::now_micros() as i64,
+                    )?;
+                }
                 record
             };
             txn.commit()?;
@@ -557,6 +616,7 @@ mod tests {
                 "  Zebra release  ",
                 Some("  ships the stripes  "),
                 Some(1_800_000_000_000_000),
+                None,
             )
             .await
             .unwrap();
@@ -566,12 +626,12 @@ mod tests {
         assert_eq!(zebra.due_us, Some(1_800_000_000_000_000));
         assert_eq!(zebra.state, MilestoneState::Open, "a new milestone is open");
         let blank = store
-            .create("alpha", "Alpha", Some("   "), None)
+            .create("alpha", "Alpha", Some("   "), None, None)
             .await
             .unwrap();
         assert_eq!(blank.description, None, "a blank description is absent");
         assert_eq!(blank.due_us, None);
-        store.create("mid", "Mid", None, None).await.unwrap();
+        store.create("mid", "Mid", None, None, None).await.unwrap();
 
         let listed = store.list().await.unwrap();
         let names: Vec<&str> = listed.iter().map(|m| m.name.as_str()).collect();
@@ -588,8 +648,14 @@ mod tests {
     #[tokio::test]
     async fn duplicate_names_are_case_insensitive_and_nothing_is_written() {
         let (_tmp, store, _prs) = store().await;
-        store.create("v1", "Version 1", None, None).await.unwrap();
-        let error = store.create("V1", "Another", None, None).await.unwrap_err();
+        store
+            .create("v1", "Version 1", None, None, None)
+            .await
+            .unwrap();
+        let error = store
+            .create("V1", "Another", None, None, None)
+            .await
+            .unwrap_err();
         assert_eq!(
             refusal_message(&error).as_deref(),
             Some("milestone 'v1' already exists")
@@ -609,7 +675,10 @@ mod tests {
             ("v_1", "must match"),
             ("v 1", "must match"),
         ] {
-            let error = store.create(name, "Title", None, None).await.unwrap_err();
+            let error = store
+                .create(name, "Title", None, None, None)
+                .await
+                .unwrap_err();
             assert!(
                 refusal_message(&error).unwrap().contains(reason),
                 "name {name:?}: {error}"
@@ -617,19 +686,31 @@ mod tests {
         }
         let too_long = "a".repeat(MAX_MILESTONE_NAME_CHARS + 1);
         let error = store
-            .create(&too_long, "Title", None, None)
+            .create(&too_long, "Title", None, None, None)
             .await
             .unwrap_err();
         assert!(refusal_message(&error).unwrap().contains("33 characters"));
         // Exactly at the cap is accepted; a digit may lead and dashes may trail.
         store
-            .create(&"a".repeat(MAX_MILESTONE_NAME_CHARS), "Title", None, None)
+            .create(
+                &"a".repeat(MAX_MILESTONE_NAME_CHARS),
+                "Title",
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap();
-        store.create("1-v1-", "Title", None, None).await.unwrap();
+        store
+            .create("1-v1-", "Title", None, None, None)
+            .await
+            .unwrap();
 
         for title in ["", "   "] {
-            let error = store.create("t", title, None, None).await.unwrap_err();
+            let error = store
+                .create("t", title, None, None, None)
+                .await
+                .unwrap_err();
             assert!(
                 refusal_message(&error)
                     .unwrap()
@@ -638,7 +719,13 @@ mod tests {
             );
         }
         let error = store
-            .create("t", &"é".repeat(MAX_MILESTONE_TITLE_CHARS + 1), None, None)
+            .create(
+                "t",
+                &"é".repeat(MAX_MILESTONE_TITLE_CHARS + 1),
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap_err();
         assert!(
@@ -646,13 +733,19 @@ mod tests {
             "counted in characters, not bytes: {error}"
         );
         store
-            .create("t", &"é".repeat(MAX_MILESTONE_TITLE_CHARS), None, None)
+            .create(
+                "t",
+                &"é".repeat(MAX_MILESTONE_TITLE_CHARS),
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap();
 
         let over = "x".repeat(MAX_MILESTONE_DESCRIPTION_BYTES + 1);
         let error = store
-            .create("d", "Title", Some(&over), None)
+            .create("d", "Title", Some(&over), None, None)
             .await
             .unwrap_err();
         assert!(refusal_message(&error).unwrap().contains("at most"));
@@ -669,13 +762,13 @@ mod tests {
     async fn update_changes_only_the_provided_fields_and_null_clears() {
         let (_tmp, store, _prs) = store().await;
         store
-            .create("v1", "Version 1", Some("first cut"), Some(10))
+            .create("v1", "Version 1", Some("first cut"), Some(10), None)
             .await
             .unwrap();
 
         // Only the title: everything else stands.
         let updated = store
-            .update("V1", patch(Some("Version one"), None, None, None))
+            .update("V1", patch(Some("Version one"), None, None, None), None)
             .await
             .unwrap()
             .unwrap();
@@ -686,7 +779,7 @@ mod tests {
 
         // An empty patch is a no-op that still answers the row.
         let same = store
-            .update("v1", MilestonePatch::default())
+            .update("v1", MilestonePatch::default(), None)
             .await
             .unwrap()
             .unwrap();
@@ -697,6 +790,7 @@ mod tests {
             .update(
                 "v1",
                 patch(None, Some(None), Some(None), Some(MilestoneState::Closed)),
+                None,
             )
             .await
             .unwrap()
@@ -708,7 +802,7 @@ mod tests {
 
         // A blank description on update means absent, like on create.
         let blank = store
-            .update("v1", patch(None, Some(Some("  ")), None, None))
+            .update("v1", patch(None, Some(Some("  ")), None, None), None)
             .await
             .unwrap()
             .unwrap();
@@ -716,7 +810,11 @@ mod tests {
 
         // A refused title changes nothing.
         let error = store
-            .update("v1", patch(Some("  "), Some(Some("kept out")), None, None))
+            .update(
+                "v1",
+                patch(Some("  "), Some(Some("kept out")), None, None),
+                None,
+            )
             .await
             .unwrap_err();
         assert!(refusal_message(&error)
@@ -726,12 +824,12 @@ mod tests {
 
         // Unknown name: None, and not even a catalog key: None too.
         assert!(store
-            .update("nope", patch(Some("x"), None, None, None))
+            .update("nope", patch(Some("x"), None, None, None), None)
             .await
             .unwrap()
             .is_none());
         assert!(store
-            .update("bad name!", MilestonePatch::default())
+            .update("bad name!", MilestonePatch::default(), None)
             .await
             .unwrap()
             .is_none());
@@ -740,7 +838,10 @@ mod tests {
     #[tokio::test]
     async fn set_state_closes_and_reopens() {
         let (_tmp, store, _prs) = store().await;
-        store.create("v1", "Version 1", None, None).await.unwrap();
+        store
+            .create("v1", "Version 1", None, None, None)
+            .await
+            .unwrap();
         assert_eq!(
             store
                 .set_state("V1", MilestoneState::Closed)
@@ -773,7 +874,10 @@ mod tests {
     #[tokio::test]
     async fn set_on_pr_points_clears_and_refuses_unknown_milestones() {
         let (_tmp, store, prs) = store().await;
-        store.create("v1", "Version 1", None, None).await.unwrap();
+        store
+            .create("v1", "Version 1", None, None, None)
+            .await
+            .unwrap();
         let one = pr(&prs, 1, None).await;
         let two = pr(&prs, 2, None).await;
 
@@ -828,21 +932,31 @@ mod tests {
     #[tokio::test]
     async fn delete_cascades_by_clearing_every_request_in_one_transaction() {
         let (_tmp, store, prs) = store().await;
-        store.create("v1", "Version 1", None, None).await.unwrap();
-        store.create("v2", "Version 2", None, None).await.unwrap();
+        store
+            .create("v1", "Version 1", None, None, None)
+            .await
+            .unwrap();
+        store
+            .create("v2", "Version 2", None, None, None)
+            .await
+            .unwrap();
         let a = pr(&prs, 1, Some("v1")).await;
         let b = pr(&prs, 2, Some("v1")).await;
         let c = pr(&prs, 3, Some("v2")).await;
         let d = pr(&prs, 4, None).await;
 
         assert_eq!(
-            store.delete("V1").await.unwrap(),
+            store.delete("V1", None,).await.unwrap(),
             Some(2),
             "case-insensitive; two requests named it"
         );
-        assert_eq!(store.delete("v1").await.unwrap(), None, "already gone");
         assert_eq!(
-            store.delete("not-a-name!").await.unwrap(),
+            store.delete("v1", None,).await.unwrap(),
+            None,
+            "already gone"
+        );
+        assert_eq!(
+            store.delete("not-a-name!", None,).await.unwrap(),
             None,
             "not a catalog key"
         );
@@ -873,13 +987,13 @@ mod tests {
         // The FIELDS are gone, not merely hidden: a milestone re-created
         // under the same name must not resurrect on a request that had it.
         store
-            .create("v1", "Version one again", None, None)
+            .create("v1", "Version one again", None, None, None)
             .await
             .unwrap();
         assert_eq!(prs.get(a.number).await.unwrap().unwrap().milestone, None);
 
         // A milestone no request names deletes with a zero count.
-        assert_eq!(store.delete("v1").await.unwrap(), Some(0));
+        assert_eq!(store.delete("v1", None,).await.unwrap(), Some(0));
     }
 
     /// A pull request created WITH a milestone checks the catalog and inserts
@@ -889,9 +1003,12 @@ mod tests {
     #[tokio::test]
     async fn create_pr_checks_the_catalog_and_inserts_in_one_transaction() {
         let (_tmp, store, prs) = store().await;
-        store.create("v1", "Version one", None, None).await.unwrap();
+        store
+            .create("v1", "Version one", None, None, None)
+            .await
+            .unwrap();
         let record = store
-            .create_pr(sample_pr(None), Some("V1"))
+            .create_pr(sample_pr(None), Some("V1"), None)
             .await
             .expect("a catalog milestone is accepted");
         assert_eq!(record.number, 1, "the first record takes number 1");
@@ -902,7 +1019,7 @@ mod tests {
         );
 
         let refused = store
-            .create_pr(sample_pr(None), Some("nope"))
+            .create_pr(sample_pr(None), Some("nope"), None)
             .await
             .expect_err("an unknown milestone refuses the create");
         assert!(
@@ -914,7 +1031,7 @@ mod tests {
             prs.get(2).await.unwrap().is_none(),
             "no half-written record"
         );
-        let next = store.create_pr(sample_pr(None), None).await.unwrap();
+        let next = store.create_pr(sample_pr(None), None, None).await.unwrap();
         assert_eq!(next.number, 2, "the refused create left no gap");
         assert!(next.milestone.is_none());
     }
@@ -926,19 +1043,19 @@ mod tests {
         let (_tmp, store, _prs) = store().await;
         let over = MilestoneStore::MAX_DUE_US + 1;
         let error = store
-            .create("far", "Too far", None, Some(over))
+            .create("far", "Too far", None, Some(over), None)
             .await
             .expect_err("a due instant beyond year 9999 is refused");
         assert!(error.to_string().contains("outside"), "{error}");
         assert!(store.get("far").await.unwrap().is_none(), "nothing written");
         let negative = store
-            .create("past", "Before the epoch", None, Some(-1))
+            .create("past", "Before the epoch", None, Some(-1), None)
             .await
             .expect_err("a negative due instant is refused");
         assert!(negative.to_string().contains("outside"), "{negative}");
 
         store
-            .create("ok", "Fine", None, Some(MilestoneStore::MAX_DUE_US))
+            .create("ok", "Fine", None, Some(MilestoneStore::MAX_DUE_US), None)
             .await
             .unwrap();
         let error = store
@@ -950,6 +1067,7 @@ mod tests {
                     due_us: Some(Some(over)),
                     state: None,
                 },
+                None,
             )
             .await
             .expect_err("an update beyond the range is refused too");

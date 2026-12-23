@@ -23,6 +23,12 @@
 //! [`UserRegistry::remove_in`] and `PrStore::clear_person_in` write inside
 //! it), so no record can name a user the registry no longer holds for
 //! longer than that write. The answer reports all four counts (assignee, reviewers, verdicts, comments).
+//!
+//! Both registry writes are also activity events (slice 6a): with an
+//! `EventHook`, `create` appends `user.created` for a NEW row (a token
+//! rotation of an existing name is not a create) and `delete` appends
+//! `user.deleted`, each in the SAME write transaction as the registry row.
+//! The two REST handlers hand the hook in with the admin identity's name.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -39,6 +45,7 @@ use axum::{
 use serde_json::json;
 
 use crate::error::Result;
+use crate::server::event_store::{user_subject, EventHook, EventKind, EventStore};
 use crate::server::handlers::AppState;
 use crate::server::pr_store::PeopleCascade;
 
@@ -167,7 +174,12 @@ impl UserRegistry {
     /// sha256. If the user exists, both the token AND the role are
     /// overwritten (`created_us` is preserved); callers must therefore pass
     /// the intended role on every rotation.
-    pub async fn create(&self, name: &str, role: &str) -> Result<(UserEntry, String)> {
+    pub async fn create(
+        &self,
+        name: &str,
+        role: &str,
+        hook: Option<EventHook>,
+    ) -> Result<(UserEntry, String)> {
         validate_name(name)?;
         validate_role(role)?;
         // 32 random bytes → 64 hex chars. getrandom is in the dependency
@@ -190,13 +202,14 @@ impl UserRegistry {
                 // created_us means "when this user was first registered" —
                 // a token rotation must not reset it (mirrors the repo
                 // registry's created_us semantics).
-                let created_us = match table.get(entry_name.as_str())?.map(|g| g.value().to_vec()) {
-                    Some(bytes) => {
-                        let old: UserEntry = rmp_serde::from_slice(&bytes)?;
-                        old.created_us
-                    }
-                    None => now,
-                };
+                let (created_us, is_new) =
+                    match table.get(entry_name.as_str())?.map(|g| g.value().to_vec()) {
+                        Some(bytes) => {
+                            let old: UserEntry = rmp_serde::from_slice(&bytes)?;
+                            (old.created_us, false)
+                        }
+                        None => (now, true),
+                    };
                 let entry = UserEntry {
                     name: entry_name.clone(),
                     token_sha256,
@@ -205,6 +218,17 @@ impl UserRegistry {
                 };
                 let data = rmp_serde::to_vec_named(&entry)?;
                 table.insert(entry_name.as_str(), data.as_slice())?;
+                if is_new {
+                    if let Some(hook) = &hook {
+                        EventStore::append_in(
+                            &txn,
+                            hook,
+                            &user_subject(&entry.name),
+                            &entry.name,
+                            now,
+                        )?;
+                    }
+                }
                 entry
             };
             txn.commit()?;
@@ -251,7 +275,11 @@ impl UserRegistry {
     /// how many requests lost them in each field. `None` = no registry row
     /// by that name, in which case nothing else is touched either (the
     /// bootstrap identity is never a row, so deleting it is `None`).
-    pub async fn delete(&self, name: &str) -> Result<Option<PeopleCascade>> {
+    pub async fn delete(
+        &self,
+        name: &str,
+        hook: Option<EventHook>,
+    ) -> Result<Option<PeopleCascade>> {
         let db = Arc::clone(&self.db);
         let name = name.to_string();
         tokio::task::spawn_blocking(move || {
@@ -268,6 +296,15 @@ impl UserRegistry {
                     crate::server::review_store::ReviewStore::clear_person_in(&txn, &name)?;
                 cascade.comments =
                     crate::server::review_store::ReviewStore::clear_comments_in(&txn, &name)?;
+                if let Some(hook) = &hook {
+                    EventStore::append_in(
+                        &txn,
+                        hook,
+                        &user_subject(&name),
+                        &name,
+                        crate::now_micros() as i64,
+                    )?;
+                }
                 cascade
             };
             txn.commit()?;
@@ -374,9 +411,10 @@ pub async fn create_user(
     State(state): State<AppState>,
     req: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    if let Err(resp) = require_admin(&req) {
-        return *resp;
-    }
+    let identity = match require_admin(&req) {
+        Ok(identity) => identity,
+        Err(resp) => return *resp,
+    };
     let body = match axum::body::to_bytes(req.into_body(), 64 * 1024).await {
         Ok(b) => b,
         Err(_) => return json_err(StatusCode::BAD_REQUEST, "body read failed"),
@@ -390,7 +428,8 @@ pub async fn create_user(
         .get("role")
         .and_then(|v| v.as_str())
         .unwrap_or("reader");
-    match state.user_registry.create(name, role).await {
+    let hook = EventHook::new(EventKind::UserCreated, &identity.name);
+    match state.user_registry.create(name, role, Some(hook)).await {
         Ok((entry, raw_token)) => (
             StatusCode::CREATED,
             Json(json!({
@@ -432,7 +471,8 @@ pub async fn delete_user(
         Ok(id) => id,
         Err(resp) => return *resp,
     };
-    match state.user_registry.delete(&name).await {
+    let hook = EventHook::new(EventKind::UserDeleted, &identity.name);
+    match state.user_registry.delete(&name, Some(hook)).await {
         // The cascade's counts are the registry call's answer. They do not
         // ride this response: a 204 carries no body (the transport drops
         // it), and the delete's contract stays a bare 204.
@@ -466,7 +506,7 @@ mod tests {
     #[tokio::test]
     async fn test_create_resolve_roundtrip() {
         let (_d, reg) = registry().await;
-        let (entry, raw) = reg.create("alice", "operator").await.unwrap();
+        let (entry, raw) = reg.create("alice", "operator", None).await.unwrap();
         assert_eq!(entry.name, "alice");
         assert_eq!(entry.role, "operator");
         assert_ne!(raw, entry.token_sha256, "raw token must not be stored");
@@ -482,7 +522,7 @@ mod tests {
     #[tokio::test]
     async fn test_resolve_rejects_wrong_token() {
         let (_d, reg) = registry().await;
-        let (_e, raw) = reg.create("bob", "reader").await.unwrap();
+        let (_e, raw) = reg.create("bob", "reader", None).await.unwrap();
         assert!(reg.resolve(&raw).await.is_some());
         assert!(reg.resolve("wrong-token").await.is_none());
         assert!(reg.resolve("").await.is_none());
@@ -491,8 +531,8 @@ mod tests {
     #[tokio::test]
     async fn test_create_overwrites_token_keeps_created() {
         let (_d, reg) = registry().await;
-        let (first, raw1) = reg.create("carol", "reader").await.unwrap();
-        let (second, raw2) = reg.create("carol", "admin").await.unwrap();
+        let (first, raw1) = reg.create("carol", "reader", None).await.unwrap();
+        let (second, raw2) = reg.create("carol", "admin", None).await.unwrap();
         assert_ne!(raw1, raw2);
         assert_eq!(second.role, "admin");
         assert_eq!(second.created_us, first.created_us);
@@ -504,24 +544,27 @@ mod tests {
     #[tokio::test]
     async fn test_list_delete() {
         let (_d, reg) = registry().await;
-        reg.create("a", "reader").await.unwrap();
-        reg.create("b", "admin").await.unwrap();
+        reg.create("a", "reader", None).await.unwrap();
+        reg.create("b", "admin", None).await.unwrap();
         let all = reg.list().await.unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].name, "a");
-        let cascade = reg.delete("a").await.unwrap().expect("a was a row");
+        let cascade = reg.delete("a", None).await.unwrap().expect("a was a row");
         assert_eq!(cascade, PeopleCascade::default(), "no request named a");
         assert!(reg.get("a").await.unwrap().is_none());
         assert!(reg.list().await.unwrap().len() == 1);
-        assert!(reg.delete("a").await.unwrap().is_none(), "already gone");
+        assert!(
+            reg.delete("a", None).await.unwrap().is_none(),
+            "already gone"
+        );
     }
 
     #[tokio::test]
     async fn test_validation() {
         let (_d, reg) = registry().await;
-        assert!(reg.create("UPPER", "reader").await.is_err());
-        assert!(reg.create("has space", "reader").await.is_err());
-        assert!(reg.create("ok-name", "superuser").await.is_err());
+        assert!(reg.create("UPPER", "reader", None).await.is_err());
+        assert!(reg.create("has space", "reader", None).await.is_err());
+        assert!(reg.create("ok-name", "superuser", None).await.is_err());
     }
 
     #[test]
