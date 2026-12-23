@@ -1,6 +1,6 @@
 import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { defineComponent, h, nextTick } from "vue";
 import { createMemoryHistory, createRouter, type Router } from "vue-router";
 
@@ -11,6 +11,7 @@ import { setRpcClientFactory } from "./api/gateway";
 import { installNoaI18n } from "./i18n";
 import { router } from "./router";
 import { useSessionStore } from "./stores/session";
+import { PROSE_WARM_UP_MS, warmProse } from "@/test/prose";
 import SnapshotDetailView from "./views/browse/SnapshotDetailView";
 import SnapshotsView from "./views/browse/SnapshotsView";
 import MergeRequestDetailView from "./views/merge/MergeRequestDetailView";
@@ -305,6 +306,12 @@ function footerTab(wrapper: ReturnType<typeof mount>, label: string) {
 
 // Every read goes through the ONE gateway instance, which dials only with a
 // stored credential: seed one per test (the session the shell would have).
+// The renderer's engines load once per file (see @/test/prose); every body
+// after that lands within the suites' settle.
+beforeAll(async () => {
+  await warmProse();
+}, PROSE_WARM_UP_MS);
+
 beforeEach(() => {
   installNoaI18n();
   window.localStorage.setItem("noa.server_base_url", "http://noa.test");
