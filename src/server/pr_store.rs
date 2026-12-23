@@ -1,15 +1,81 @@
 //! Self-hosted pull-request store (P6#B2) — redb-backed PR records served by
 //! noa-server so PRs can be created and merged on the user's own platform.
+//!
+//! The request's title and description are editable in place (slice 7d):
+//! [`PrStore::update_fields`] applies a partial edit in ONE write
+//! transaction -- read, canonicalise, rewrite, and the `merge_request.updated`
+//! event appended through the hook in the same commit -- the issue lane's
+//! `update` on the request side. A MERGED request is immutable history and
+//! refused; an open or closed one is editable. A refusal this module states
+//! itself (a blank or over-long title, an over-long body, a merged request) is
+//! a [`PrRefusal`]: the RPC lane maps it to INVALID_PARAMS carrying this
+//! message, never to an opaque 500.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
+use super::event_store::{merge_request_subject, EventHook, EventStore};
 use crate::error::Result;
 use crate::forge::PrMetadata;
 
 const PRS: TableDefinition<u64, &[u8]> = TableDefinition::new("prs");
+
+/// Longest pull-request title an edit accepts, in characters (any script):
+/// the issue lane's cap.
+pub const MAX_PR_TITLE_CHARS: usize = 200;
+
+/// Longest pull-request body an edit accepts, in UTF-8 bytes: the issue
+/// lane's cap.
+pub const MAX_PR_BODY_BYTES: usize = 64 * 1024;
+
+/// A refusal the edit lane states itself: a blank or over-long title, an
+/// over-long body, or an edit of a MERGED request. The message is the
+/// caller-facing reason; the RPC lane turns it into INVALID_PARAMS with this
+/// text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct PrRefusal(pub String);
+
+/// The caller-facing message when a store failure is a [`PrRefusal`];
+/// `None` means a storage fault that belongs in the server log, not the wire.
+pub fn refusal_message(error: &anyhow::Error) -> Option<String> {
+    error
+        .downcast_ref::<PrRefusal>()
+        .map(|PrRefusal(message)| message.clone())
+}
+
+fn refuse(message: impl Into<String>) -> anyhow::Error {
+    PrRefusal(message.into()).into()
+}
+
+fn canonical_title(raw: &str) -> std::result::Result<String, PrRefusal> {
+    let title = raw.trim();
+    if title.is_empty() {
+        return Err(PrRefusal(
+            "pull request title must not be empty".to_string(),
+        ));
+    }
+    let chars = title.chars().count();
+    if chars > MAX_PR_TITLE_CHARS {
+        return Err(PrRefusal(format!(
+            "pull request title is {chars} characters; at most {MAX_PR_TITLE_CHARS} are allowed"
+        )));
+    }
+    Ok(title.to_string())
+}
+
+fn canonical_body(raw: &str) -> std::result::Result<String, PrRefusal> {
+    let body = raw.trim();
+    if body.len() > MAX_PR_BODY_BYTES {
+        return Err(PrRefusal(format!(
+            "pull request body is {} bytes; at most {MAX_PR_BODY_BYTES} are stored",
+            body.len()
+        )));
+    }
+    Ok(body.to_string())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 #[ts(export, export_to = "../packages/webui/src/bindings/pr_record.ts")]
@@ -192,6 +258,90 @@ impl PrStore {
         let data = rmp_serde::to_vec_named(record)?;
         table.insert(record.number, data.as_slice())?;
         Ok(())
+    }
+
+    /// Apply a partial edit to one request's title and description in ONE
+    /// write transaction, the issue lane's `update` on the request side.
+    /// Only the fields given change (absent / `None` keeps the stored one).
+    /// A MERGED request is immutable history and refused naming it -- a
+    /// CLOSED one is editable, since it can be reopened; the state is
+    /// decided BEFORE any field is looked at, exactly as the review lane
+    /// refuses a request that is no longer open before it reads the body.
+    /// The given fields are then canonicalised BEFORE anything is written
+    /// (the title trimmed, 1..=[MAX_PR_TITLE_CHARS] characters; the body
+    /// trimmed, at most [MAX_PR_BODY_BYTES] UTF-8 bytes) and a bad one is
+    /// refused naming it. Values equal to the stored ones, or a call with
+    /// neither field, are a no-op: nothing is written, nothing is appended
+    /// and the stored record is answered as it stands. A REAL change
+    /// rewrites the record -- title and body only, every other field
+    /// byte-identical -- and appends the hook's event (`merge_request.updated`)
+    /// on the request's subject, titled with the NEW title, in the SAME
+    /// transaction. The record has no `updated_at`: the event is the audit
+    /// trail. `None` = no request by that number, nothing written.
+    pub async fn update_fields(
+        &self,
+        number: u64,
+        title: Option<&str>,
+        body: Option<&str>,
+        hook: Option<EventHook>,
+    ) -> Result<Option<PrRecord>> {
+        let title = title.map(str::to_string);
+        let body = body.map(str::to_string);
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || {
+            let txn = db.begin_write()?;
+            let updated = {
+                let Some(mut record) = Self::read_in(&txn, number)? else {
+                    return Ok(None);
+                };
+                if record.state == "merged" {
+                    return Err(refuse(format!(
+                        "pull request #{number} is merged — merged history is immutable and cannot be edited"
+                    )));
+                }
+                let title = match title.as_deref() {
+                    Some(raw) => Some(canonical_title(raw)?),
+                    None => None,
+                };
+                let body = match body.as_deref() {
+                    Some(raw) => Some(canonical_body(raw)?),
+                    None => None,
+                };
+                // Supplying a field equal to the stored one is not a change:
+                // only the fields that actually differ rewrite the record (the
+                // no-op rule of the issue lane and of the state setters).
+                let mut changed = false;
+                if let Some(title) = title {
+                    if record.title != title {
+                        record.title = title;
+                        changed = true;
+                    }
+                }
+                if let Some(body) = body {
+                    if record.body != body {
+                        record.body = body;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    return Ok(Some(record));
+                }
+                Self::write_in(&txn, &record)?;
+                if let Some(hook) = &hook {
+                    EventStore::append_in(
+                        &txn,
+                        hook,
+                        &merge_request_subject(&record.repo, record.number),
+                        &record.title,
+                        crate::now_micros() as i64,
+                    )?;
+                }
+                record
+            };
+            txn.commit()?;
+            Ok(Some(updated))
+        })
+        .await?
     }
 
     /// Clear the `milestone` field on every record naming `name`, inside
@@ -428,6 +578,7 @@ pub struct PeopleCascade {
 mod tests {
     use super::*;
     use crate::forge::PrMetadata;
+    use crate::server::event_store::{EventFilter, EventKind};
 
     fn record(number: u64) -> PrRecord {
         PrRecord {
@@ -801,5 +952,205 @@ mod tests {
             4,
             "a cascade rewrites, it never drops a record"
         );
+    }
+
+    /// `update_fields` is the issue lane's `update` on the request side, in
+    /// one transaction with its event: only the given fields change, and a
+    /// real change rewrites the record (every other field byte-identical)
+    /// and appends exactly ONE `merge_request.updated` on the request's
+    /// subject, titled with the NEW title, attributed to the hook's actor.
+    /// Equal fields and a no-field call write and append nothing; a blank or
+    /// over-long title and an over-long body are refused naming the cap with
+    /// the record untouched; a CLOSED request is editable while a MERGED one
+    /// is refused naming merged history; an unknown number is `None`.
+    #[tokio::test]
+    async fn test_update_fields_edits_in_place_with_its_event() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = Arc::new(
+            redb::Database::builder()
+                .create(tmp.path().join("edit.redb"))
+                .unwrap(),
+        );
+        let store = PrStore::new(db.clone()).unwrap();
+        let events = EventStore::new(db).unwrap();
+        let hook = || Some(EventHook::new(EventKind::MergeRequestUpdated, "ada"));
+        /// The log, oldest first, as `(kind, actor, subject, title)`.
+        async fn log(events: &EventStore) -> Vec<(String, String, String, String)> {
+            let mut rows: Vec<_> = events
+                .list(100, None, &EventFilter::default())
+                .await
+                .unwrap()
+                .0
+                .into_iter()
+                .map(|event| (event.kind, event.actor, event.subject, event.title))
+                .collect();
+            rows.reverse();
+            rows
+        }
+
+        let mut open = record(0);
+        open.body = "Ship it".to_string();
+        open.milestone = Some("v1".to_string());
+        let open = store.create(open).await.unwrap();
+        let subject = merge_request_subject(&open.repo, open.number);
+
+        // The title alone, trimmed; the event rides the same transaction and
+        // is titled with the title as it now stands.
+        let updated = store
+            .update_fields(open.number, Some("  Ship it now  "), None, hook())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.title, "Ship it now");
+        assert_eq!(updated.body, "Ship it");
+        assert_eq!(updated.milestone.as_deref(), Some("v1"), "untouched");
+        assert_eq!(updated.state, "open");
+        assert_eq!(updated.created_at, open.created_at);
+        assert_eq!(
+            log(&events).await,
+            [(
+                "merge_request.updated".to_string(),
+                "ada".to_string(),
+                subject.clone(),
+                "Ship it now".to_string()
+            )]
+        );
+        // The body alone.
+        let updated = store
+            .update_fields(open.number, None, Some("With tests"), hook())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.title, "Ship it now");
+        assert_eq!(updated.body, "With tests");
+        // Both at once.
+        let updated = store
+            .update_fields(open.number, Some("Both"), Some(""), hook())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (updated.title.as_str(), updated.body.as_str()),
+            ("Both", "")
+        );
+        assert_eq!(
+            log(&events)
+                .await
+                .iter()
+                .map(|(kind, _, _, title)| (kind.clone(), title.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "merge_request.updated".to_string(),
+                    "Ship it now".to_string()
+                ),
+                (
+                    "merge_request.updated".to_string(),
+                    "Ship it now".to_string()
+                ),
+                ("merge_request.updated".to_string(), "Both".to_string()),
+            ],
+            "one event per real change"
+        );
+        let stored = store.get(open.number).await.unwrap().unwrap();
+        assert_eq!(stored.title, "Both");
+        assert_eq!(stored.body, "");
+
+        // Equal fields (even padded) and a no-field call are no-ops: the same
+        // record back, nothing written, nothing appended.
+        for (title, body) in [(Some(" Both "), None), (None, Some("")), (None, None)] {
+            let same = store
+                .update_fields(open.number, title, body, hook())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(same.title, "Both");
+            assert_eq!(same.body, "");
+        }
+        assert_eq!(log(&events).await.len(), 3, "a no-op appends nothing");
+
+        // Refusals name the cap and leave the record untouched, with no event.
+        let over_title = "a".repeat(MAX_PR_TITLE_CHARS + 1);
+        let over_body = "x".repeat(MAX_PR_BODY_BYTES + 1);
+        for (title, body, needle) in [
+            (Some("   "), None, "must not be empty"),
+            (Some(over_title.as_str()), None, "at most 200"),
+            (None, Some(over_body.as_str()), "at most 65536"),
+        ] {
+            let error = store
+                .update_fields(open.number, title, body, hook())
+                .await
+                .unwrap_err();
+            let message = refusal_message(&error).expect("a stated refusal");
+            assert!(message.contains(needle), "{message}");
+            assert_eq!(
+                serde_json::to_value(store.get(open.number).await.unwrap().unwrap()).unwrap(),
+                serde_json::to_value(&stored).unwrap()
+            );
+        }
+        // Exactly at the caps is accepted.
+        let at_cap = store
+            .update_fields(
+                open.number,
+                Some(&"a".repeat(MAX_PR_TITLE_CHARS)),
+                Some(&"x".repeat(MAX_PR_BODY_BYTES)),
+                hook(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(at_cap.title.chars().count(), MAX_PR_TITLE_CHARS);
+        assert_eq!(at_cap.body.len(), MAX_PR_BODY_BYTES);
+        assert_eq!(log(&events).await.len(), 4);
+
+        // A CLOSED request is editable (it can be reopened); a MERGED one is
+        // immutable history and refused naming it, record untouched.
+        let mut closed = record(0);
+        closed.state = "closed".to_string();
+        let closed = store.create(closed).await.unwrap();
+        let reopened_edit = store
+            .update_fields(closed.number, Some("A typo fixed"), None, hook())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened_edit.title, "A typo fixed");
+        assert_eq!(reopened_edit.state, "closed", "the edit moves no state");
+        let mut merged = record(0);
+        merged.state = "merged".to_string();
+        let merged = store.create(merged).await.unwrap();
+        let error = store
+            .update_fields(merged.number, Some("Too late"), None, hook())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal_message(&error).as_deref(),
+            Some(
+                format!(
+                    "pull request #{} is merged — merged history is immutable and cannot be edited",
+                    merged.number
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            serde_json::to_value(store.get(merged.number).await.unwrap().unwrap()).unwrap(),
+            serde_json::to_value(&merged).unwrap(),
+            "the merged record stands untouched"
+        );
+        // The state is decided before any field is looked at.
+        let error = store
+            .update_fields(merged.number, Some("   "), None, hook())
+            .await
+            .unwrap_err();
+        assert!(refusal_message(&error).unwrap().contains("merged history"));
+        assert_eq!(log(&events).await.len(), 5);
+
+        // An unknown number is `None`, and nothing is written for it.
+        assert!(store
+            .update_fields(999, Some("Nowhere"), None, hook())
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(log(&events).await.len(), 5);
     }
 }

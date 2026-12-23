@@ -66,6 +66,8 @@ describe("rpc gateway adapter", () => {
     await rpc.createMergeRequest({ title: "t", body: "b", base: "main", head: "work", author: "ada", repo: "demo" });
     await rpc.mergeMergeRequest(7, true);
     await rpc.closeMergeRequest(7);
+    await rpc.updateMergeRequest(7, { title: "t2", body: "b2" });
+    await rpc.updateMergeRequest(7, { body: "b3" });
     await rpc.listSnapshots();
     await rpc.listWorkspaces();
     await rpc.listUsers();
@@ -138,6 +140,10 @@ describe("rpc gateway adapter", () => {
       { method: "prs.create", params: { title: "t", body: "b", base: "main", head: "work", author: "ada", repo: "demo" } },
       { method: "prs.merge", params: { number: 7, squash: true } },
       { method: "prs.close", params: { number: 7 } },
+      // The edit carries only the members it was given: prs.update keeps an
+      // absent field, so a title-only edit never sends body.
+      { method: "prs.update", params: { number: 7, title: "t2", body: "b2" } },
+      { method: "prs.update", params: { number: 7, body: "b3" } },
       { method: "snapshots.list", params: {} },
       { method: "workspaces.list", params: {} },
       { method: "users.list", params: {} },
@@ -209,6 +215,20 @@ describe("rpc gateway adapter", () => {
       { method: "activity.events", params: {} },
     ]);
     expect(hub.clients).toHaveLength(1);
+  });
+
+  it("answers the stored record from prs.update, sending only the fields it was given", async () => {
+    const edited = { ...MR, title: "Add the feature" };
+    hub.respond = canned({ "prs.update": edited });
+    const rpc = createRpcGateway("http://noa.test");
+    await expect(rpc.updateMergeRequest(7, { title: "Add the feature" })).resolves.toEqual(edited);
+    // A cleared description rides as an explicit empty body (that IS a
+    // change); a field not given is not a member at all.
+    await expect(rpc.updateMergeRequest(7, { body: "" })).resolves.toEqual(edited);
+    expect(hub.calls("prs.update").map((call) => call.params)).toEqual([
+      { number: 7, title: "Add the feature" },
+      { number: 7, body: "" },
+    ]);
   });
 
   it("drops absent filters instead of sending them", async () => {

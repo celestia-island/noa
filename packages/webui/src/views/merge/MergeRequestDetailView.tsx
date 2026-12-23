@@ -29,6 +29,16 @@
 // updated record), so the page never needs a second round-trip or a refresh
 // button; a successful merge/close also bumps the changes panel's token,
 // because which pair `diff.pr` compares changes with the request's state.
+// The cluster also carries a ghost 'Edit merge request' (slice 7d) for a
+// write role on an OPEN or CLOSED request: it opens ONE inline form in the
+// Overview's description card, over the description and above the labels
+// (which stay mounted), seeded from the record. Save sends prs.update with
+// ONLY the fields whose trimmed draft differs from the record (an unchanged
+// draft has nothing to save); the answer replaces the record, so the header
+// title and the body follow with no second prs.get. A refused save keeps the
+// form and the server's message; Cancel drops the draft, and so does leaving
+// for another request. A MERGED request has no Edit: merged history is
+// immutable and the server refuses the edit. A reader sees no Edit either.
 // The merge button stays ENABLED whatever the review gate says (the server
 // is the gate and answers 422); its `title` carries the first blocking
 // reason from `prs.review.summary`, the same read the Overview chip and the
@@ -39,8 +49,12 @@
 //
 // This is a read-once page: useAsyncData without polling (a detail view that
 // silently re-fetches under the reader is not a detail view).
+//
+// A same-route number change clears the record BEFORE the reload, so a late
+// answer of a merge, a close or an edit that was in flight describes the old
+// request and lands on nothing.
 
-import { computed, defineComponent, ref, watch } from "vue";
+import { computed, defineComponent, ref, watch, type VNode } from "vue";
 import { useRoute, useRouter } from "vue-router";
 
 import {
@@ -48,6 +62,7 @@ import {
   HkAlert,
   HkButton,
   HkCard,
+  HkInput,
   HkPageHeader,
   HkStatusPill,
   PageActionSlot,
@@ -63,6 +78,7 @@ import type { MergeStatusResult, ReviewSummary } from "@/bindings";
 import { PageState } from "@/components/PageState";
 import { toGatewayError, useAsyncData, useErrorCopy } from "@/composables/useAsyncData";
 import { useT } from "@/i18n";
+import { useSessionStore } from "@/stores/session";
 
 import { MrChanges } from "./MrChanges";
 import { MrCommitDiff, type CommitRow } from "./MrCommitDiff";
@@ -74,6 +90,12 @@ import { MrPeople } from "./MrPeople";
 import "./merge.scss";
 
 type MrJob = "merge" | "close";
+
+/** The fields an edit may change; prs.update keeps every absent one. */
+interface MrEditPatch {
+  title?: string;
+  body?: string;
+}
 
 type MrTab = "overview" | "commits" | "changes" | "discussion";
 
@@ -113,6 +135,8 @@ export default defineComponent({
     const router = useRouter();
     const { t } = useT();
     const bar = useActionBar();
+    const session = useSessionStore();
+    const readOnly = computed(() => session.identity?.role === "reader");
 
     // The route param is the identity; a non-numeric path segment is not a
     // server error but a missing resource, so it renders the not-found copy.
@@ -267,17 +291,25 @@ export default defineComponent({
     }
 
     async function mergeSquash(): Promise<void> {
-      if (busy.value || !lane.data.value) return;
+      const current = lane.data.value;
+      if (busy.value || !current) return;
+      // The request the write is about: a same-route number change while it
+      // is in flight must not adopt the old request's answer into the new
+      // page (the record is cleared on the change, so this lands on nothing).
+      const target = current.number;
       busy.value = "merge";
       actionError.value = null;
       try {
         // The gateway answers with the updated record: adopt it instead of
         // re-reading (one request, and the page shows the merge the server
         // actually performed).
-        lane.data.value = await gateway.mergeMergeRequest(number.value, true);
+        const updated = await gateway.mergeMergeRequest(target, true);
+        if (lane.data.value?.number !== target) return;
+        lane.data.value = updated;
         changesToken.value += 1;
         void mergeStatus.reload();
       } catch (error) {
+        if (lane.data.value?.number !== target) return;
         actionError.value = toGatewayError(error);
         // A refused merge (a conflict the snapshot did not see, a gate that
         // closed since the preview) or a failed one is exactly when the
@@ -292,14 +324,20 @@ export default defineComponent({
     }
 
     async function closeRequest(): Promise<void> {
-      if (busy.value || !lane.data.value) return;
+      const current = lane.data.value;
+      if (busy.value || !current) return;
+      // As in mergeSquash: the answer is about `target`, or it is dropped.
+      const target = current.number;
       busy.value = "close";
       actionError.value = null;
       try {
-        lane.data.value = await gateway.closeMergeRequest(number.value);
+        const updated = await gateway.closeMergeRequest(target);
+        if (lane.data.value?.number !== target) return;
+        lane.data.value = updated;
         changesToken.value += 1;
         void mergeStatus.reload();
       } catch (error) {
+        if (lane.data.value?.number !== target) return;
         actionError.value = toGatewayError(error);
         // The close may have been refused because the request moved on:
         // refresh the checks so the card stops telling the old story.
@@ -309,46 +347,213 @@ export default defineComponent({
       }
     }
 
+    // ── edit the title and description (an inline form in the Overview) ──
+    const editing = ref(false);
+    const editTitle = ref("");
+    const editBody = ref("");
+    const savingEdit = ref(false);
+    const editError = ref<GatewayError | null>(null);
+
+    /** What prs.update carries: ONLY the fields whose trimmed draft
+     *  differs from the stored record. The record is stored trimmed, so a
+     *  draft that differs only around the edges is not a change, and a
+     *  cleared description goes as an explicit "" only when the request HAD
+     *  one (a request without one has nothing to clear: typed-then-cleared
+     *  is "" against "", i.e. unchanged). */
+    const editPatch = computed<MrEditPatch>(() => {
+      const current = mergeRequest.value;
+      if (!editing.value || !current) return {};
+      const patch: MrEditPatch = {};
+      const title = editTitle.value.trim();
+      const body = editBody.value.trim();
+      if (title !== current.title) patch.title = title;
+      if (body !== current.body) patch.body = body;
+      return patch;
+    });
+    const editChanged = computed(() => Object.keys(editPatch.value).length > 0);
+    // The disabled Save's reason: nothing differs from the record. `title`
+    // is not a declared HkButton prop; it rides the fall-through attrs.
+    const editSaveTitle = computed(() =>
+      editChanged.value ? undefined : t("mr.edit.unchanged"),
+    );
+
+    function dropEdit(): void {
+      editing.value = false;
+      editTitle.value = "";
+      editBody.value = "";
+      editError.value = null;
+    }
+
+    function openEdit(): void {
+      const current = mergeRequest.value;
+      // A merged request is immutable history (the server refuses the edit)
+      // and a reader writes nothing; both show no Edit to open in the first
+      // place, and the guard here keeps it so.
+      if (!current || readOnly.value || current.state === "merged" || editing.value || savingEdit.value) return;
+      editError.value = null;
+      editTitle.value = current.title;
+      editBody.value = current.body;
+      editing.value = true;
+    }
+
+    function cancelEdit(): void {
+      if (savingEdit.value) return;
+      dropEdit();
+    }
+
+    async function saveEdit(): Promise<void> {
+      const current = mergeRequest.value;
+      const patch = editPatch.value;
+      if (!current || savingEdit.value || !editChanged.value) return;
+      const number = current.number;
+      savingEdit.value = true;
+      editError.value = null;
+      try {
+        // Adopt the stored record the server answers (trimmed fields)
+        // instead of a second prs.get: the header title and the body follow.
+        const updated = await gateway.updateMergeRequest(number, patch);
+        // The page moved to another request while the save was in flight:
+        // the answer describes the old one, whose draft is already dropped.
+        if (mergeRequest.value?.number !== number) return;
+        lane.data.value = updated;
+        dropEdit();
+      } catch (error) {
+        // A refused field (a blank or too-long title), or a request merged
+        // meanwhile (merged history is immutable), keeps the form and the
+        // draft; the server's own message is the copy.
+        if (mergeRequest.value?.number === number) editError.value = toGatewayError(error);
+      } finally {
+        savingEdit.value = false;
+      }
+    }
+
     // ── the header action cluster (registered once; dies with the page) ──
     bar.setActions(() => {
       const record = lane.data.value;
+      if (!record) return [];
+      const working = busy.value !== null;
+      const actions: VNode[] = [];
       // Merged and closed requests are immutable history: neither action
       // exists there, and a dead affordance would be a lie.
-      if (!record || record.state !== "open") return [];
-      const working = busy.value !== null;
-      return [
-        <HkButton
-          key="merge-squash"
-          variant="primary"
-          size="sm"
-          loading={busy.value === "merge"}
-          disabled={working || mergeConflicts.value.length > 0}
-          // The server is the gate and the review gate stays explained by the
-          // summary; a previewed merge conflict is the one extra case that
-          // disables the action before the server's 409. `title` is not one
-          // of HkButton's declared props: it rides the fall-through attrs (the
-          // component spreads them onto its button), so it is passed as a
-          // spread rather than a declared attribute.
-          {...({ title: mergeTitle.value } as Record<string, string | undefined>)}
-          onClick={() => {
-            void mergeSquash();
-          }}
-        >
-          {busy.value === "merge" ? t("mr.detail.merging") : t("mr.detail.mergeSquash")}
-        </HkButton>,
-        <HkButton
-          key="close-request"
-          variant="ghost"
-          size="sm"
-          disabled={working}
-          onClick={() => {
-            void closeRequest();
-          }}
-        >
-          {t("mr.detail.close")}
-        </HkButton>,
-      ];
+      if (record.state === "open") {
+        actions.push(
+          <HkButton
+            key="merge-squash"
+            variant="primary"
+            size="sm"
+            loading={busy.value === "merge"}
+            disabled={working || mergeConflicts.value.length > 0}
+            // The server is the gate and the review gate stays explained by the
+            // summary; a previewed merge conflict is the one extra case that
+            // disables the action before the server's 409. `title` is not one
+            // of HkButton's declared props: it rides the fall-through attrs (the
+            // component spreads them onto its button), so it is passed as a
+            // spread rather than a declared attribute.
+            {...({ title: mergeTitle.value } as Record<string, string | undefined>)}
+            onClick={() => {
+              void mergeSquash();
+            }}
+          >
+            {busy.value === "merge" ? t("mr.detail.merging") : t("mr.detail.mergeSquash")}
+          </HkButton>,
+          <HkButton
+            key="close-request"
+            variant="ghost"
+            size="sm"
+            disabled={working}
+            onClick={() => {
+              void closeRequest();
+            }}
+          >
+            {t("mr.detail.close")}
+          </HkButton>,
+        );
+      }
+      // The edit is the one write a CLOSED request still admits (it can be
+      // reopened, so a typo fix on it is legitimate); a MERGED one is
+      // history the server refuses to rewrite, so it shows no Edit, and a
+      // reader writes nothing. The action opens the form: while it is open,
+      // or its save is in flight, there is nothing to open, and re-seeding
+      // it would drop the draft.
+      if (record.state !== "merged" && !readOnly.value) {
+        actions.push(
+          <HkButton
+            key="mr-edit"
+            variant="ghost"
+            size="sm"
+            disabled={editing.value || savingEdit.value}
+            onClick={openEdit}
+          >
+            {t("mr.detail.edit")}
+          </HkButton>,
+        );
+      }
+      return actions;
     }, PageActionSlot.Primary);
+
+    // The inline edit form replaces the description while it is open; the
+    // labels, milestone and people lines under it stay mounted and usable.
+    // Enter in the title saves (the textarea keeps its newline).
+    function renderEditForm() {
+      const saving = savingEdit.value;
+      return (
+        <form
+          class="noa-mr-edit"
+          onSubmit={(event: Event) => {
+            event.preventDefault();
+            void saveEdit();
+          }}
+        >
+          {editError.value ? (
+            <HkAlert
+              variant="error"
+              message={editError.value.message || t("error.description")}
+            />
+          ) : null}
+          <HkInput
+            modelValue={editTitle.value}
+            onUpdate:modelValue={(value: string) => {
+              editTitle.value = value;
+            }}
+            label={t("mr.edit.field.title")}
+            disabled={saving}
+            submitOnEnter={() => {
+              void saveEdit();
+            }}
+            {...{ maxlength: "200" }}
+          />
+          <HkInput
+            modelValue={editBody.value}
+            onUpdate:modelValue={(value: string) => {
+              editBody.value = value;
+            }}
+            type="textarea"
+            rows={6}
+            autoGrow
+            autoGrowMax={320}
+            label={t("mr.edit.field.body")}
+            disabled={saving}
+          />
+          <div class="noa-mr-edit-actions">
+            <HkButton variant="secondary" size="sm" disabled={saving} onClick={cancelEdit}>
+              {t("common.cancel")}
+            </HkButton>
+            <HkButton
+              variant="primary"
+              size="sm"
+              loading={saving}
+              disabled={saving || !editChanged.value}
+              {...({ title: editSaveTitle.value } as Record<string, string | undefined>)}
+              onClick={() => {
+                void saveEdit();
+              }}
+            >
+              {saving ? t("mr.edit.saving") : t("mr.edit.save")}
+            </HkButton>
+          </div>
+        </form>
+      );
+    }
 
     // One instance serves every /merge-requests/:number link: a new number is
     // a new resource, so the lane reloads.
@@ -360,6 +565,16 @@ export default defineComponent({
         reviewSummary.error.value = null;
         mergeStatus.data.value = null;
         mergeStatus.error.value = null;
+        // The edit draft is page state: it must not survive to the next
+        // request (whose record it would be compared against, or worse,
+        // saved into).
+        dropEdit();
+        // The component is reused across a same-route number change: drop
+        // the previous request's answer BEFORE the read so its header, body
+        // and actions never act on the old number while the new one is in
+        // flight, and a late merge / close / edit answer for the old one
+        // lands on nothing.
+        lane.data.value = null;
         void lane.reload();
         void reviewSummary.reload();
         void mergeStatus.reload();
@@ -425,11 +640,13 @@ export default defineComponent({
       return (
         <div class="noa-split">
           <HkCard>
-            {record.body && record.body.trim().length > 0 ? (
-              <div class="noa-prose">{record.body}</div>
-            ) : (
-              <p class="noa-muted">{t("mr.detail.noBody")}</p>
-            )}
+            {editing.value
+              ? renderEditForm()
+              : record.body && record.body.trim().length > 0 ? (
+                  <div class="noa-prose">{record.body}</div>
+                ) : (
+                  <p class="noa-muted">{t("mr.detail.noBody")}</p>
+                )}
             <MrLabels number={record.number} />
             {/* The milestone is a field of the record: the lane adopts the
                 record the set answers with, like merge / close do. */}

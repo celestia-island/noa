@@ -188,6 +188,12 @@ const messages: Record<string, string> = {
   "noa::mr.detail.mergeSquash": "Merge (squash)",
   "noa::mr.detail.merging": "Merging…",
   "noa::mr.detail.close": "Close merge request",
+  "noa::mr.detail.edit": "Edit merge request",
+  "noa::mr.edit.field.title": "Title",
+  "noa::mr.edit.field.body": "Description",
+  "noa::mr.edit.save": "Save",
+  "noa::mr.edit.saving": "Saving…",
+  "noa::mr.edit.unchanged": "Change the title or the description to save.",
   "noa::mr.detail.commits.empty": "No commits distinguish this branch from its base.",
 
   // ── review: comments, verdicts and the merge gate (slice 3c) ──
@@ -453,6 +459,7 @@ const messages: Record<string, string> = {
   "noa::activity.kind.merge_request.created": "Merge request opened",
   "noa::activity.kind.merge_request.closed": "Merge request closed",
   "noa::activity.kind.merge_request.merged": "Merge request merged",
+  "noa::activity.kind.merge_request.updated": "Merge request edited",
   "noa::activity.kind.review.submitted": "Review submitted",
   "noa::activity.kind.comment.created": "Comment posted",
   "noa::activity.kind.issue.created": "Issue opened",

@@ -168,6 +168,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `prs.reviewers.set` | — | write |
 | `prs.assignee.bulk` | — | read |
 | `prs.reviewers.bulk` | — | read |
+| `prs.update` | — | write |
 | `issues.list` | — | read |
 | `issues.get` | — | read |
 | `issues.create` | — | write |
@@ -182,7 +183,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那二十一个方法里，十八个的结果就是对应 REST 响应的 JSON 体
 （例如 `repos.list` 返回 `{"repos": [...]}`、`mirror.jobs.upsert` 返回保存后的 `MirrorJob`、`mirror.run` 返回 `{"started": true}`），
 两个账号写方法（`users.create` / `users.delete`）回放同一次注册表写入、但带着 REST 答案装不下的字段，
-`mirror.jobs.delete` 回放同一次删除、并在 REST 裸 204 之外带回 `repo_kept`；其余四十一个方法（仓库引用两个、浏览/比较七个、评审六个、标签六个、里程碑六个、人员四个、issue 八个、搜索一个、活动日志一个）的形状见下。
+`mirror.jobs.delete` 回放同一次删除、并在 REST 裸 204 之外带回 `repo_kept`；其余四十二个方法（仓库引用两个、浏览/比较七个、评审六个、标签六个、里程碑六个、人员四个、请求编辑一个、issue 八个、搜索一个、活动日志一个）的形状见下。
 
 浏览/比较七个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`、`diff.file`
 在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
@@ -357,6 +358,13 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   缺省或空串 = 不过滤；过滤发生在存储层、分页之前，所以 `limit` / `offset` 作用于过滤后的集合，并与 `state` / `milestone` 等彼此组合。
 - `prs.create` 多两个可选成员 `assignee` 与 `reviewers`，规则与上面完全相同（注册表检查与创建在**同一个写事务**里）：注册表里没有、创建者自列评审者、
   或超过 10 个评审者 → 400（RPC 侧 `-32602` 带 `data.http_status = 400`，消息点名），不创建任何东西。
+- `prs.update { number, title?, body? }`（write）：**原地编辑**该合并请求的标题与描述，是 `issues.update` 在合并请求一侧的对应物——**只改给出的字段**
+  （缺省或 `null` = 保持原值）；给出的字段先全部规范化（标题去首尾空白后 1–200 字符，正文去首尾空白后 ≤ 64 KiB），不合法 → `-32602` 并点名、一个字段都不改。
+  记录改写与 `merge_request.updated` 事件在**同一个写事务**里提交（`actor` 为连接身份，`subject` 为 `merge_request:<repo>:<n>`，`title` 为编辑后的标题）；
+  给出的值都与存储值相同、或两个字段都缺省 → 原样返回记录、什么都不写、不追加事件。记录上**没有** `updated_at`：事件就是审计轨迹。
+  **已合并（`merged`）的请求是不可变的历史**：→ `-32602`，消息写明 merged history is immutable（状态判定先于字段校验），一个字段都不改；
+  **已关闭（`closed`）的请求可以编辑**（它原则上可以重新打开，关闭的请求上修正一个错字是正当的），编辑本身不改变状态。
+  未知 PR → 404（存在性先于字段校验：号码不存在时即使标题也不合法，答案仍是 404）。返回存储后的 **`PrRecord`**（不是包装对象）。
 - **删除用户会级联**：`DELETE /api/v1/users/{name}`（admin；RPC 车道为下面的 `users.delete`）在删掉注册表行的**同一个写事务**里，把每一条把 TA 记为 `assignee` 的 PR 清掉该字段、
   每一份 `reviewers` 名单去掉 TA，并且**删掉 TA 投下的全部评审裁决与评论**（`pr_reviews` / `pr_comments` 行）——全部与注册表删除在**同一个写事务**里提交（要么都成要么都不成），
   所以已删除评审者的批准不再计数、请求修改不再否决，RPC 这边也不再读到悬空的名字；清掉的是字段本身而不是隐藏——同名用户重建后，任何 PR 都不会重新指回 TA。
@@ -426,12 +434,12 @@ issue 的 `title` + `body` + `project` + `author` + `#number`；标签的 `name`
 （键 `(day, seq)`：`day` 为 Unix 天、`seq` 为当天单调递增的序号，所以键按时间排序，保留策略可整天删除）。
 控制台不再在浏览器里对 `repos.list` + `prs.list` + `snapshots.list` + 十个 `runs.list` 扇出再合并。
 每个**被挂钩的**写方法都恰好追加一条事件，`actor` 是处理程序已握有的身份名（RPC 车道为连接身份，REST 车道为中间件解析的身份；没有身份时记 `system`）。**尚未挂钩**（记作残余）：`prs.labels.set`、`issues.labels.set`、`prs.milestone.set`、`repos.register`、`mirror.jobs.upsert`、`mirror.jobs.delete`、`mirror.run`。**账号事件**（`user.created` / `user.deleted`）只对能读 `users.list` 的角色（admin）可见：对其他人，存储扫描**在计数分页与探针之前**就跳过这些行——它们不占页位、不参与 `next` 的计算，指针指向被隐藏行时按**未知游标**拒绝（`-32602`），所以非 admin 请求 `kinds: ["user.created"]` 得到空页且 `next: null`，也无法借此推断隐藏行的存在或数量。（仍在文档内的残余：可见的 id 形如 `<day>:<seq>`，号码的空档本身能说明某天有事件被隐去。）
-事件的 `kind` 是稳定字符串：`merge_request.created` / `.closed` / `.merged`、`review.submitted`、`comment.created`
+事件的 `kind` 是稳定字符串：`merge_request.created` / `.updated` / `.closed` / `.merged`、`review.submitted`、`comment.created`
 （**只有一种**，由 `subject` 区分是合并请求的评论还是 issue 的评论）、`issue.created` / `.updated` / `.closed` / `.reopened`、
 `label.created` / `.deleted`、`milestone.created` / `.updated` / `.deleted`、`assignee.set`、`reviewers.set`、`user.created` / `.deleted`。
 每条记录为 `{ id, kind, actor, subject, title, created_us }`：`id` 为 `<day>:<seq>`（翻页游标）；`subject` 是事件发生在什么上
 （`merge_request:<repo>:<n>`、`issue:<n>`、`label:<name>`、`milestone:<name>`、`user:<name>`，页面据此深链）；`title` 是当时的记录标题（名称），最多 200 字符。
-**原子性**：在存储写法自然的地方，事件与变更写入**同一个写事务**（记录插入 / 评审 / 评论 / 状态变更 / 标签 / 里程碑 / 人员 / 用户——事件写失败则一起回滚）；
+**原子性**：在存储写法自然的地方，事件与变更写入**同一个写事务**（记录插入 / 请求编辑 / 评审 / 评论 / 状态变更 / 标签 / 里程碑 / 人员 / 用户——事件写失败则一起回滚）；
 `prs.merge` 与 `prs.close` 不是单事务（合并落三个存储，关闭走通用 `put`），它们在最后一次写成功**之后**记录，记录失败只写日志、绝不让用户的动作失败。
 没有改变任何东西的写（重复关闭、同值更新、同一位经办人、已有用户的 token 轮换）不追加事件。
 `limit` 缺省 60、上限 200（0 或超过 200 → `-32602`）；`before` 是上一页 `next` 给出的游标 id，只返回**严格更早**的事件；

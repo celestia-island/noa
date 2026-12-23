@@ -188,6 +188,12 @@ const messages: Record<string, string> = {
   "noa::mr.detail.mergeSquash": "合并（压缩）",
   "noa::mr.detail.merging": "正在合并…",
   "noa::mr.detail.close": "关闭合并请求",
+  "noa::mr.detail.edit": "编辑合并请求",
+  "noa::mr.edit.field.title": "标题",
+  "noa::mr.edit.field.body": "描述",
+  "noa::mr.edit.save": "保存",
+  "noa::mr.edit.saving": "保存中…",
+  "noa::mr.edit.unchanged": "修改标题或描述后即可保存。",
   "noa::mr.detail.commits.empty": "此分支与其基准之间没有提交差异。",
 
   // ── review: comments, verdicts and the merge gate (slice 3c) ──
@@ -451,6 +457,7 @@ const messages: Record<string, string> = {
   "noa::activity.kind.merge_request.created": "合并请求已打开",
   "noa::activity.kind.merge_request.closed": "合并请求已关闭",
   "noa::activity.kind.merge_request.merged": "合并请求已合并",
+  "noa::activity.kind.merge_request.updated": "合并请求已编辑",
   "noa::activity.kind.review.submitted": "评审已提交",
   "noa::activity.kind.comment.created": "评论已发表",
   "noa::activity.kind.issue.created": "议题已新建",

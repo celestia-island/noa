@@ -67,6 +67,7 @@
 //! | prs.reviewers.set | -- | write |
 //! | prs.assignee.bulk | -- | read |
 //! | prs.reviewers.bulk | -- | read |
+//! | prs.update | -- | write |
 //! | issues.list | -- | read |
 //! | issues.get | -- | read |
 //! | issues.create | -- | write |
@@ -204,6 +205,20 @@
 //! assignee field and drops them from its reviewers in the same
 //! transaction as the registry delete, so the RPC surface can never read a
 //! dangling name.
+//!
+//! One edit row completes the request record (slice 7d): `prs.update {
+//! number, title?, body? }` is `issues.update` on the request side. Only the
+//! fields it carries change (absent / `null` = keep); each is canonicalised
+//! (the title trimmed to 1..=200 characters, the body trimmed and at most
+//! [pr_store::MAX_PR_BODY_BYTES] bytes) and a bad one is INVALID_PARAMS naming
+//! it with nothing written. An OPEN or CLOSED request is editable -- a closed
+//! one can be reopened, so a typo fix on it is legitimate -- while a MERGED
+//! one is immutable history and refused with INVALID_PARAMS naming it (the
+//! close lane's rule; the state is decided before any field is looked at).
+//! The record rewrite and the `merge_request.updated` event commit in ONE
+//! write transaction, attributed to the CONNECTION identity; a no-op (equal
+//! fields, or neither field) writes and appends nothing. An unknown request
+//! is the typed 404; the answer is the stored `PrRecord`.
 //!
 //! Two admin rows complete the account administration (slice 7a): they
 //! replay the registry writes the two REST user handlers own, so an admin
@@ -411,7 +426,7 @@ use super::{
     policy::{unreadable_reason, PolicyRead},
     pr_handlers::{self, CreatePrBody, ListPrsParams, MergePrBody},
     pr_people::{self, MAX_REVIEWERS},
-    pr_store::{PeopleCascade, PrFilters, PrRecord},
+    pr_store::{self, PeopleCascade, PrFilters, PrRecord},
     repo_registry::{self, RegisterRepoBody, RepoEntry},
     review_store::{tally, PrComment, PrReview, ReviewGate, ReviewVerdict},
     run_registry::{self, ListRunsParams, RunRecord},
@@ -482,7 +497,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 62] = [
+pub const METHOD_TABLE: [(&str, Capability); 63] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -561,6 +576,11 @@ pub const METHOD_TABLE: [(&str, Capability); 62] = [
     ("prs.reviewers.set", Capability::Write),
     ("prs.assignee.bulk", Capability::Read),
     ("prs.reviewers.bulk", Capability::Read),
+    // The request's own title and description (slice 7d): a write that
+    // changes only the fields it is given, in one transaction with its
+    // `merge_request.updated` event. A merged request is refused by the
+    // store; an open or closed one is editable.
+    ("prs.update", Capability::Write),
     // The issue group (slice 4e): the issue tracker, its comments and label
     // attachments. Listing and reading an issue are read; creating,
     // updating, changing state, commenting and replacing the label set are
@@ -1233,6 +1253,18 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                 async move {
                     let params: PrPeopleBulkParams = parse_params(ctx.params)?;
                     pr_reviewers_bulk(&state, params).await
+                }
+            }
+        })
+        // --- the request's own title and description ---
+        .method_ctx("prs.update", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let actor = connection_name(&ctx)?;
+                    let params: PrUpdateParams = parse_params(ctx.params)?;
+                    pr_update(&state, params, &actor).await
                 }
             }
         })
@@ -2210,6 +2242,29 @@ pub struct PrReviewersEntry {
 pub struct PrReviewersBulkResult {
     /// One entry per stored request, sorted by number.
     pub entries: Vec<PrReviewersEntry>,
+}
+
+// --- the request's own title and description (slice 7d) --------------------
+
+/// prs.update params: the request plus ONLY the fields to change. Absent or
+/// `null` = keep; a given field is validated (title 1..=200 characters, body
+/// at most 64 KiB) and a real change appends `merge_request.updated`. A
+/// merged request is refused: merged history is immutable.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_update_params.ts"
+)]
+pub struct PrUpdateParams {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// New title; absent or `null` = keep.
+    #[ts(optional = nullable)]
+    pub title: Option<String>,
+    /// New description; absent or `null` = keep.
+    #[ts(optional = nullable)]
+    pub body: Option<String>,
 }
 
 // --- issues: the issue tracker, comments and label attachments ------------
@@ -4837,6 +4892,70 @@ async fn pr_reviewers_bulk(
         .map(|(number, reviewers)| PrReviewersEntry { number, reviewers })
         .collect();
     wire_result(&PrReviewersBulkResult { entries }, "prs.reviewers.bulk")
+}
+
+// --- the request's own title and description (slice 7d) --------------------
+//
+// `prs.update` is `issues.update` on the request side: ONE named params
+// object in, the stored `PrRecord` out, the typed 404 for an unknown request,
+// and a refusal the store states itself (a blank or over-long title, an
+// over-long body, a MERGED request) as INVALID_PARAMS carrying the store's
+// message, never to an opaque 500.
+
+/// Map a pr-store failure: a stated refusal is the caller's INVALID_PARAMS
+/// with the store's message; anything else is the server's internal error.
+fn pr_store_error(context: &str, error: anyhow::Error) -> JsonRpcError {
+    match pr_store::refusal_message(&error) {
+        Some(message) => JsonRpcError::invalid_params(&message),
+        None => internal_error(context, error),
+    }
+}
+
+/// `prs.update`: change ONLY the title and description the params carry
+/// (absent / null = keep); a field equal to the stored value and a no-field
+/// call are no-ops that write nothing. An unknown request is the typed 404
+/// (checked first); a MERGED request is immutable history and refused with
+/// INVALID_PARAMS naming it, while an open or closed one is editable; a
+/// refused field is INVALID_PARAMS and changes nothing. A real change
+/// appends `merge_request.updated` in the same transaction, attributed to the
+/// connection identity; a no-op appends nothing.
+async fn pr_update(
+    state: &AppState,
+    params: PrUpdateParams,
+    actor: &str,
+) -> Result<Value, JsonRpcError> {
+    // The typed 404 wins over a refusal: an unknown request names itself
+    // first, exactly like `issues.update` (a caller looking at #999 hears
+    // "not found", not "title is blank", whichever way it is wrong).
+    if state
+        .pr_store
+        .get(params.number)
+        .await
+        .map_err(|error| internal_error("prs.update read", error))?
+        .is_none()
+    {
+        return Err(not_found_error(format!(
+            "pull request #{} not found",
+            params.number
+        )));
+    }
+    let updated = state
+        .pr_store
+        .update_fields(
+            params.number,
+            params.title.as_deref(),
+            params.body.as_deref(),
+            Some(EventHook::new(EventKind::MergeRequestUpdated, actor)),
+        )
+        .await
+        .map_err(|error| pr_store_error("prs.update write", error))?;
+    match updated {
+        Some(record) => wire_result(&record, "prs.update"),
+        None => Err(not_found_error(format!(
+            "pull request #{} not found",
+            params.number
+        ))),
+    }
 }
 
 // --- users: account administration ------------------------------------------
@@ -7584,6 +7703,7 @@ mod tests {
             "prs.milestone.set",
             "prs.assignee.set",
             "prs.reviewers.set",
+            "prs.update",
             "issues.create",
             "issues.update",
             "issues.close",
@@ -7729,6 +7849,7 @@ mod tests {
             "prs.reviewers.set",
             "prs.assignee.bulk",
             "prs.reviewers.bulk",
+            "prs.update",
             "issues.list",
             "issues.get",
             "issues.create",
@@ -11407,6 +11528,308 @@ mod tests {
             .unwrap();
         assert_eq!(dana.verdicts, 1, "one verdict cleared");
         assert_eq!(dana.comments, 1, "one comment cleared");
+    }
+
+    // --- the request's own title and description (slice 7d) -----------------
+
+    /// `prs.update` edits the title and description in place: ONLY the given
+    /// fields change (trimmed) and the stored record is the answer; equal
+    /// fields and a no-field call are no-ops. A blank or over-long title and
+    /// an over-long body are INVALID_PARAMS naming it with the record
+    /// untouched; a MERGED request is immutable history and refused naming
+    /// it, a CLOSED one is editable; an unknown number is the typed 404,
+    /// blank title or not; and a reader is refused by the guard before any
+    /// handler runs.
+    #[tokio::test]
+    async fn prs_update_edits_in_place_and_refuses_what_it_must() {
+        let (_tmp, app, reader, operator, state) = fixture_with_operator().await;
+        let open = put_pr(&state, "noa_base", "feat-x", "open", None).await;
+        let closed = put_pr(&state, "noa_base", "feat-y", "closed", None).await;
+        let merged = put_pr(&state, "noa_base", "feat-z", "merged", None).await;
+        /// The stored record on the wire: `PrRecord` has no `PartialEq`.
+        async fn wire(state: &AppState, number: u64) -> JsonValue {
+            serde_json::to_value(state.pr_store.get(number).await.unwrap().unwrap()).unwrap()
+        }
+
+        // The guard refuses a reader before any handler runs; nothing lands.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.update", json!({ "number": open, "title": "Nope" })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::AUTH_ERROR, "{body}");
+        assert_eq!(
+            state.pr_store.get(open).await.unwrap().unwrap().title,
+            "diff fixture"
+        );
+
+        // Title only: trimmed, every other field as it was, the stored record
+        // the answer.
+        let answer = write(
+            &app,
+            &operator,
+            "prs.update",
+            json!({ "number": open, "title": "  Ship it now  " }),
+        )
+        .await;
+        assert_eq!(answer["number"], open);
+        assert_eq!(answer["title"], "Ship it now");
+        assert_eq!(answer["state"], "open");
+        assert_eq!(answer["head"], "feat-x");
+        let stored = wire(&state, open).await;
+        assert_eq!(stored["title"], "Ship it now");
+        assert_eq!(stored["body"], "");
+
+        // Body only, then both at once.
+        let answer = write(
+            &app,
+            &operator,
+            "prs.update",
+            json!({ "number": open, "body": " With tests " }),
+        )
+        .await;
+        assert_eq!(answer["title"], "Ship it now");
+        assert_eq!(answer["body"], "With tests");
+        let answer = write(
+            &app,
+            TOKEN,
+            "prs.update",
+            json!({ "number": open, "title": "Both", "body": "" }),
+        )
+        .await;
+        assert_eq!(answer["title"], "Both");
+        assert_eq!(answer["body"], "");
+
+        // Equal fields (padded or not), explicit nulls and a no-field call
+        // are no-ops: the same record back, nothing written.
+        for params in [
+            json!({ "number": open, "title": " Both " }),
+            json!({ "number": open, "body": "" }),
+            json!({ "number": open, "title": null, "body": null }),
+            json!({ "number": open }),
+        ] {
+            let answer = write(&app, &operator, "prs.update", params.clone()).await;
+            assert_eq!(answer["title"], "Both", "{params}");
+            assert_eq!(answer["body"], "", "{params}");
+        }
+        let before = wire(&state, open).await;
+
+        // A blank title, a 201-character title and an over-long body are
+        // INVALID_PARAMS naming it, and nothing changes.
+        for (params, needle) in [
+            (
+                json!({ "number": open, "title": "   " }),
+                "pull request title must not be empty",
+            ),
+            (
+                json!({ "number": open, "title": "a".repeat(pr_store::MAX_PR_TITLE_CHARS + 1) }),
+                "at most 200",
+            ),
+            (
+                json!({ "number": open, "body": "x".repeat(pr_store::MAX_PR_BODY_BYTES + 1) }),
+                "at most 65536",
+            ),
+        ] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call("prs.update", params.clone()),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{params}: {body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(needle),
+                "{body}"
+            );
+            assert!(body.get("result").is_none(), "{body}");
+        }
+        assert_eq!(
+            wire(&state, open).await,
+            before,
+            "a refused edit writes nothing"
+        );
+
+        // A MERGED request is immutable history: refused naming it, and the
+        // state is decided before any field is looked at.
+        for params in [
+            json!({ "number": merged, "title": "Too late" }),
+            json!({ "number": merged, "title": "   " }),
+        ] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call("prs.update", params.clone()),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{params}: {body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(&format!(
+                        "pull request #{merged} is merged — merged history is immutable and cannot be edited"
+                    )),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            state.pr_store.get(merged).await.unwrap().unwrap().title,
+            "diff fixture"
+        );
+
+        // A CLOSED request is editable: it can be reopened, so a typo fix on
+        // it is legitimate -- and the edit moves no state.
+        let answer = write(
+            &app,
+            &operator,
+            "prs.update",
+            json!({ "number": closed, "title": "A typo fixed" }),
+        )
+        .await;
+        assert_eq!(answer["title"], "A typo fixed");
+        assert_eq!(answer["state"], "closed");
+
+        // Unknown numbers are the typed 404 -- a blank title or not, the
+        // existence check comes first.
+        for params in [
+            json!({ "number": 999, "title": "x" }),
+            json!({ "number": 999, "title": "   " }),
+            json!({ "number": 999 }),
+        ] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call("prs.update", params.clone()),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{params}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{params}: {body}"
+            );
+            assert_eq!(
+                body["error"]["data"]["http_status"], 404,
+                "{params}: {body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("pull request #999"),
+                "{body}"
+            );
+        }
+    }
+
+    /// A real edit appends exactly ONE `merge_request.updated`, attributed to
+    /// the CONNECTION identity (the operator's name, the admin's
+    /// `bootstrap`), on the request's subject and titled with the title as it
+    /// stands after the edit; an equal-field call, a no-field call and a
+    /// refused one append nothing.
+    #[tokio::test]
+    async fn prs_update_appends_its_event_once_per_real_change() {
+        let (_tmp, app, _reader, state) = fixture().await;
+        let (_entry, op) = state
+            .user_registry
+            .create("op", "operator", None)
+            .await
+            .unwrap();
+        let (_entry, bob) = state
+            .user_registry
+            .create("bob", "operator", None)
+            .await
+            .unwrap();
+        let number = put_pr(&state, "noa_base", "feat-x", "open", None).await;
+        let subject = format!("merge_request:default:{number}");
+        let event = |actor: &str| {
+            (
+                "merge_request.updated".to_string(),
+                actor.to_string(),
+                subject.clone(),
+            )
+        };
+
+        // Title only.
+        write(
+            &app,
+            &op,
+            "prs.update",
+            json!({ "number": number, "title": "Ship it now" }),
+        )
+        .await;
+        assert_eq!(triples(&activity_log(&app, TOKEN).await), [event("op")]);
+        assert_eq!(
+            activity_log(&app, TOKEN).await[0]["title"],
+            "Ship it now",
+            "titled with the title as it stands after the edit"
+        );
+
+        // Body only by another operator, then both by the admin: one event
+        // each, in order.
+        write(
+            &app,
+            &bob,
+            "prs.update",
+            json!({ "number": number, "body": "With tests" }),
+        )
+        .await;
+        write(
+            &app,
+            TOKEN,
+            "prs.update",
+            json!({ "number": number, "title": "Both", "body": "and docs" }),
+        )
+        .await;
+        let events = activity_log(&app, TOKEN).await;
+        assert_eq!(
+            triples(&events),
+            [event("op"), event("bob"), event("bootstrap")]
+        );
+        assert_eq!(
+            events[1]["title"], "Ship it now",
+            "a body edit keeps the title"
+        );
+        assert_eq!(events[2]["title"], "Both");
+
+        // An equal field, a no-field call and a refused one append nothing.
+        write(
+            &app,
+            &op,
+            "prs.update",
+            json!({ "number": number, "title": " Both " }),
+        )
+        .await;
+        write(&app, &op, "prs.update", json!({ "number": number })).await;
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.update", json!({ "number": number, "title": "   " })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS);
+        assert_eq!(activity_log(&app, TOKEN).await.len(), 3);
     }
 
     // --- issues: the issue tracker, comments and label attachments ---

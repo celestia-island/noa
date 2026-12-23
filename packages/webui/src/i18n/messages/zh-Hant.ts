@@ -188,6 +188,12 @@ const messages: Record<string, string> = {
   "noa::mr.detail.mergeSquash": "合併（壓縮）",
   "noa::mr.detail.merging": "正在合併…",
   "noa::mr.detail.close": "關閉合併請求",
+  "noa::mr.detail.edit": "編輯合併請求",
+  "noa::mr.edit.field.title": "標題",
+  "noa::mr.edit.field.body": "描述",
+  "noa::mr.edit.save": "儲存",
+  "noa::mr.edit.saving": "儲存中…",
+  "noa::mr.edit.unchanged": "修改標題或描述後即可儲存。",
   "noa::mr.detail.commits.empty": "此分支與其基準之間沒有提交差異。",
 
   // ── review: comments, verdicts and the merge gate (slice 3c) ──
@@ -451,6 +457,7 @@ const messages: Record<string, string> = {
   "noa::activity.kind.merge_request.created": "合併請求已開啟",
   "noa::activity.kind.merge_request.closed": "合併請求已關閉",
   "noa::activity.kind.merge_request.merged": "合併請求已合併",
+  "noa::activity.kind.merge_request.updated": "合併請求已編輯",
   "noa::activity.kind.review.submitted": "審批已提交",
   "noa::activity.kind.comment.created": "留言已發表",
   "noa::activity.kind.issue.created": "議題已新增",

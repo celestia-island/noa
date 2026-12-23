@@ -188,6 +188,12 @@ const messages: Record<string, string> = {
   "noa::mr.detail.mergeSquash": "الدمج (ضغط الالتزامات)",
   "noa::mr.detail.merging": "جارٍ الدمج…",
   "noa::mr.detail.close": "إغلاق طلب الدمج",
+  "noa::mr.detail.edit": "تحرير طلب الدمج",
+  "noa::mr.edit.field.title": "العنوان",
+  "noa::mr.edit.field.body": "الوصف",
+  "noa::mr.edit.save": "حفظ",
+  "noa::mr.edit.saving": "جارٍ الحفظ…",
+  "noa::mr.edit.unchanged": "غيّر العنوان أو الوصف لتتمكن من الحفظ.",
   "noa::mr.detail.commits.empty": "لا توجد التزامات تميّز هذا الفرع عن أساسه.",
 
   // ── review: comments, verdicts and the merge gate (slice 3c) ──
@@ -451,6 +457,7 @@ const messages: Record<string, string> = {
   "noa::activity.kind.merge_request.created": "تم فتح طلب دمج",
   "noa::activity.kind.merge_request.closed": "تم إغلاق طلب دمج",
   "noa::activity.kind.merge_request.merged": "تم دمج طلب دمج",
+  "noa::activity.kind.merge_request.updated": "تم تعديل طلب دمج",
   "noa::activity.kind.review.submitted": "تم تقديم مراجعة",
   "noa::activity.kind.comment.created": "تم نشر تعليق",
   "noa::activity.kind.issue.created": "تم فتح مشكلة",

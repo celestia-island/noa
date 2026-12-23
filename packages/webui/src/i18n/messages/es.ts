@@ -188,6 +188,12 @@ const messages: Record<string, string> = {
   "noa::mr.detail.mergeSquash": "Fusionar (squash)",
   "noa::mr.detail.merging": "Fusionando…",
   "noa::mr.detail.close": "Cerrar solicitud de fusión",
+  "noa::mr.detail.edit": "Editar solicitud de fusión",
+  "noa::mr.edit.field.title": "Título",
+  "noa::mr.edit.field.body": "Descripción",
+  "noa::mr.edit.save": "Guardar",
+  "noa::mr.edit.saving": "Guardando…",
+  "noa::mr.edit.unchanged": "Cambia el título o la descripción para guardar.",
   "noa::mr.detail.commits.empty": "Ningún commit distingue esta rama de su base.",
 
   // ── review: comments, verdicts and the merge gate (slice 3c) ──
@@ -451,6 +457,7 @@ const messages: Record<string, string> = {
   "noa::activity.kind.merge_request.created": "Solicitud de fusión abierta",
   "noa::activity.kind.merge_request.closed": "Solicitud de fusión cerrada",
   "noa::activity.kind.merge_request.merged": "Solicitud de fusión fusionada",
+  "noa::activity.kind.merge_request.updated": "Solicitud de fusión editada",
   "noa::activity.kind.review.submitted": "Revisión enviada",
   "noa::activity.kind.comment.created": "Comentario publicado",
   "noa::activity.kind.issue.created": "Incidencia abierta",

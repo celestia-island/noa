@@ -29,6 +29,22 @@
   gap: var(--space-8, 0.5rem);
 }
 
+// The detail page's inline title / description edit (slice 7d): the form
+// that replaces the description in the Overview card while it is open (the
+// labels, milestone and people lines under it keep the card's own rhythm),
+// and its footer buttons in the family's one direction.
+.noa-mr-edit {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12, 0.75rem);
+}
+
+.noa-mr-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-8, 0.5rem);
+}
+
 @media (max-width: 640px) {
   .noa-merge-form-row {
     grid-template-columns: minmax(0, 1fr);
