@@ -652,6 +652,12 @@ const messages: Record<string, string> = {
   "noa::issues.edit.save": "Save",
   "noa::issues.edit.saving": "Saving…",
   "noa::issues.edit.unchanged": "Change the title or the description to save.",
+
+  // The cross-references a rendered body links (slice 7i): the tooltips of
+  // an issue anchor, a merge-request anchor and a known user's span.
+  "noa::refs.issue": "Issue #{number}: {title}",
+  "noa::refs.mergeRequest": "Merge request !{number}: {title}",
+  "noa::refs.user": "User {name}",
 };
 
 export default messages;

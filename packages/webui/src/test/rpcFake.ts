@@ -13,6 +13,7 @@ import {
 } from "@celestia-island/plana-rpc-client";
 
 import type { RpcClientFactory, RpcClientLike } from "@/api/gateway";
+import type { RefInput, RefResolution } from "@/bindings";
 
 export interface RecordedCall {
   method: string;
@@ -123,6 +124,32 @@ export function sequenced(queue: unknown[]): Responder {
     const next = queue.shift();
     if (next instanceof Error) throw next;
     return next ?? null;
+  };
+}
+
+/** The targets one reference resolved to (the three members of a
+ *  `RefResolution`; every one absent means the reference resolved to
+ *  nothing). */
+export type RefTargets = Partial<Pick<RefResolution, "issue" | "merge_request" | "user">>;
+
+/** A `refs.resolve` case over a `base` responder: each ref of the batch is
+ *  answered from a table keyed `<kind>:<value>` (the targets it resolved
+ *  to), exactly in the input's order; a ref the table does not name resolves
+ *  to nothing, like the server. Every other method falls through to `base`. */
+export function refResolver(table: Record<string, RefTargets> = {}, base: Responder = () => null): Responder {
+  return (call) => {
+    if (call.method !== "refs.resolve") return base(call);
+    const refs = (call.params as { refs: RefInput[] }).refs;
+    return {
+      refs: refs.map((ref) => ({
+        kind: ref.kind,
+        value: ref.value,
+        issue: null,
+        merge_request: null,
+        user: null,
+        ...table[`${ref.kind}:${ref.value}`],
+      })),
+    };
   };
 }
 

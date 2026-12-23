@@ -106,6 +106,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 让 Mirror 页的创建、编辑、删除与手动运行不必走 REST 车道），
 以及仓库目录的 **admin** 删除 `repos.delete`（回放 `DELETE /api/v1/repos/{name}` 的同一次守卫删除，让 Projects 页不必走 REST 车道），
 以及备份导出的 **admin** 方法 `admin.export`（回放 `POST /api/v1/admin/export` 的同一次实时导出，让 Settings 页不必走 REST 车道）。
+以及解析正文交叉引用的 `refs.resolve`（read：合并请求与 issue 的编号空间彼此独立，服务端解析、控制台只链接解析得出的引用，见下）。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
 （浏览器 WebSocket 唯一可用的承载）。bootstrap token 与用户 token 走同一条判定（常量时间），
@@ -183,13 +184,14 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `search.query` | — | read |
 | `activity.events` | — | read |
 | `admin.export` | `POST /api/v1/admin/export` | **admin** |
+| `refs.resolve` | — | read |
 
 参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那二十三个方法里，十八个的结果就是对应 REST 响应的 JSON 体
 （例如 `repos.list` 返回 `{"repos": [...]}`、`mirror.jobs.upsert` 返回保存后的 `MirrorJob`、`mirror.run` 返回 `{"started": true}`），
 两个账号写方法（`users.create` / `users.delete`）回放同一次注册表写入、但带着 REST 答案装不下的字段，
 `mirror.jobs.delete` 回放同一次删除、并在 REST 裸 204 之外带回 `repo_kept`，
 `repos.delete` 回放同一次守卫删除、并在 REST 裸 204 之外带回 `{ deleted: true }`，
-`admin.export` 回放同一次实时导出、并在 REST 的 manifest 之外带回解析后的 `out`；其余四十二个方法（仓库引用两个、浏览/比较七个、评审六个、标签六个、里程碑六个、人员四个、请求编辑一个、issue 八个、搜索一个、活动日志一个）的形状见下。
+`admin.export` 回放同一次实时导出、并在 REST 的 manifest 之外带回解析后的 `out`；其余四十三个方法（仓库引用两个、浏览/比较七个、评审六个、标签六个、里程碑六个、人员四个、请求编辑一个、issue 八个、搜索一个、活动日志一个、交叉引用一个）的形状见下。
 
 浏览/比较七个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`、`diff.file`
 在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
@@ -474,6 +476,9 @@ issue 的 `title` + `body` + `project` + `author` + `#number`；标签的 `name`
 REST 路由的响应体就是这份 manifest 本身（`{ schema, version, files }`，没有 `out`），它是普通 axum 处理器、不受 dispatch 窗口约束；两条车道共用同一次导出实现。
 失败（例如 `out` 不可写、某个 bundle 失败）→ `-32603`，消息是**服务端导出的原始失败原因**（如 `create out dir: ...` / `write manifest: ...`）——admin 排障要的就是这条细节，不是笼统的 `internal server error`；失败的导出可能已在目录里留下部分文件。
 导出不改任何存储表，因此不追加活动事件。
+`refs.resolve { refs: [{ kind, value }] }`（read）是把正文里的交叉引用变成链接的**服务端一半**（切片 7i）：合并请求与 issue 存在**两个独立的存储、各自自增的编号空间**里，所以裸写的 `#7` 天生有歧义——可能是 issue、合并请求、两者都是或都不存在——控制台**从不猜**：只问服务端，只链接解析得出的结果，解析为空的保持作者写的原文。`refs` 每项为 `{ kind: "number" | "user", value }`：`#N` 与 `!N` 都是 `kind: "number"`（客户端决定问哪种拼写），服务端**同时**查两个存储，答案里 `issue` 与 `merge_request` 各为 `{ number, title }` 或 `null`——所以 `#7` 可能同时解析出两个目标（控制台渲染两个锚点：`#7` 指 issue、紧随的 `!7` 指合并请求，各带自己的标题），`!7` 只认合并请求；`kind: "user"` 是 `@name`，按注册表自己的名称规则**精确、大小写敏感**地匹配（`user_registry::validate_name`，外加引导身份 `bootstrap`——它不是注册表行，却是正文可以提到的身份），拼写不合规则的回答 `user: null` 而不是报错。
+**不泄漏裁决**：用户解析只答 `{ name }`——不带角色、不带 `created_us`、不带任何 token 材料——且本方法是 read，与它装饰的正文同级（`users.list` 仍是 admin）：正文里写了 `@ada`，名字本来就对所有能读该正文的人可见，把它解析成已知身份并不透露新东西。读者能多得到的只是一个精确匹配的存在性探测（某个正文没写过的名字是否存在），每次调用至多 100 个名字、无前缀匹配、无枚举——而这个事实在该账号写过的任何工件上本来就看得见，仅此而已。
+上限与校验：每次调用至多 100 个引用（按**原始输入**计数、去重之前；超了 `-32602` 并给出上限）；`number` 的 `value` 必须是正整数的规范十进制拼写（纯 ASCII 数字、无符号、无前导零；其他形状 `-32602` 并点名该值）；整批先校验再读存储，被拒的调用什么都不读。答案为 `{ refs: [{ kind, value, issue, merge_request, user }] }`——每个输入一条、顺序与输入一致（重复保留），不适用的成员一律为 `null`；空数组答空数组。存储故障是常量内部错误。不写任何东西，因此不追加活动事件。
 `#[derive(TS)]` 在 `cargo test` 时导出到 `packages/webui/src/bindings/`（每类型一个文件），
 测试还会核对 bindings 目录里的文件与 `#[ts(export_to)]` 声明**完全一致**（无缺、无孤儿）。
 改了 Rust 结构而不提交生成的 TS，CI 会红。

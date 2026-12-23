@@ -650,6 +650,9 @@ const messages: Record<string, string> = {
   "noa::issues.edit.save": "حفظ",
   "noa::issues.edit.saving": "جارٍ الحفظ…",
   "noa::issues.edit.unchanged": "غيّر العنوان أو الوصف لتتمكن من الحفظ.",
+  "noa::refs.issue": "المشكلة #{number}: {title}",
+  "noa::refs.mergeRequest": "طلب الدمج !{number}: {title}",
+  "noa::refs.user": "المستخدم {name}",
 };
 
 export default messages;

@@ -86,6 +86,10 @@ import type {
   PrReviewersEntry,
   PrReviewersSetParams,
   PrUpdateParams,
+  RefInput,
+  RefResolution,
+  RefsResolveParams,
+  RefsResolveResult,
   RegisterRepoBody,
   RepoCommitsParams,
   RepoCommitsResult,
@@ -337,6 +341,14 @@ export interface NoaGateway {
    *  resolving with the manifest plus the resolved `out` the REST body does
    *  not carry, or rejecting with the server's own export message. */
   exportBackup(out?: string): Promise<AdminExportResult>;
+  /** Resolve the references a rendered body carries (`refs.resolve`) in
+   *  ONE call for the whole batch: one answer per input, in the input's
+   *  order, naming the issue AND the merge request stored under a number
+   *  (the two are numbered independently, so `#7` may be either or both)
+   *  and the known identity an `@name` mentions -- `null` where nothing is.
+   *  The server refuses more than 100 refs and a number that is not the
+   *  canonical spelling of a positive integer. */
+  resolveRefs(refs: RefInput[]): Promise<RefResolution[]>;
   listRuns(repo: string): Promise<RunRecord[]>;
   /** A repo's branches and tags, derived from the shared ref namespace
    *  (`repos.refs.list`): branches default-first then alphabetical, tags
@@ -972,6 +984,12 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
         trimmed ? ({ out: trimmed } satisfies AdminExportParams) : {},
         BACKUP_EXPORT_DEADLINE_MS,
       );
+    },
+    // The batch rides whole (no pruning): one call per body, every ref it
+    // carries, and the answer is the server's one-entry-per-input array.
+    resolveRefs: async (refs) => {
+      const result = await invoke<RefsResolveResult>("refs.resolve", { refs } satisfies RefsResolveParams);
+      return result?.refs ?? [];
     },
     listRuns: (repo) => invoke<RunRecord[]>("runs.list", { repo } satisfies RunsListParams),
     listRepoRefs: (params) =>
