@@ -133,12 +133,15 @@ describe("console chrome contracts", () => {
 
   it("writes no markup of its own: bodies render only through the sanitising renderer", () => {
     // ProseBody is the one way a stored body becomes DOM, and what it mounts
-    // (hikari's HMarkdownRenderer) parses and sanitises. A `v-html` or an
-    // `innerHTML` anywhere else would be a second sink no sanitiser guards.
+    // (hikari's HMarkdownRenderer) parses and sanitises. Every parser sink a
+    // future edit could reach for is refused here: an assignment or a prop,
+    // an HTML string API, or a fragment built from a range.
     for (const [path, source] of ENTRIES) {
-      expect(source, path).not.toMatch(/v-html|innerHTML/);
+      expect(source, path).not.toMatch(/v-html|innerHTML|outerHTML|insertAdjacentHTML|document\s*\.\s*write|createContextualFragment|srcdoc/);
     }
-    expect(RAW["./components/ProseBody.tsx"] ?? "").toContain("HMarkdownRenderer");
+    // And the component MOUNTS the renderer — a bare mention (a comment) is
+    // not enough: the JSX element is what parses the body.
+    expect(RAW["./components/ProseBody.tsx"] ?? "").toMatch(/<HMarkdownRenderer\s+content=/);
   });
 
   it("carries one transport: the gateway speaks the PLANA RPC client, not REST", () => {

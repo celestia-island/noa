@@ -251,9 +251,13 @@ describe("ProseBody", () => {
     try {
       await settleProse(wrapper.element);
       const root = wrapper.find(".noa-prose");
-      // The wrapper is the console's measure alone — no pre-wrap on markup.
+      // The wrapper is the console's measure alone — no pre-wrap on markup,
+      // and the class that WOULD pre-wrap it never reaches the inner
+      // element either (it belongs to the verbatim surfaces only).
       expect(root.classes()).toEqual(["noa-prose"]);
       expect(root.find(".hk-markdown .hk-markdown-body").exists()).toBe(true);
+      expect(root.find(".hk-markdown").classes()).not.toContain("noa-prose-plain");
+      expect(root.findAll(".noa-prose-plain")).toHaveLength(0);
       expect(root.find("h2").text()).toBe("Heading");
       expect(root.find("strong").text()).toBe("bold");
       expect(root.find("p code").text()).toBe("code");
@@ -310,9 +314,14 @@ describe("ProseBody", () => {
       ]);
       // The image keeps its source; the handler is what went.
       expect(root.find("img").attributes("src")).toBe("x");
-      // The text survives where the navigation face does not.
+      // The text survives where the navigation face does not — and ONCE:
+      // the lead-in is the first element happy-dom unwraps, so counting it
+      // proves the body is one rendered copy (a raw sibling would double
+      // every word).
       expect(root.text()).toContain("click");
       expect(root.text()).toContain("raw");
+      expect(root.text().split("intro").length).toBe(2);
+      expect(root.text()).not.toContain("[click]");
     } finally {
       wrapper.unmount();
     }

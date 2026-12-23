@@ -9,10 +9,12 @@
 // real ProseBody: no reach into hikari's internals, no stub of the island —
 // the sanitiser a test sees is the one this realm runs.
 //
-// A body counts as parsed once it holds ANYTHING: under happy-dom the first
-// element of a body comes back unwrapped (a one-line body is bare text, no
-// element child), so element children are not the signal — the renderer's
-// empty initial body is.
+// A body counts as parsed once it holds ANYTHING and is not the renderer's
+// plain fallback: under happy-dom the first element of a body comes back
+// unwrapped (a one-line body is bare text, no element child), so element
+// children are not the signal — the renderer's empty initial body is. The
+// `<pre class="hk-md-plain">` the renderer shows when its own parse threw is
+// NOT rendered markdown, so it must not satisfy the probe either.
 
 import { createApp, h, nextTick } from "vue";
 
@@ -25,7 +27,9 @@ export const PROSE_WARM_UP_MS = 60_000;
 const PROSE_BODY = ".noa-prose .hk-markdown-body";
 
 function parsed(host: Element): boolean {
-  return [...host.querySelectorAll(PROSE_BODY)].every((body) => body.childNodes.length > 0);
+  return [...host.querySelectorAll(PROSE_BODY)].every(
+    (body) => body.childNodes.length > 0 && !body.querySelector(".hk-md-plain"),
+  );
 }
 
 /** Wait for `ready` in short macrotask steps — the way hikari's own suite

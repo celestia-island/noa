@@ -19,6 +19,12 @@
 //     and one flashed on every detail page is the wrong trade for a blank
 //     line that lasts one chunk load.
 //
+// PRECONDITION for any future host change: the console installs NO mermaid
+// engine (`globalThis.hkMermaidParser`) and no syntax highlighter, so a
+// fenced block is an escaped code block. If an engine is ever installed,
+// EVERY ```mermaid fence in a body mounts its own renderer sub-app with no
+// per-body budget — install a fence budget upstream before doing that.
+//
 // The callers keep their own decisions: an EMPTY description is not rendered
 // at all (the page shows its no-body copy instead), and the edit forms show
 // the raw SOURCE in a textarea. This component is only the read side.
