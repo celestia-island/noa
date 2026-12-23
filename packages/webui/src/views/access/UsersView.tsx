@@ -502,10 +502,10 @@ export default defineComponent({
               "cell-actions": ({ row }: { row: Record<string, unknown> }) => {
                 const user = find(String(row["name"] ?? ""));
                 if (!user || !canManage.value) return null;
+                // The tooltip is where the role rule lives: a rotation
+                // re-applies the role picked in the dialog.
                 return (
                   <div class="noa-user-actions">
-                    // The tooltip is where the role rule lives: a
-                    // rotation re-applies the role picked in the dialog.
                     <HkTooltip text={t("users.rotate.hint")}>
                       {(tip: HkTooltipSlotProps) => (
                         <HkButton
