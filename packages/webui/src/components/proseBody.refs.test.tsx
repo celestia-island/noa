@@ -11,7 +11,7 @@ import { installNoaI18n, setNoaLocale } from "@/i18n";
 import { PROSE_WARM_UP_MS, settleProse, waitForProse, warmProse } from "@/test/prose";
 import { canned, FakeRpcHub, refResolver, type Responder } from "@/test/rpcFake";
 
-import { ProseBody } from "./ProseBody";
+import { ProseBody, REF_BATCH_CAP } from "./ProseBody";
 import { linkReferences, matchReferences, scanReferences } from "./refs";
 
 // Slice 7i: the cross-references inside a rendered body. A merge request and
@@ -381,7 +381,13 @@ describe("the reference pass across chunk boundaries, late answers and unmount",
       await waitForProse(() => wrapper.findAll(".noa-ref").length === 205, "all 205 references");
       const calls = hub.calls("refs.resolve");
       expect(calls).toHaveLength(3);
-      expect(calls.map((call) => (call.params as { refs: unknown[] }).refs.length)).toEqual([100, 100, 5]);
+      // The cap is the server's: three calls, the first two at the cap.
+      expect(REF_BATCH_CAP).toBe(100);
+      expect(calls.map((call) => (call.params as { refs: unknown[] }).refs.length)).toEqual([
+        REF_BATCH_CAP,
+        REF_BATCH_CAP,
+        5,
+      ]);
       // Chunked, not repeated: every ref asked exactly once.
       const asked = calls.flatMap((call) => (call.params as { refs: { value: string }[] }).refs).map((ref) => ref.value);
       expect(new Set(asked).size).toBe(205);
@@ -422,7 +428,11 @@ describe("the reference pass across chunk boundaries, late answers and unmount",
       releases[1]!();
       await waitForProse(() => wrapper.findAll(".noa-ref").length === 1, "the new body's reference");
       // NOW answer A, the stale one, while the component is still mounted.
+      // One macrotask so the stale answer's continuation runs BEFORE the
+      // assertions (settleProse returns at once: the body is already
+      // parsed) -- otherwise it only lands after the unmount.
       releases[0]!();
+      await new Promise((resolve) => setTimeout(resolve, 0));
       await settleProse(wrapper.element);
       // Only #8 is linked; #7 -- which this body never spelled -- is
       // not. The stale answer must not have replaced the applied ones
