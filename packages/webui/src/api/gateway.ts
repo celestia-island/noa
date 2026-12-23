@@ -87,6 +87,7 @@ import type {
   RegisterRepoBody,
   RepoCommitsParams,
   RepoCommitsResult,
+  RepoDeleteResult,
   RepoNameParams,
   RepoRefsParams,
   RepoRefsResult,
@@ -153,6 +154,11 @@ export interface NoaGateway {
   listProjects(): Promise<ProjectRecord[]>;
   getProject(name: string): Promise<ProjectRecord>;
   registerProject(input: RegisterProjectInput): Promise<ProjectRecord>;
+  /** Delete one repository from the catalogue (`repos.delete`, admin only).
+   *  The server refuses (409) while a live mirror job or any open merge
+   *  request names it, and answers a typed 404 for an unknown name; the
+   *  answer is `{ deleted: true }` on the pass. */
+  deleteProject(name: string): Promise<RepoDeleteResult>;
   /** The server-wide or scoped list; `milestone` and `assignee` are exact
    *  matches on the stored names, `reviewer` a membership in the reviewer
    *  list (absent / empty = no filter, applied before pagination). */
@@ -673,6 +679,7 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
       // that already exists answers 409 instead of the legacy upsert silently
       // rewriting the existing project's default branch and description.
       invoke<ProjectRecord>("repos.register", { ...input, initialize_empty: true } satisfies RegisterRepoBody),
+    deleteProject: (name) => invoke<RepoDeleteResult>("repos.delete", { name } satisfies RepoNameParams),
     // limit/offset stay unset: the server's ListPrsParams defaults them.
     listMergeRequests: (params = {}) =>
       invoke<MergeRequestRecord[]>(

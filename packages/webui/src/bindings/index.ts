@@ -19,6 +19,7 @@ export * from "./merge_pr_params";
 export * from "./repo_entry";
 export * from "./register_repo_body";
 export * from "./repo_name_params";
+export * from "./repo_delete_result";
 export * from "./repo_refs_params";
 export * from "./repo_commits_params";
 export * from "./commit_view";

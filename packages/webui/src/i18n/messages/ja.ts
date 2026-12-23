@@ -124,6 +124,7 @@ const messages: Record<string, string> = {
   "noa::projects.col.defaultBranch": "デフォルトブランチ",
   "noa::projects.col.origin": "取得元",
   "noa::projects.col.updated": "登録日時",
+  "noa::projects.col.actions": "操作",
   "noa::projects.origin.mirror": "ミラー",
   "noa::projects.origin.manual": "手動",
   "noa::projects.new.title": "新規プロジェクト",
@@ -133,6 +134,11 @@ const messages: Record<string, string> = {
   "noa::projects.new.defaultBranch": "デフォルトブランチ",
   "noa::projects.new.submit": "プロジェクトを登録",
   "noa::projects.new.creating": "登録中…",
+  "noa::projects.delete": "削除",
+  "noa::projects.delete.title": "プロジェクトを削除",
+  "noa::projects.delete.confirm": "プロジェクト「{name}」を削除しますか？カタログ行と名前に属する参照が削除されます（予約された mirror リポジトリは参照を保持します）。元に戻せません。同じ名前のミラージョブが残っている場合や、オープン中のマージリクエストがある場合、サーバーは削除を拒否します——先にそのミラージョブを削除するか、これらのリクエストを閉じるかマージしてください。",
+  "noa::projects.delete.deleting": "削除しています…",
+  "noa::projects.delete.done": "「{name}」を削除しました。",
 
   // ── project overview + code ──────────────────────────────────────
   "noa::project.tab.overview": "概要",

@@ -124,6 +124,7 @@ const messages: Record<string, string> = {
   "noa::projects.col.defaultBranch": "Rama predeterminada",
   "noa::projects.col.origin": "Origen",
   "noa::projects.col.updated": "Registrado",
+  "noa::projects.col.actions": "Acciones",
   "noa::projects.origin.mirror": "Espejo",
   "noa::projects.origin.manual": "Manual",
   "noa::projects.new.title": "Nuevo proyecto",
@@ -133,6 +134,11 @@ const messages: Record<string, string> = {
   "noa::projects.new.defaultBranch": "Rama predeterminada",
   "noa::projects.new.submit": "Registrar proyecto",
   "noa::projects.new.creating": "Registrando…",
+  "noa::projects.delete": "Eliminar",
+  "noa::projects.delete.title": "Eliminar proyecto",
+  "noa::projects.delete.confirm": "¿Eliminar el proyecto «{name}»? Se eliminan su fila del catálogo y las referencias bajo su nombre (el repositorio reservado mirror conserva las suyas), y no se puede deshacer. El servidor lo rechaza mientras exista una tarea de espejo con ese nombre o mientras haya solicitudes de fusión abiertas — elimina primero esa tarea de espejo o cierra / fusiona esas solicitudes.",
+  "noa::projects.delete.deleting": "Eliminando…",
+  "noa::projects.delete.done": "Se eliminó «{name}».",
 
   // ── project overview + code ──────────────────────────────────────
   "noa::project.tab.overview": "Resumen",

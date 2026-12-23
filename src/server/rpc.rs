@@ -19,6 +19,7 @@
 //! | repos.list | GET /api/v1/repos | read |
 //! | repos.get | GET /api/v1/repos/{name} | read |
 //! | repos.register | POST /api/v1/repos | write |
+//! | repos.delete | DELETE /api/v1/repos/{name} | admin |
 //! | repos.refs.list | -- | read |
 //! | repos.commits | -- | read |
 //! | prs.list | GET /api/v1/prs | read |
@@ -268,6 +269,23 @@
 //! to poll) -- one behaviour with the REST lane, documented on the
 //! reference page.
 //!
+//! One repository catalogue delete row (slice 7f): `repos.delete { name }`
+//! is ADMIN, like its destructive REST twin (`DELETE /api/v1/repos/{name}`),
+//! and replays the SAME shared guard chain
+//! ([repo_registry::delete_repo_guarded]): a ghost name is the typed 404
+//! (`repo '<name>' not found`, even when an orphan job or an open PR names
+//! it); a live mirror job or any open PRs refuses with the REST route's 409
+//! -- INVALID_PARAMS carrying `data.http_status = 409` and the exact same
+//! message (`repo '<name>' still has a mirror job; delete the job first` /
+//! `repo '<name>' has N open PR(s); close or merge them first`), leaving the
+//! row untouched -- and a pass removes the row and its `<name>/` refs in one
+//! transaction (the reserved `mirror` row keeps its `mirror/` refs: the row
+//! goes, the replica namespace stays) and answers `{ deleted: true }` (the REST 204 drops the
+//! field). Unlike `mirror.jobs.delete` there is no `repo_kept` flag: this
+//! route REFUSES while open PRs exist rather than keeping the row. A storage
+//! failure is the constant internal error. A delete appends no activity
+//! event (`repos.delete` sits on the residual list beside `repos.register`).
+//!
 //! Eight issue rows complete the noa console (slice 4e): the issue tracker,
 //! redb-backed like the review and label stores (tables `issues` keyed by
 //! auto-increment number, `issue_comments` keyed `(issue, seq)`, and
@@ -339,9 +357,9 @@
 //! record right after their last write and only log a failure -- never fail
 //! the user's action over an activity row). A write that changes nothing
 //! appends nothing. NOT hooked yet (residuals): `prs.labels.set`,
-//! `issues.labels.set`, `prs.milestone.set`, `repos.register`, and the
-//! mirror job management writes (`mirror.jobs.upsert` / `mirror.jobs.delete`
-//! / `mirror.run` and their REST twins). Account
+//! `issues.labels.set`, `prs.milestone.set`, `repos.register` / `.delete`,
+//! and the mirror job management writes (`mirror.jobs.upsert` /
+//! `mirror.jobs.delete` / `mirror.run` and their REST twins). Account
 //! events (`user.created` / `user.deleted`) are visible only to a role
 //! that may read `users.list` (admin): the STORE SCAN skips them for
 //! everyone else before the page is counted and before the probe row, and a
@@ -427,7 +445,7 @@ use super::{
     pr_handlers::{self, CreatePrBody, ListPrsParams, MergePrBody},
     pr_people::{self, MAX_REVIEWERS},
     pr_store::{self, PeopleCascade, PrFilters, PrRecord},
-    repo_registry::{self, RegisterRepoBody, RepoEntry},
+    repo_registry::{self, RegisterRepoBody, RepoDeleteError, RepoEntry},
     review_store::{tally, PrComment, PrReview, ReviewGate, ReviewVerdict},
     run_registry::{self, ListRunsParams, RunRecord},
     user_registry::{self, Identity, UserRecord},
@@ -497,11 +515,15 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 63] = [
+pub const METHOD_TABLE: [(&str, Capability); 64] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
     ("repos.register", Capability::Write),
+    // The repository catalogue delete (slice 7f): the ADMIN twin of the
+    // destructive REST route, replaying its shared guard chain (live mirror
+    // job / open PR refusals, ghost 404).
+    ("repos.delete", Capability::Admin),
     ("repos.refs.list", Capability::Read),
     ("repos.commits", Capability::Read),
     ("prs.list", Capability::Read),
@@ -780,6 +802,16 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                     })?;
                     finish_response(repo_registry::register_repo(State(state), Json(payload)).await)
                         .await
+                }
+            }
+        })
+        .method_ctx("repos.delete", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: RepoNameParams = parse_params(ctx.params)?;
+                    repo_delete(&state, params).await
                 }
             }
         })
@@ -1601,7 +1633,7 @@ pub async fn rate_limit_rpc(
         .into_response()
 }
 
-/// repos.get params.
+/// repos.get / repos.delete params.
 #[derive(Debug, Deserialize, ts_rs::TS)]
 #[ts(
     export,
@@ -1610,6 +1642,18 @@ pub async fn rate_limit_rpc(
 pub struct RepoNameParams {
     /// Repo name, matching ^[a-z0-9][a-z0-9-]{0,63}$.
     pub name: String,
+}
+
+/// repos.delete result: the outcome the REST route's bare 204 drops.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/repo_delete_result.ts"
+)]
+pub struct RepoDeleteResult {
+    /// Always `true` here: an unknown name is the typed 404, never a
+    /// `false` result (the field names the outcome, like labels.delete).
+    pub deleted: bool,
 }
 
 /// repos.refs.list params.
@@ -4144,6 +4188,27 @@ async fn repo_commits(state: &AppState, params: RepoCommitsParams) -> Result<Val
         },
         "repos.commits",
     )
+}
+
+// --- repository catalogue delete (slice 7f) --------------------------------
+//
+// `repos.delete` replays the guarded REST delete
+// ([repo_registry::delete_repo_guarded]) so the guard chain and its messages
+// stay ONE implementation. Admin, like the destructive REST route; the guard
+// outcomes keep the REST status through [status_rpc_error]'s table (404 / 409
+// -> INVALID_PARAMS carrying `data.http_status`), and a storage failure is
+// logged and answered with the constant internal shape.
+
+/// `repos.delete { name }`: delete one repository from the catalogue, after
+/// the shared guard chain (ghost -> typed 404; live mirror job or open PRs ->
+/// the REST route's 409 through [status_rpc_error]); answers
+/// `{ deleted: true }` on the pass.
+async fn repo_delete(state: &AppState, params: RepoNameParams) -> Result<Value, JsonRpcError> {
+    match repo_registry::delete_repo_guarded(state, &params.name).await {
+        Ok(()) => wire_result(&RepoDeleteResult { deleted: true }, "repos.delete"),
+        Err(RepoDeleteError::Storage(error)) => Err(internal_error("repos.delete write", error)),
+        Err(error) => Err(typed_error(error.status(), error.message(&params.name))),
+    }
 }
 
 // --- review: comments and verdicts -----------------------------------------
@@ -7659,6 +7724,9 @@ mod tests {
         assert_eq!(required_capability("mirror.jobs.upsert"), Capability::Write);
         assert_eq!(required_capability("mirror.run"), Capability::Write);
         assert_eq!(required_capability("mirror.jobs.delete"), Capability::Admin);
+        // The repository catalogue delete (slice 7f) is Admin too, like the
+        // destructive REST route it replays.
+        assert_eq!(required_capability("repos.delete"), Capability::Admin);
         // The browse/diff group is part of the read surface: a reader may
         // browse and diff, which is the whole point of the console's read side.
         for method in [
@@ -7803,6 +7871,7 @@ mod tests {
             "repos.list",
             "repos.get",
             "repos.register",
+            "repos.delete",
             "prs.list",
             "prs.get",
             "prs.create",
@@ -14327,6 +14396,171 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(ack, json!({ "started": true }));
+    }
+
+    // --- repository catalogue delete (slice 7f) -------------------------
+
+    /// `repos.delete` is ADMIN, like the destructive REST route it shares
+    /// [repo_registry::delete_repo_guarded] with: a seeded repository is
+    /// deleted (`{ deleted: true }`) and drops out of `repos.list`; a ghost
+    /// name is the typed 404; a live mirror job and open PRs each refuse with
+    /// the REST route's exact 409 message (INVALID_PARAMS carrying
+    /// `data.http_status = 409`) and the row survives; closing the blocking
+    /// PRs lets the same delete pass; an operator and a reader are refused
+    /// before the handler and delete nothing.
+    #[tokio::test]
+    async fn repos_delete_is_admin_only_and_replays_the_rest_guards() {
+        let (_tmp, app, reader, operator, state) = fixture_with_operator().await;
+        for name in ["plain", "jobrepo", "prrepo"] {
+            state
+                .repo_registry
+                .register(name, None, None, "manual")
+                .await
+                .unwrap();
+        }
+        // A live mirror job on jobrepo (its upsert leaves the repo row in
+        // place); two open PRs on prrepo pin the count the refusal states.
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "mirror.jobs.upsert",
+                json!({ "job": mirror_job("jobrepo") }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert!(body.get("error").is_none(), "{body}");
+        let mut open_prs = Vec::new();
+        for _ in 0..2 {
+            open_prs.push(
+                state
+                    .pr_store
+                    .create(mirror_pr("prrepo", "open"))
+                    .await
+                    .unwrap()
+                    .number,
+            );
+        }
+
+        // Operator and reader are refused by the guard before the handler:
+        // the target survives and no deletion happens.
+        for token in [&operator, &reader] {
+            let (_, body) = post(
+                &app,
+                RPC_PATH,
+                call("repos.delete", json!({ "name": "plain" })),
+                Some(token),
+            )
+            .await;
+            assert_eq!(body["error"]["code"], error_codes::AUTH_ERROR, "{body}");
+            assert!(body.get("result").is_none(), "{body}");
+        }
+        assert!(state.repo_registry.get("plain").await.unwrap().is_some());
+
+        // A ghost name is the typed 404 with the REST body's message.
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("repos.delete", json!({ "name": "ghost" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 404, "{body}");
+        assert_eq!(body["error"]["message"], "repo 'ghost' not found", "{body}");
+        assert!(body.get("result").is_none(), "{body}");
+
+        // A live mirror job blocks the delete with the REST 409 message;
+        // the catalog row and the job both survive.
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("repos.delete", json!({ "name": "jobrepo" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 409, "{body}");
+        assert_eq!(
+            body["error"]["message"], "repo 'jobrepo' still has a mirror job; delete the job first",
+            "{body}"
+        );
+        assert!(body.get("result").is_none(), "{body}");
+        assert!(state.repo_registry.get("jobrepo").await.unwrap().is_some());
+
+        // Open PRs block it too, and the message counts every open one.
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("repos.delete", json!({ "name": "prrepo" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 409, "{body}");
+        assert_eq!(
+            body["error"]["message"], "repo 'prrepo' has 2 open PR(s); close or merge them first",
+            "{body}"
+        );
+        assert!(body.get("result").is_none(), "{body}");
+        assert!(state.repo_registry.get("prrepo").await.unwrap().is_some());
+
+        // Closing both PRs makes the same delete pass: { deleted: true } and
+        // the row goes.
+        for number in &open_prs {
+            let (_, body) = post(
+                &app,
+                RPC_PATH,
+                call("prs.close", json!({ "number": number })),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(body["result"]["state"], "closed", "{body}");
+        }
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("repos.delete", json!({ "name": "prrepo" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(body["result"], json!({ "deleted": true }), "{body}");
+        assert!(state.repo_registry.get("prrepo").await.unwrap().is_none());
+
+        // A plain row deletes cleanly through the admin lane, and the list
+        // reflects it.
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("repos.delete", json!({ "name": "plain" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(body["result"], json!({ "deleted": true }), "{body}");
+        let (_, listed) = post(&app, RPC_PATH, call("repos.list", json!({})), Some(TOKEN)).await;
+        let names: Vec<&str> = listed["result"]["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect();
+        assert!(!names.contains(&"plain"), "{listed}");
+        assert!(!names.contains(&"prrepo"), "{listed}");
+        assert!(names.contains(&"jobrepo"), "{listed}");
+
+        // A second delete of the same name is now the typed 404 (the row is
+        // gone, not a silent success).
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call("repos.delete", json!({ "name": "plain" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 404, "{body}");
+        assert_eq!(body["error"]["message"], "repo 'plain' not found", "{body}");
     }
 
     /// The page refuses a limit out of range and a malformed or unknown

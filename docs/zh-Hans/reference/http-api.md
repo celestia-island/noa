@@ -92,7 +92,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 服务面（`plana` 的 JSON-RPC 2.0 方言；本车道跑 **dual** 线模式：老形状与 `kind` 帧都收，
 对声明了 `kind` 的对端才发 `kind` 帧；`PLANA_RPC_WIRE_MODE` 可改为 `legacy`/`strict`，但配错的
 值会让服务**拒绝启动**而不是回落默认）。`op` 延迟通道与事件总线**尚未**挂载——方法表里
-没有会延迟的调用）。方法表里有二十一个方法回放 REST 的业务实现——两辆车，一套逻辑（按方法而非位置区分：
+没有会延迟的调用）。方法表里有二十二个方法回放 REST 的业务实现——两辆车，一套逻辑（按方法而非位置区分：
 见下表「对应 REST」列）；另有仓库引用的两个
 只读派生（`repos.refs.list` / `repos.commits`，无 REST 对等端点）与七个只读的浏览/比较端点
 （其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余五个没有）直接读存储，见下文解析规则；
@@ -103,7 +103,8 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 收尾的是一次搜遍全部可读语料的 `search.query`、读服务端活动日志的 `activity.events`，账号管理的两个 **admin** 写方法
 （`users.create` / `users.delete`，回放 REST 用户路由背后的同一次注册表写入，让管理员不必为了页面缺的那一个写操作去走 REST 车道），
 以及镜像任务管理的三个方法（`mirror.jobs.upsert`（write）、`mirror.jobs.delete`（**admin**）、`mirror.run`（write）——回放 REST 镜像路由的同一实现，
-让 Mirror 页的创建、编辑、删除与手动运行不必走 REST 车道）。
+让 Mirror 页的创建、编辑、删除与手动运行不必走 REST 车道），
+以及仓库目录的 **admin** 删除 `repos.delete`（回放 `DELETE /api/v1/repos/{name}` 的同一次守卫删除，让 Projects 页不必走 REST 车道）。
 
 **鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
 （浏览器 WebSocket 唯一可用的承载）。bootstrap token 与用户 token 走同一条判定（常量时间），
@@ -120,6 +121,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `repos.list` | `GET /api/v1/repos` | read |
 | `repos.get` | `GET /api/v1/repos/{name}` | read |
 | `repos.register` | `POST /api/v1/repos` | write |
+| `repos.delete` | `DELETE /api/v1/repos/{name}` | **admin** |
 | `repos.refs.list` | — | read |
 | `repos.commits` | — | read |
 | `prs.list` | `GET /api/v1/prs` | read |
@@ -180,10 +182,11 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `search.query` | — | read |
 | `activity.events` | — | read |
 
-参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那二十一个方法里，十八个的结果就是对应 REST 响应的 JSON 体
+参数一律是**一个具名 JSON 对象**（`null`/`{}` = 无参）；回放 REST 的那二十二个方法里，十八个的结果就是对应 REST 响应的 JSON 体
 （例如 `repos.list` 返回 `{"repos": [...]}`、`mirror.jobs.upsert` 返回保存后的 `MirrorJob`、`mirror.run` 返回 `{"started": true}`），
 两个账号写方法（`users.create` / `users.delete`）回放同一次注册表写入、但带着 REST 答案装不下的字段，
-`mirror.jobs.delete` 回放同一次删除、并在 REST 裸 204 之外带回 `repo_kept`；其余四十二个方法（仓库引用两个、浏览/比较七个、评审六个、标签六个、里程碑六个、人员四个、请求编辑一个、issue 八个、搜索一个、活动日志一个）的形状见下。
+`mirror.jobs.delete` 回放同一次删除、并在 REST 裸 204 之外带回 `repo_kept`，
+`repos.delete` 回放同一次守卫删除、并在 REST 裸 204 之外带回 `{ deleted: true }`；其余四十二个方法（仓库引用两个、浏览/比较七个、评审六个、标签六个、里程碑六个、人员四个、请求编辑一个、issue 八个、搜索一个、活动日志一个）的形状见下。
 
 浏览/比较七个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`、`diff.file`
 在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
@@ -396,6 +399,15 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   给出 `job` 只运行该任务，缺省或 `null` 运行全部 `enabled` 任务；立即返回 `{ started: true }`（REST 的 202 响应体）。**不存在的 `job` 名不会被拒绝**：
   任务照样启动并立即应答 `started: true`，随后引擎只记日志 `unknown job` 并返回——**不记录任何东西**（没有这一行可轮询）——与 REST 车道完全一致。
 
+仓库目录的删除在两条车道都提供：RPC 侧的 `repos.delete { name }`（**admin**，与 REST 的 `DELETE /api/v1/repos/{name}` 共用同一份守卫删除
+`repo_registry::delete_repo_guarded`，两条车道共用）。按 REST 的同一顺序守卫：目录里没有该名称（幽灵名，即使有同名镜像任务或 open PR）
+→ 404（`-32602` 带 `data.http_status = 404`，消息 `repo '<name>' not found`）；仍有存活的镜像任务
+→ 409（`-32602` 带 `data.http_status = 409`，消息 `repo '<name>' still has a mirror job; delete the job first`）；
+仍有 **open** 的合并请求 → 409（`-32602` 带 `data.http_status = 409`，消息 `repo '<name>' has N open PR(s); close or merge them first`）；
+三种拒绝都不改任何数据。通过后在一个写事务里删掉目录行，并删掉该仓库名下的引用（`<name>/` 前缀；唯一的例外是保留的旧 `mirror` 行：目录行照删，但它的 `mirror/` 引用是副本命名空间，不随删除清掉）并返回 `{ deleted: true }`——
+REST 的裸 204 丢掉的字段在这里。与 `mirror.jobs.delete` 不同，没有 `repo_kept`：存在 open PR 时本方法直接拒绝而不是保留目录行。
+删除不追加活动事件（`repos.delete` 与 `repos.register` 同在尚未挂钩的残余清单里）。
+
 issue 八个同样只在 RPC 车道，直接读写 issue 存储（三张 redb 表：`issues` 以自增的 `number` 为键；
 `issue_comments` 键 `(issue, seq)`；`issue_labels` 键 `(issue, name)`、值为空）。`IssueRecord = { number, project, title, body, author, state, created_us, updated_us }`，
 `state` ∈ `open|closed`；`author` 恒为**连接身份**的名字（`me` 的来源），从不是 token。
@@ -433,7 +445,7 @@ issue 的 `title` + `body` + `project` + `author` + `#number`；标签的 `name`
 `activity.events { limit?, before?, kinds?, actor? }`（read）是控制台活动页的**一次调用**：读服务端的活动日志——一张只追加的 `events` 表
 （键 `(day, seq)`：`day` 为 Unix 天、`seq` 为当天单调递增的序号，所以键按时间排序，保留策略可整天删除）。
 控制台不再在浏览器里对 `repos.list` + `prs.list` + `snapshots.list` + 十个 `runs.list` 扇出再合并。
-每个**被挂钩的**写方法都恰好追加一条事件，`actor` 是处理程序已握有的身份名（RPC 车道为连接身份，REST 车道为中间件解析的身份；没有身份时记 `system`）。**尚未挂钩**（记作残余）：`prs.labels.set`、`issues.labels.set`、`prs.milestone.set`、`repos.register`、`mirror.jobs.upsert`、`mirror.jobs.delete`、`mirror.run`。**账号事件**（`user.created` / `user.deleted`）只对能读 `users.list` 的角色（admin）可见：对其他人，存储扫描**在计数分页与探针之前**就跳过这些行——它们不占页位、不参与 `next` 的计算，指针指向被隐藏行时按**未知游标**拒绝（`-32602`），所以非 admin 请求 `kinds: ["user.created"]` 得到空页且 `next: null`，也无法借此推断隐藏行的存在或数量。（仍在文档内的残余：可见的 id 形如 `<day>:<seq>`，号码的空档本身能说明某天有事件被隐去。）
+每个**被挂钩的**写方法都恰好追加一条事件，`actor` 是处理程序已握有的身份名（RPC 车道为连接身份，REST 车道为中间件解析的身份；没有身份时记 `system`）。**尚未挂钩**（记作残余）：`prs.labels.set`、`issues.labels.set`、`prs.milestone.set`、`repos.register`、`repos.delete`、`mirror.jobs.upsert`、`mirror.jobs.delete`、`mirror.run`。**账号事件**（`user.created` / `user.deleted`）只对能读 `users.list` 的角色（admin）可见：对其他人，存储扫描**在计数分页与探针之前**就跳过这些行——它们不占页位、不参与 `next` 的计算，指针指向被隐藏行时按**未知游标**拒绝（`-32602`），所以非 admin 请求 `kinds: ["user.created"]` 得到空页且 `next: null`，也无法借此推断隐藏行的存在或数量。（仍在文档内的残余：可见的 id 形如 `<day>:<seq>`，号码的空档本身能说明某天有事件被隐去。）
 事件的 `kind` 是稳定字符串：`merge_request.created` / `.updated` / `.closed` / `.merged`、`review.submitted`、`comment.created`
 （**只有一种**，由 `subject` 区分是合并请求的评论还是 issue 的评论）、`issue.created` / `.updated` / `.closed` / `.reopened`、
 `label.created` / `.deleted`、`milestone.created` / `.updated` / `.deleted`、`assignee.set`、`reviewers.set`、`user.created` / `.deleted`。
