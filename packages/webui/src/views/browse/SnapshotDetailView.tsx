@@ -90,8 +90,20 @@ export default defineComponent({
       { immediate: true },
     );
 
+    // ── export to the mirror scratch (slice 7j) ──────────────────────
+    const repo = ref("");
+    // Monotonic export token: a new snapshot id bumps it, so a late answer
+    // (or refusal) from the previous snapshot is dropped.
+    let exportToken = 0;
+    const exporting = ref(false);
+    const exportError = ref("");
+    const exported = ref<SnapshotExportResult | null>(null);
     // A new id is a new resource: drop the old facts and return to its root.
+    // An export still in flight for the old id is abandoned: its token is
+    // stale, so neither its result nor its refusal may land on the new card.
     watch(id, () => {
+      exportToken += 1;
+      exporting.value = false;
       snapshot.data.value = null;
       tree.data.value = null;
       path.value = "";
@@ -99,11 +111,6 @@ export default defineComponent({
       void snapshot.reload();
     });
 
-    // ── export to the mirror scratch (slice 7j) ──────────────────────
-    const repo = ref("");
-    const exporting = ref(false);
-    const exportError = ref("");
-    const exported = ref<SnapshotExportResult | null>(null);
 
     // A new snapshot record (first load, a retry that succeeded, a new route
     // id) resets the export outcome and prefills the repo from the snapshot's
@@ -121,18 +128,24 @@ export default defineComponent({
     async function exportSnapshot(): Promise<void> {
       const target = repo.value.trim();
       if (exporting.value || target.length === 0) return;
+      const token = ++exportToken;
       exporting.value = true;
       exportError.value = "";
       exported.value = null;
       try {
-        exported.value = await gateway.exportSnapshot(target, id.value);
+        const result = await gateway.exportSnapshot(target, id.value);
+        // The page moved to another snapshot while the export ran: the
+        // answer describes the old one and lands nowhere.
+        if (token !== exportToken) return;
+        exported.value = result;
       } catch (caught) {
+        if (token !== exportToken) return;
         // The server's own message (no mirrored repo / snapshot not found /
         // git failure) IS the diagnostic; the fallback covers a message-less
         // failure only.
         exportError.value = toGatewayError(caught).message || t("snapshots.export.error");
       } finally {
-        exporting.value = false;
+        if (token === exportToken) exporting.value = false;
       }
     }
 

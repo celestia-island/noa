@@ -366,6 +366,11 @@ pub struct SnapshotExportResult {
 /// evidence (404 / 500) on typed JSON-RPC errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExportRefusal {
+    /// `repo` is not one safe path segment (empty, a separator, NUL, a
+    /// colon, or a dot name): refused BEFORE any filesystem lookup, so a
+    /// percent-encoded `..%2F` or `%2Ftmp%2Fx` can never name a directory
+    /// outside the mirror scratch. Both lanes share this check.
+    InvalidRepo(String),
     /// No mirror scratch directory `<scratch_dir>/<repo>.git`.
     NoMirroredRepo(String),
     /// No snapshot record under that id.
@@ -373,6 +378,29 @@ pub enum ExportRefusal {
     /// A store / serialization / git failure; the message is the REST 500
     /// body's `error` (its exact information level).
     Storage(String),
+}
+
+/// The one rule for a `repo` argument, shared by the REST route and the RPC
+/// method (the REST `{name}` is percent-decoded by the extractor, so a
+/// `..%2Fpilot` or `%2Ftmp%2Fx` capture arrives here as a real path: a name
+/// with a separator would escape the mirror scratch dir -- or, joined,
+/// replace it outright). Trimmed, non-empty, ONE segment: no `/` or `\`, no
+/// NUL, no `:` (a Windows drive prefix), and not `.` or `..`.
+pub fn validate_export_repo(raw: &str) -> std::result::Result<&str, String> {
+    let repo = raw.trim();
+    if repo.is_empty() {
+        return Err("repo must not be empty".to_string());
+    }
+    if repo.contains('/') || repo.contains('\\') || repo.contains('\0') {
+        return Err("repo must be one path segment (no path separators)".to_string());
+    }
+    if repo.contains(':') {
+        return Err("repo must be one path segment (no colon)".to_string());
+    }
+    if repo == "." || repo == ".." {
+        return Err("repo must be a repository name".to_string());
+    }
+    Ok(repo)
 }
 
 /// The shared body of `POST /api/v1/repos/{name}/snapshots/{id}/export` and
@@ -388,6 +416,9 @@ pub async fn export_snapshot_guarded(
     repo: &str,
     id: &str,
 ) -> std::result::Result<SnapshotExportResult, ExportRefusal> {
+    // Validate BEFORE any filesystem lookup: a separator in `repo` would
+    // escape the scratch dir (or replace the join base outright).
+    let repo = validate_export_repo(repo).map_err(ExportRefusal::InvalidRepo)?;
     let scratch = state.mirror_config.scratch_dir.join(format!("{repo}.git"));
     if !scratch.exists() {
         return Err(ExportRefusal::NoMirroredRepo(repo.to_string()));
@@ -428,6 +459,10 @@ pub async fn export_handler(
     match export_snapshot_guarded(&state, &repo, &id).await {
         Ok(result) => Ok(axum::Json(
             serde_json::to_value(&result).map_err(|e| internal(format!("export result: {e}")))?,
+        )),
+        Err(ExportRefusal::InvalidRepo(message)) => Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": message })),
         )),
         Err(ExportRefusal::NoMirroredRepo(repo)) => {
             Err(not_found(format!("no mirrored repo '{repo}'")))

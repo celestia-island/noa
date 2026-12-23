@@ -1465,6 +1465,49 @@ describe("snapshot export card", () => {
     }
   });
 
+  it("drops an export answer or refusal that lands after the snapshot id changed", async () => {
+    for (const late of [EXPORTED, statusRefusal(404, "no mirrored repo 'pilot'")] as const) {
+      const A = { ...SNAPSHOT, id: "noa_a", workspace: "mirror.pilot.branch-a" };
+      const B = { ...SNAPSHOT, id: "noa_b", workspace: "mirror.other.branch-b" };
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      hub.respond = async (call) => {
+        if (call.method === "snapshots.get") {
+          return (call.params as { id: string }).id === "noa_a" ? A : B;
+        }
+        if (call.method === "tree.list") return { path: "", entries: [] };
+        if (call.method === "snapshots.export") {
+          await held;
+          if (late instanceof Error) throw late;
+          return late;
+        }
+        return [];
+      };
+      const { wrapper, pageRouter } = await mountPage(SnapshotDetailView, "/snapshots/noa_a", piniaWithRole("operator"));
+      try {
+        const before = hub.count("snapshots.export");
+        await exportButton(wrapper)!.trigger("click");
+        await settle(2);
+        expect(hub.count("snapshots.export")).toBe(before + 1);
+        // The page moves to another snapshot while the export is in flight.
+        await pageRouter.push("/snapshots/noa_b");
+        await settle(4);
+        // The late answer (or refusal) describes the old snapshot: it must
+        // not paint the new card, and the new card is not stuck exporting.
+        release();
+        await settle(4);
+        expect(wrapper.find(".hk-alert-info").exists()).toBe(false);
+        expect(wrapper.find(".hk-alert-error").exists()).toBe(false);
+        expect(exportButton(wrapper)).toBeDefined();
+        expect((wrapper.find('input[placeholder="pilot"]').element as HTMLInputElement).value).toBe("other");
+      } finally {
+        wrapper.unmount();
+      }
+    }
+  });
+
   it("prefills the mirror job from a mirror workspace and nothing from any other", () => {
     expect(mirrorRepoForWorkspace("mirror.pilot.feature-x")).toBe("pilot");
     expect(mirrorRepoForWorkspace("mirror.pilot-2.release__1.0")).toBe("pilot-2");

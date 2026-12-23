@@ -6195,20 +6195,12 @@ async fn snapshot_export_rpc(
     state: &AppState,
     params: SnapshotExportParams,
 ) -> Result<Value, JsonRpcError> {
-    let repo = params.repo.trim();
-    if repo.is_empty() {
-        return Err(JsonRpcError::invalid_params("repo must not be empty"));
-    }
-    // A repo name is ONE path segment, like the REST route's `{name}`: a
-    // separator would escape the mirror scratch dir before the exists()
-    // check (nothing else vets the name -- the catalog is not consulted).
-    if repo.contains('/') || repo.contains('\\') || repo.contains('\0') {
-        return Err(JsonRpcError::invalid_params(
-            "repo must be one path segment (no path separators)",
-        ));
-    }
-    match snapshot_export::export_snapshot_guarded(state, repo, &params.id).await {
+    // The repo name is validated INSIDE the shared guard
+    // ([snapshot_export::validate_export_repo]), so the REST route (whose
+    // `{name}` the extractor percent-decodes) and this lane apply one rule.
+    match snapshot_export::export_snapshot_guarded(state, &params.repo, &params.id).await {
         Ok(result) => wire_result(&result, "snapshots.export"),
+        Err(ExportRefusal::InvalidRepo(message)) => Err(JsonRpcError::invalid_params(&message)),
         Err(ExportRefusal::NoMirroredRepo(repo)) => {
             Err(not_found_error(format!("no mirrored repo '{repo}'")))
         }
@@ -6216,6 +6208,10 @@ async fn snapshot_export_rpc(
             Err(not_found_error(format!("snapshot {id} not found")))
         }
         Err(ExportRefusal::Storage(message)) => {
+            // The message is the REST 500's own diagnostic level; log it
+            // server-side too, since the wire shape is not the constant
+            // internal error.
+            tracing::error!("snapshots.export failed: {message}");
             Err(typed_error(StatusCode::INTERNAL_SERVER_ERROR, message))
         }
     }
@@ -6934,8 +6930,12 @@ mod tests {
 
         // A blank repo and a path-separating name are refused as params,
         // before any scratch lookup (no HTTP-status evidence: a local
-        // precondition, never a replayed handler status).
-        for repo in ["", "  ", "../pilot", "a/b"] {
+        // precondition, never a replayed handler status). A `..%2Fpilot`
+        // or `%2Ftmp%2Fx` capture (rest lane) decodes to a separator too:
+        // the ONE shared rule rejects it before any join.
+        for repo in [
+            "", "  ", "../pilot", "a/b", "a\\b", "a\0b", "C:pilot", ".", "..",
+        ] {
             let (status, body) = post(
                 &app,
                 RPC_PATH,
@@ -6946,17 +6946,120 @@ mod tests {
                 Some(TOKEN),
             )
             .await;
-            assert_eq!(status, StatusCode::OK, "{repo}: {body}");
+            assert_eq!(status, StatusCode::OK, "{repo:?}: {body}");
             assert_eq!(
                 body["error"]["code"],
                 error_codes::INVALID_PARAMS,
-                "{repo}: {body}"
+                "{repo:?}: {body}"
             );
             assert!(
                 body["error"]["data"]["http_status"].is_null(),
-                "{repo}: {body}"
+                "{repo:?}: {body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("repo must"),
+                "{repo:?}: {body}"
             );
         }
+
+        // The guards run in the REST order: the scratch check FIRST, so an
+        // unknown repo with an unknown snapshot names the repo.
+        let (_, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "snapshots.export",
+                json!({ "repo": "ghost", "id": "noa_missing" }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(
+            body["error"]["message"], "no mirrored repo 'ghost'",
+            "{body}"
+        );
+
+        // A scratch that exists but is not a git repository is a STORAGE
+        // failure: the 500 mapping carries the REST 500's own message (the
+        // serializer's git error), never the constant internal shape.
+        let plain = state.mirror_config.scratch_dir.join("plain.git");
+        std::fs::create_dir_all(&plain).unwrap();
+        let expected = snapshot_export::export_snapshot_guarded(&state, "plain", &snap.0)
+            .await
+            .expect_err("a non-git scratch must fail storage");
+        let expected_message = match expected {
+            ExportRefusal::Storage(message) => message,
+            other => panic!("expected a storage refusal, got {other:?}"),
+        };
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "snapshots.export",
+                json!({ "repo": "plain", "id": snap.0.clone() }),
+            ),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INTERNAL_ERROR, "{body}");
+        // The message is the serializer's git failure (carried verbatim, not
+        // the constant internal shape); the os suffix can vary between runs,
+        // so the prefix is what a test can pin.
+        assert!(
+            expected_message.starts_with("hash-object blob failed"),
+            "{expected_message}"
+        );
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("hash-object blob failed"),
+            "{body}"
+        );
+        assert_eq!(body["error"]["data"]["http_status"], 500, "{body}");
+        assert!(body.get("result").is_none(), "{body}");
+
+        // The REST twin refuses the SAME percent-encoded captures with 400:
+        // `..%2Fpilot` and `%2Ftmp%2Fx` reach the extractor as a separator-
+        // carrying name, and the shared guard refuses them before any join
+        // (a `%2Ftmp%2Fx` join would have replaced the scratch dir outright).
+        for encoded in ["..%2Fpilot", "%2Ftmp%2Fx"] {
+            let (status, body) = post(
+                &app,
+                &format!("/api/v1/repos/{encoded}/snapshots/{}/export", snap.0),
+                "{}".to_string(),
+                Some(&operator),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{encoded}: {body}");
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("repo must"),
+                "{encoded}: {body}"
+            );
+        }
+        // And the REST lane's storage failure carries the same message at 500.
+        let (status, body) = post(
+            &app,
+            &format!("/api/v1/repos/plain/snapshots/{}/export", snap.0),
+            "{}".to_string(),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("hash-object blob failed"),
+            "{body}"
+        );
     }
 
     /// `tree.list` lists one sorted level, walks `path` segment by segment,
