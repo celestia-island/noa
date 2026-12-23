@@ -413,8 +413,8 @@ const messages: Record<string, string> = {
   "noa::mirror.delete.confirm": "刪除鏡像工作「{name}」？其暫存複本會被移除；本伺服器上的參照與快照保留為複本資料。此操作無法復原。",
   "noa::mirror.delete.deleting": "正在刪除…",
   "noa::mirror.delete.done": "已刪除「{name}」。",
-  "noa::mirror.delete.repoKept": "已刪除「{name}」。由於仍有開啟的合併請求引用它，其儲存庫目錄列被保留。",
-  "noa::mirror.notice.runStarted": "已啟動「{name}」。重新整理後可查看結果。",
+  "noa::mirror.delete.repoKept": "已刪除「{name}」。由於仍有開啟的合併請求引用它（或無法讀取該清單），其儲存庫目錄列被保留。",
+  "noa::mirror.notice.runStarted": "已啟動「{name}」。執行結束後清單會自動更新。",
   "noa::mirror.empty.reader": "還沒有鏡像工作；操作員或管理員可以建立第一個。",
 
   // ── search / activity ────────────────────────────────────────────

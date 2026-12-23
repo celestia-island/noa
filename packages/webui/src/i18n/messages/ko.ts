@@ -413,8 +413,8 @@ const messages: Record<string, string> = {
   "noa::mirror.delete.confirm": "미러 작업 “{name}”을(를) 삭제할까요? 스크래치 클론은 삭제되며 이 서버의 참조와 스냅샷은 복제 데이터로 남습니다. 이 작업은 되돌릴 수 없습니다.",
   "noa::mirror.delete.deleting": "삭제 중…",
   "noa::mirror.delete.done": "“{name}”을(를) 삭제했습니다.",
-  "noa::mirror.delete.repoKept": "“{name}”을(를) 삭제했습니다. 아직 열린 병합 요청이 참조하고 있어 저장소 카탈로그 행이 유지되었습니다.",
-  "noa::mirror.notice.runStarted": "“{name}”을(를) 시작했습니다. 결과를 보려면 새로고침하세요.",
+  "noa::mirror.delete.repoKept": "“{name}”을(를) 삭제했습니다. 아직 열린 병합 요청이 참조하고 있거나 목록을 읽을 수 없어 저장소 카탈로그 행이 유지되었습니다.",
+  "noa::mirror.notice.runStarted": "“{name}”을(를) 시작했습니다. 실행이 끝나면 목록이 자동으로 갱신됩니다.",
   "noa::mirror.empty.reader": "아직 미러 작업이 없습니다. 운영자나 관리자가 첫 작업을 만들 수 있습니다.",
 
   // ── search / activity ────────────────────────────────────────────

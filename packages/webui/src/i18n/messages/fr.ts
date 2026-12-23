@@ -413,8 +413,8 @@ const messages: Record<string, string> = {
   "noa::mirror.delete.confirm": "Supprimer la tâche de miroir « {name} » ? Le clone temporaire est supprimé ; les références et instantanés de ce serveur restent comme données de réplique. Cette action est irréversible.",
   "noa::mirror.delete.deleting": "Suppression…",
   "noa::mirror.delete.done": "« {name} » supprimée.",
-  "noa::mirror.delete.repoKept": "« {name} » supprimée. La ligne du catalogue de dépôts est conservée car des demandes de fusion ouvertes la référencent encore.",
-  "noa::mirror.notice.runStarted": "« {name} » démarrée. Actualisez pour voir le résultat.",
+  "noa::mirror.delete.repoKept": "« {name} » supprimée. La ligne du catalogue de dépôts est conservée car des demandes de fusion ouvertes la référencent encore (ou la liste n’a pas pu être lue).",
+  "noa::mirror.notice.runStarted": "« {name} » démarrée. La liste se met à jour toute seule à la fin de l’exécution.",
   "noa::mirror.empty.reader": "Aucune tâche de miroir pour l'instant ; un opérateur ou un administrateur peut créer la première.",
 
   // ── search / activity ────────────────────────────────────────────

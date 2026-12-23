@@ -413,8 +413,8 @@ const messages: Record<string, string> = {
   "noa::mirror.delete.confirm": "ミラージョブ「{name}」を削除しますか？スクラッチクローンは削除され、このサーバー上の参照とスナップショットはレプリカデータとして残ります。この操作は元に戻せません。",
   "noa::mirror.delete.deleting": "削除中…",
   "noa::mirror.delete.done": "「{name}」を削除しました。",
-  "noa::mirror.delete.repoKept": "「{name}」を削除しました。オープン中のマージリクエストがまだ参照しているため、リポジトリカタログの行は保持されました。",
-  "noa::mirror.notice.runStarted": "「{name}」を開始しました。結果を確認するにはページを更新してください。",
+  "noa::mirror.delete.repoKept": "「{name}」を削除しました。オープン中のマージリクエストがまだ参照している（または一覧を読めなかった）ため、リポジトリカタログの行は保持されました。",
+  "noa::mirror.notice.runStarted": "「{name}」を開始しました。実行が終わると一覧は自動的に更新されます。",
   "noa::mirror.empty.reader": "ミラージョブはまだありません。オペレーターか管理者が最初の 1 件を作成できます。",
 
   // ── search / activity ────────────────────────────────────────────

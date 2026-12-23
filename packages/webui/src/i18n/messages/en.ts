@@ -415,8 +415,8 @@ const messages: Record<string, string> = {
   "noa::mirror.delete.confirm": "Delete mirror job “{name}”? Its scratch clone is removed; refs and snapshots on this server stay as replica data. This cannot be undone.",
   "noa::mirror.delete.deleting": "Deleting…",
   "noa::mirror.delete.done": "Deleted “{name}”.",
-  "noa::mirror.delete.repoKept": "Deleted “{name}”. Its repository catalog row was kept because open merge requests still reference it.",
-  "noa::mirror.notice.runStarted": "Started “{name}”. Refresh to see the result.",
+  "noa::mirror.delete.repoKept": "Deleted “{name}”. Its repository catalog row was kept because open merge requests still reference it (or the list could not be read).",
+  "noa::mirror.notice.runStarted": "Started “{name}”. The list updates on its own when the run finishes.",
   "noa::mirror.empty.reader": "No mirror jobs exist yet; an operator or admin can create the first one.",
 
   // ── search / activity ────────────────────────────────────────────

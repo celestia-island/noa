@@ -1586,8 +1586,9 @@ pub async fn delete_job(
 /// job and `None` runs every enabled job. Returns at once (the REST route
 /// answers 202, `mirror.run` `{ started: true }`); the task reports its
 /// outcome through the job rows' `last_*` fields and the log. A job name
-/// that does not exist is NOT refused here: the wave starts and the engine
-/// records the failed run -- one behaviour with the REST route.
+/// that does not exist is NOT refused here: the wave starts, the engine
+/// logs `unknown job` and returns -- nothing is recorded (there is no row
+/// to report to) -- one behaviour with the REST route.
 pub fn spawn_run(state: &crate::server::AppState, job: Option<String>) {
     let db = Arc::clone(&state.db);
     let cfg = state.mirror_config.clone();

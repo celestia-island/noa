@@ -233,7 +233,9 @@ describe("mirror page", () => {
       await fieldInput(wrapper, "GitHub slug").setValue("celestia-island/other");
       await fieldInput(wrapper, "Branches").setValue(" master , feature/x ,, ");
       await checkbox(wrapper, "Mirror tags").setValue(true);
+      await checkbox(wrapper, "Mirror pull request heads").setValue(true);
       await checkbox(wrapper, "Push mirrored state back to the origin").setValue(true);
+      await checkbox(wrapper, "Canary push the first branch").setValue(true);
       // Enabled defaults to true for a new job.
       expect((checkbox(wrapper, "Enabled").element as HTMLInputElement).checked).toBe(true);
       expect(hub.count("mirror.jobs.upsert")).toBe(0);
@@ -247,9 +249,9 @@ describe("mirror page", () => {
             github_slug: "celestia-island/other",
             branches: ["master", "feature/x"],
             tags: true,
-            pr_heads: false,
+            pr_heads: true,
             backflow: true,
-            canary_push: false,
+            canary_push: true,
             enabled: true,
           },
         },
@@ -321,7 +323,9 @@ describe("mirror page", () => {
       await rowButtons(wrapper, "pilot", "Run now")[0]!.trigger("click");
       await settle(4);
       expect(hub.calls("mirror.run").map((call) => call.params)).toEqual([{ job: "pilot" }]);
-      expect(wrapper.find(".hk-alert-info").text()).toContain("Started “pilot”. Refresh to see the result.");
+      expect(wrapper.find(".hk-alert-info").text()).toContain(
+        "Started “pilot”. The list updates on its own when the run finishes.",
+      );
       // The run is asynchronous: the row is not reloaded on the ack.
       expect(hub.count("mirror.jobs.list")).toBe(1);
     } finally {
@@ -347,7 +351,7 @@ describe("mirror page", () => {
       expect(hub.count("mirror.jobs.list")).toBe(2);
       expect(wrapper.findAll(".hk-table-row")).toHaveLength(0);
       expect(wrapper.find(".hk-alert-info").text()).toContain(
-        "Deleted “pilot”. Its repository catalog row was kept because open merge requests still reference it.",
+        "Deleted “pilot”. Its repository catalog row was kept because open merge requests still reference it (or the list could not be read).",
       );
       await settleLeave(wrapper);
       expect(wrapper.find(".hk-modal-content").exists()).toBe(false);
@@ -383,6 +387,57 @@ describe("mirror page", () => {
       expect(hub.count("mirror.jobs.upsert")).toBe(2);
       expect(hub.count("mirror.jobs.list")).toBe(2);
       expect(wrapper.findAll(".hk-table-row").map((row) => row.text()).join(" ")).toContain("pilot");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("keeps a stored branch name with a comma when an edit leaves the branch text untouched", async () => {
+    const COMMA: MirrorJob = { ...PILOT, name: "comma", branches: ["release,a"] };
+    const shelf: Shelf = { jobs: [COMMA] };
+    hub.respond = responder(shelf);
+    const { wrapper } = await mountPage("operator");
+    try {
+      await rowButtons(wrapper, "comma", "Edit")[0]!.trigger("click");
+      await settle(2);
+      expect((fieldInput(wrapper, "Branches").element as HTMLInputElement).value).toBe("release,a");
+      // Only the URL changes; the branch field is left alone, so the list
+      // is saved verbatim instead of being split on the comma.
+      await fieldInput(wrapper, "Upstream URL").setValue("file:///srv/other.git");
+      await modalButton(wrapper, "Save changes")!.trigger("click");
+      await settle(4);
+      expect(hub.calls("mirror.jobs.upsert").map((call) => call.params)).toEqual([
+        {
+          job: {
+            name: "comma",
+            remote_url: "file:///srv/other.git",
+            github_slug: "celestia-island/noa",
+            branches: ["release,a"],
+            tags: false,
+            pr_heads: false,
+            backflow: false,
+            canary_push: false,
+            enabled: true,
+          },
+        },
+      ]);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("reports a plain delete when the repository catalog row was not kept", async () => {
+    const shelf: Shelf = { jobs: [PILOT], repoKept: false };
+    hub.respond = responder(shelf);
+    const { wrapper } = await mountPage("admin");
+    try {
+      await rowButtons(wrapper, "pilot", "Delete")[0]!.trigger("click");
+      await settle(2);
+      await modalButton(wrapper, "Delete")!.trigger("click");
+      await settle(4);
+      expect(hub.calls("mirror.jobs.delete").map((call) => call.params)).toEqual([{ name: "pilot" }]);
+      expect(wrapper.find(".hk-alert-info").text()).toContain("Deleted “pilot”.");
+      expect(wrapper.find(".hk-alert-info").text()).not.toContain("catalog row was kept");
     } finally {
       wrapper.unmount();
     }

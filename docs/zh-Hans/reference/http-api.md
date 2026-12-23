@@ -386,7 +386,7 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   仓库目录行删除失败本身只记日志，不改变该标志。未知任务名 → 404（`-32602` 带 `data.http_status = 404`）。
 - `mirror.run { job? }`（write）：回放 `POST /api/v1/mirror/run` 的同一后台启动（`mirror::spawn_run`，在引擎的 `RUN_LOCK` 下与调度器串行）：
   给出 `job` 只运行该任务，缺省或 `null` 运行全部 `enabled` 任务；立即返回 `{ started: true }`（REST 的 202 响应体）。**不存在的 `job` 名不会被拒绝**：
-  任务照样启动并立即应答 `started: true`，随后引擎记下失败的运行并写日志——与 REST 车道完全一致（结果要等后续列表轮询）。
+  任务照样启动并立即应答 `started: true`，随后引擎只记日志 `unknown job` 并返回——**不记录任何东西**（没有这一行可轮询）——与 REST 车道完全一致。
 
 issue 八个同样只在 RPC 车道，直接读写 issue 存储（三张 redb 表：`issues` 以自增的 `number` 为键；
 `issue_comments` 键 `(issue, seq)`；`issue_labels` 键 `(issue, name)`、值为空）。`IssueRecord = { number, project, title, body, author, state, created_us, updated_us }`，

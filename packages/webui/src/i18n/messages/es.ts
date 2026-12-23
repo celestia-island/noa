@@ -413,8 +413,8 @@ const messages: Record<string, string> = {
   "noa::mirror.delete.confirm": "¿Eliminar la tarea de espejo «{name}»? Se borra el clon temporal; las referencias e instantáneas de este servidor quedan como datos de réplica. Esta acción no se puede deshacer.",
   "noa::mirror.delete.deleting": "Eliminando…",
   "noa::mirror.delete.done": "Se eliminó «{name}».",
-  "noa::mirror.delete.repoKept": "Se eliminó «{name}». La fila del catálogo de repositorios se conservó porque solicitudes de fusión abiertas aún la referencian.",
-  "noa::mirror.notice.runStarted": "Se inició «{name}». Actualiza para ver el resultado.",
+  "noa::mirror.delete.repoKept": "Se eliminó «{name}». La fila del catálogo de repositorios se conservó porque solicitudes de fusión abiertas aún la referencian (o no se pudo leer la lista).",
+  "noa::mirror.notice.runStarted": "Se inició «{name}». La lista se actualiza sola cuando termina la ejecución.",
   "noa::mirror.empty.reader": "Aún no hay tareas de espejo; un operador o administrador puede crear la primera.",
 
   // ── search / activity ────────────────────────────────────────────

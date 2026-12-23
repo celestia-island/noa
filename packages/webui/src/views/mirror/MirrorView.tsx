@@ -91,7 +91,7 @@ export default defineComponent({
     const errorCopy = useErrorCopy(mirrors.error, t);
     const errorText = computed(() =>
       mirrors.error.value
-        ? errorCopy.value.title + " - " + errorCopy.value.description
+        ? errorCopy.value.title + " — " + errorCopy.value.description
         : undefined,
     );
 
@@ -125,8 +125,17 @@ export default defineComponent({
     const draftCanaryPush = ref(false);
     const draftEnabled = ref(true);
 
-    /** Branches are typed comma-separated: split, trim, drop the blanks. */
+    /** Branches are typed comma-separated: split, trim, drop the blanks.
+     *  An edit whose text was NOT touched keeps the stored list verbatim: a
+     *  branch name that itself contains a comma (the store accepts one)
+     *  would otherwise be silently split in two by a plain save. */
     function draftBranchList(): string[] {
+      if (
+        editing.value !== null &&
+        draftBranches.value.trim() === editing.value.branches.join(", ").trim()
+      ) {
+        return editing.value.branches;
+      }
       return draftBranches.value
         .split(",")
         .map((branch) => branch.trim())
@@ -504,17 +513,17 @@ export default defineComponent({
                   {upstream}
                 </span>
               ) : (
-                "-"
+                "—"
               );
             },
             "cell-branches": ({ row }: { row: Record<string, unknown> }) => (
-              <span class="noa-mono">{String(row["branches"] ?? "") || "-"}</span>
+              <span class="noa-mono">{String(row["branches"] ?? "") || "—"}</span>
             ),
             "cell-lastRun": ({ row }: { row: Record<string, unknown> }) => {
               const lastRunUs = row["lastRunUs"];
               return typeof lastRunUs === "number" && lastRunUs > 0
                 ? relativeTime(lastRunUs / 1000)
-                : "-";
+                : "—";
             },
             "cell-status": ({ row }: { row: Record<string, unknown> }) => {
               const status = String(row["status"] ?? "");

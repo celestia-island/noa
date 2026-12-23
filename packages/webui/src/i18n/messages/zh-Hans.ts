@@ -413,8 +413,8 @@ const messages: Record<string, string> = {
   "noa::mirror.delete.confirm": "删除镜像任务“{name}”？其暂存克隆会被删除；本服务器上的引用与快照保留为副本数据。此操作无法撤销。",
   "noa::mirror.delete.deleting": "正在删除…",
   "noa::mirror.delete.done": "已删除“{name}”。",
-  "noa::mirror.delete.repoKept": "已删除“{name}”。由于仍有打开的合并请求引用它，其仓库目录行被保留。",
-  "noa::mirror.notice.runStarted": "已启动“{name}”。刷新后可查看结果。",
+  "noa::mirror.delete.repoKept": "已删除“{name}”。由于仍有打开的合并请求引用它（或无法读取该列表），其仓库目录行被保留。",
+  "noa::mirror.notice.runStarted": "已启动“{name}”。运行结束后列表会自动更新。",
   "noa::mirror.empty.reader": "还没有镜像任务；操作员或管理员可以创建第一个。",
 
   // ── search / activity ────────────────────────────────────────────

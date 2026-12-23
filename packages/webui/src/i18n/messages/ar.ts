@@ -413,8 +413,8 @@ const messages: Record<string, string> = {
   "noa::mirror.delete.confirm": "حذف مهمة المرآة «{name}»؟ ستُحذف النسخة المؤقتة، وتبقى المراجع واللقطات على هذا الخادم كبيانات نسخ. لا يمكن التراجع عن هذا الإجراء.",
   "noa::mirror.delete.deleting": "جارٍ الحذف…",
   "noa::mirror.delete.done": "حُذفت «{name}».",
-  "noa::mirror.delete.repoKept": "حُذفت «{name}». أُبقي صف كتالوج المستودع لأن طلبات الدمج المفتوحة ما زالت تشير إليه.",
-  "noa::mirror.notice.runStarted": "بدأ تشغيل «{name}». حدّث الصفحة لرؤية النتائج.",
+  "noa::mirror.delete.repoKept": "حُذفت «{name}». أُبقي صف كتالوج المستودع لأن طلبات الدمج المفتوحة ما زالت تشير إليه (أو تعذّرت قراءة القائمة).",
+  "noa::mirror.notice.runStarted": "بدأ تشغيل «{name}». ستُحدَّث القائمة تلقائيًا عند انتهاء التشغيل.",
   "noa::mirror.empty.reader": "لا توجد مهام مرآة بعد؛ يمكن لمشغّل أو مسؤول إنشاء الأولى.",
 
   // ── search / activity ────────────────────────────────────────────

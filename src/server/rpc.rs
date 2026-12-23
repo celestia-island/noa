@@ -248,9 +248,10 @@
 //! `POST /api/v1/mirror/run`'s shared spawn ([mirror::spawn_run]; the wave
 //! runs under the engine's RUN_LOCK) and answers `{ started: true }` at
 //! once; absent or `null` `job` runs every enabled job, and an UNKNOWN job
-//! name is deliberately accepted the same way (the wave starts and the
-//! engine records the failed run) -- one behaviour with the REST lane,
-//! documented on the reference page.
+//! name is deliberately accepted the same way (the wave starts, the engine
+//! logs `unknown job` and returns -- nothing is recorded, there is no row
+//! to poll) -- one behaviour with the REST lane, documented on the
+//! reference page.
 //!
 //! Eight issue rows complete the noa console (slice 4e): the issue tracker,
 //! redb-backed like the review and label stores (tables `issues` keyed by
@@ -2544,8 +2545,8 @@ pub struct MirrorJobDeleteResult {
 )]
 pub struct MirrorRunParams {
     /// Job name; absent or `null` runs every enabled job. An unknown name
-    /// is accepted like the REST route: the wave starts and the engine
-    /// records the failed run.
+    /// is accepted like the REST route: the wave starts, the engine logs
+    /// `unknown job` and returns -- nothing is recorded.
     #[serde(default)]
     #[ts(optional = nullable)]
     pub job: Option<String>,
@@ -4959,7 +4960,8 @@ async fn mirror_job_delete(
 /// `mirror.run`: spawn one run wave (that job by name, or every enabled job
 /// when the name is absent) and answer `{ started: true }` at once. An
 /// unknown job name is deliberately accepted, exactly like the REST route:
-/// the wave starts and the engine records the failed run.
+/// the wave starts, the engine logs `unknown job` and returns -- nothing
+/// is recorded.
 fn mirror_run(state: &AppState, params: MirrorRunParams) -> Result<Value, JsonRpcError> {
     mirror::spawn_run(state, params.job);
     wire_result(&MirrorRunResult { started: true }, "mirror.run")
@@ -5661,7 +5663,16 @@ mod tests {
                 .create(tmp.path().join("rpc.redb"))
                 .unwrap(),
         );
-        let state = AppState::new(db).with_api_token(TOKEN.to_string());
+        // A scratch dir under the test's own TempDir: mirror.jobs.delete
+        // removes `<scratch_dir>/<name>.git`, and the default is the
+        // RELATIVE `mirror-cache` -- a test must never touch the CWD.
+        let scratch = tmp.path().join("mirror-scratch");
+        let state = AppState::new(db)
+            .with_api_token(TOKEN.to_string())
+            .with_mirror_config(crate::server::mirror::MirrorConfig {
+                scratch_dir: scratch,
+                ..Default::default()
+            });
         let (_entry, reader_token) = state
             .user_registry
             .create("viewer", "reader", None)
@@ -13742,8 +13753,9 @@ mod tests {
     /// mirror.run is Write: an operator's call (and an admin's) answers the
     /// REST ack { started: true } at once for one job or -- with the member
     /// absent -- for every enabled job; an unknown job name is accepted the
-    /// same way (the engine records the failed run). A reader is refused
-    /// before the handler, and non-string params are INVALID_PARAMS.
+    /// same way (the engine logs \`unknown job\` and returns, recording
+    /// nothing). A reader is refused before the handler, and non-string
+    /// params are INVALID_PARAMS.
     #[tokio::test]
     async fn mirror_run_acks_and_refuses_a_reader_and_bad_params() {
         let (_tmp, app, reader, operator, _state) = fixture_with_operator().await;

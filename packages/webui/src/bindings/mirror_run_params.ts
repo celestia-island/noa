@@ -6,7 +6,7 @@
 export type MirrorRunParams = { 
 /**
  * Job name; absent or `null` runs every enabled job. An unknown name
- * is accepted like the REST route: the wave starts and the engine
- * records the failed run.
+ * is accepted like the REST route: the wave starts, the engine logs
+ * `unknown job` and returns -- nothing is recorded.
  */
 job?: string | null, };
