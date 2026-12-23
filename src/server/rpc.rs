@@ -255,8 +255,8 @@
 //! One further read row is the console's Activity page (slice 6a):
 //! `activity.events { limit?, before? }` answers the server-side activity
 //! log -- one append-only table every hooked write appends to, so the page
-//! no longer fans out over `prs.list` + `snapshots.list` + ten
-//! `runs.list` calls and merges in the browser. The kinds are stable
+//! no longer fans out over `repos.list` + `prs.list` + `snapshots.list` +
+//! ten `runs.list` calls and merges in the browser. The kinds are stable
 //! strings (`merge_request.created` / `.closed` / `.merged`,
 //! `review.submitted`, `comment.created` -- ONE kind, the subject says
 //! whether it is a request's or an issue's -- `issue.created` / `.updated`

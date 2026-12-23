@@ -1,7 +1,8 @@
 //! Server-side activity log (slice 6a): ONE append-only table of what
 //! happened on this noa, read newest first by the console's Activity page
 //! over `activity.events` -- replacing the client-side fan-out that merged
-//! `prs.list` + `snapshots.list` + ten `runs.list` calls in the browser.
+//! `repos.list` + `prs.list` + `snapshots.list` + ten `runs.list` calls in the
+//! browser.
 //!
 //! One table, `events`, key `(day, seq)`: `day` is Unix days and `seq` a
 //! per-day monotonic counter ([`EventStore::append_in`]), so the key sorts
@@ -58,7 +59,8 @@
 //!
 //! Retention is MANUAL for now: [`EventStore::prune_before`] is exposed on
 //! the store and tested, but no timer calls it. A cursor the prune removed
-//! is refused as unknown (`-32602`), so a stale page reloads from the top.
+//! is refused as unknown (`-32602`); the console offers a Reload from the
+//! top for it (nothing here retries on its own).
 //!
 //! A refusal the store states itself (a malformed or unknown cursor) is an
 //! [`ActivityRefusal`]: the RPC lane maps it to INVALID_PARAMS with this

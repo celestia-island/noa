@@ -387,7 +387,7 @@ issue 的 `title` + `body` + `project` + `author` + `#number`；标签的 `name`
 返回 `{ query, projects: RepoEntry[], merge_requests: PrRecord[], issues: IssueRecord[], labels: LabelRecord[], milestones: MilestoneRecord[], runs: RunRecord[], users: UserHit[], users_searchable: bool }`。
 `activity.events { limit?, before? }`（read）是控制台活动页的**一次调用**：读服务端的活动日志——一张只追加的 `events` 表
 （键 `(day, seq)`：`day` 为 Unix 天、`seq` 为当天单调递增的序号，所以键按时间排序，保留策略可整天删除）。
-控制台不再在浏览器里对 `prs.list` + `snapshots.list` + 十个 `runs.list` 扇出再合并。
+控制台不再在浏览器里对 `repos.list` + `prs.list` + `snapshots.list` + 十个 `runs.list` 扇出再合并。
 每个**被挂钩的**写方法都恰好追加一条事件，`actor` 是处理程序已握有的身份名（RPC 车道为连接身份，REST 车道为中间件解析的身份；没有身份时记 `system`）。**尚未挂钩**（记作残余）：`prs.labels.set`、`issues.labels.set`、`prs.milestone.set`、`repos.register`。**账号事件**（`user.created` / `user.deleted`）只对能读 `users.list` 的角色（admin）可见：其他角色的活动页会静默过滤掉它们（游标照常前进）。
 事件的 `kind` 是稳定字符串：`merge_request.created` / `.closed` / `.merged`、`review.submitted`、`comment.created`
 （**只有一种**，由 `subject` 区分是合并请求的评论还是 issue 的评论）、`issue.created` / `.updated` / `.closed` / `.reopened`、

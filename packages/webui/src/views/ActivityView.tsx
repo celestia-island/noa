@@ -59,7 +59,7 @@ function subjectRoute(subject: string): string | undefined {
 /**
  * The console's one activity feed, read from the SERVER'S log (slice 6a):
  * one `activity.events` call on load, polled on the family cadence,
- * replacing the client-side fan-out that merged `prs.list` +
+ * replacing the client-side fan-out that merged `repos.list` + `prs.list` +
  * `snapshots.list` + ten `runs.list` answers in the browser.
  *
  * The feed is a SINGLE-COLUMN table: every row is one composed line -- time
@@ -69,8 +69,11 @@ function subjectRoute(subject: string): string | undefined {
  *
  * Paging: the answer's `next` is a cursor. "Load more" (hikari's unified
  * bottom indicator, `HkLoadMore`) asks for the older page and APPENDS it;
- * the appended pages survive a poll of the newest one, and a failed older
- * read is an inline error with Retry beside rows that stay on screen. A hard
+ * the appended pages are anchored to the head cursor they followed, so a
+ * poll that moves the head's `next` drops them (no gap), and a page that
+ * answers after the head moved is dropped too. A failed older read is an
+ * inline error with Retry (re-read the page) and Reload (drop the pages and
+ * re-read the newest page). A hard
  * error is still "nothing ever loaded" -- the console's error anatomy with a
  * Retry that re-runs the lane -- while a failed poll over rows already on
  * screen is the scaffold's stale banner.
@@ -156,7 +159,10 @@ export default defineComponent({
         olderAnchor.value = anchor;
         olderPages.value = [...olderPages.value, page];
       } catch (caught) {
-        // The rows already on screen stay; the reader retries in place.
+        // A head that moved while the read was in flight makes this failure
+        // about a page that no longer continues the screen: the rows already
+        // on screen stay, and the stale failure is not shown.
+        if (headNext.value !== anchor) return;
         olderError.value = toGatewayError(caught);
       } finally {
         olderLoading.value = false;
