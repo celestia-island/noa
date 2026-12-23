@@ -140,6 +140,20 @@ function fallbackLabel(key: string): string {
   return segment.replace(/[A-Z]/g, (c) => ` ${c.toLowerCase()}`).replace(/^./, (c) => c.toUpperCase());
 }
 
+/** Translate with an EXPLICIT fallback, for vocabularies the server names:
+ *  an activity kind this build has no string for (one a later server
+ *  added) shows `fallback` verbatim -- its raw spelling -- instead of the
+ *  key's last segment, which would read as a wrong label rather than as
+ *  the thing itself. Reactive to the live locale like `useT`. */
+export function useTranslateOr() {
+  const { t } = useI18n();
+  return (key: string, fallback: string): string => {
+    const namespaced = key.startsWith("noa::") ? key : `noa::${key}`;
+    const message = t(namespaced);
+    return message === namespaced ? fallback : message;
+  };
+}
+
 /** Composable form: the render-safe translation function plus the active
  *  language. Call it in setup (it reads hikari's reactive locale state, so
  *  a language switch repaints every consumer). */

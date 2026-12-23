@@ -30,11 +30,17 @@
 //!
 //! A refusal this module states itself is a [`PeopleRefusal`]: the RPC lane
 //! maps it to INVALID_PARAMS with this message, never to an opaque 500.
+//!
+//! Both writes are also activity events (slice 6a): with an `EventHook`, a
+//! write that MOVES the field appends `assignee.set` / `reviewers.set` in
+//! the same transaction, on the request's subject and titled with its own
+//! title; setting the value it already holds appends none.
 
 use std::sync::Arc;
 
 use crate::error::Result;
 use crate::server::{
+    event_store::{merge_request_subject, EventHook, EventStore},
     handlers::AppState,
     pr_store::{PrRecord, PrStore},
     user_registry::UserRegistry,
@@ -138,10 +144,12 @@ pub(crate) fn check_in(txn: &redb::WriteTransaction, record: &PrRecord) -> Resul
 /// deleted concurrently cannot leave the record naming them. An unknown
 /// user is refused naming them (nothing written); an unknown request
 /// answers `Ok(None)` (the lane's typed 404). `None` clears the field.
+/// With a hook, a changed assignee appends the event in the same transaction.
 pub async fn set_assignee(
     state: &AppState,
     pr: u64,
     assignee: Option<&str>,
+    hook: Option<EventHook>,
 ) -> Result<Option<PrRecord>> {
     let wanted = canonical_assignee(assignee);
     let db = Arc::clone(&state.db);
@@ -156,8 +164,12 @@ pub async fn set_assignee(
             let Some(mut record) = PrStore::read_in(&txn, pr)? else {
                 return Ok(None);
             };
+            let changed = record.assignee != wanted;
             record.assignee = wanted.clone();
             PrStore::write_in(&txn, &record)?;
+            if changed {
+                append_event(&txn, hook.as_ref(), &record)?;
+            }
             record
         };
         txn.commit()?;
@@ -170,11 +182,13 @@ pub async fn set_assignee(
 /// transaction: the canonical set (distinct, sorted), the registry check
 /// and the record rewrite all happen inside it. An unknown user or the
 /// author as a reviewer is refused naming them and the stored list stands
-/// untouched; an unknown request answers `Ok(None)`.
+/// untouched; an unknown request answers `Ok(None)`. With a hook, a changed
+/// list appends the event in the same transaction.
 pub async fn set_reviewers(
     state: &AppState,
     pr: u64,
     reviewers: &[String],
+    hook: Option<EventHook>,
 ) -> Result<Option<PrRecord>> {
     let wanted = canonical_reviewers(reviewers)?;
     let db = Arc::clone(&state.db);
@@ -184,15 +198,38 @@ pub async fn set_reviewers(
             let Some(mut record) = PrStore::read_in(&txn, pr)? else {
                 return Ok(None);
             };
+            let changed = record.reviewers != wanted;
             record.reviewers = wanted.clone();
             check_in(&txn, &record)?;
             PrStore::write_in(&txn, &record)?;
+            if changed {
+                append_event(&txn, hook.as_ref(), &record)?;
+            }
             record
         };
         txn.commit()?;
         Ok(Some(updated))
     })
     .await?
+}
+
+/// Append one activity event about the request a people write just moved,
+/// inside the caller's transaction.
+fn append_event(
+    txn: &redb::WriteTransaction,
+    hook: Option<&EventHook>,
+    record: &PrRecord,
+) -> Result<()> {
+    if let Some(hook) = hook {
+        EventStore::append_in(
+            txn,
+            hook,
+            &merge_request_subject(&record.repo, record.number),
+            &record.title,
+            crate::now_micros() as i64,
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -218,11 +255,15 @@ mod tests {
         );
         let state = AppState::new(db);
         for name in OTHERS {
-            state.user_registry.create(name, "reader").await.unwrap();
+            state
+                .user_registry
+                .create(name, "reader", None)
+                .await
+                .unwrap();
         }
         state
             .user_registry
-            .create("alice", "operator")
+            .create("alice", "operator", None)
             .await
             .unwrap();
         let record = state
@@ -262,7 +303,7 @@ mod tests {
     async fn set_assignee_sets_clears_and_refuses_unknown_users() {
         let (_tmp, state, record) = service().await;
         let number = record.number;
-        let set = set_assignee(&state, number, Some(" bob "))
+        let set = set_assignee(&state, number, Some(" bob "), None)
             .await
             .unwrap()
             .unwrap();
@@ -270,11 +311,11 @@ mod tests {
         assert_eq!(get(&state, number).await.assignee.as_deref(), Some("bob"));
         // The author may assign themselves; bootstrap is not a registry row
         // and is still assignable.
-        set_assignee(&state, number, Some("alice"))
+        set_assignee(&state, number, Some("alice"), None)
             .await
             .unwrap()
             .unwrap();
-        set_assignee(&state, number, Some(BOOTSTRAP_IDENTITY))
+        set_assignee(&state, number, Some(BOOTSTRAP_IDENTITY), None)
             .await
             .unwrap()
             .unwrap();
@@ -283,7 +324,7 @@ mod tests {
             Some("bootstrap")
         );
 
-        let error = set_assignee(&state, number, Some("nope"))
+        let error = set_assignee(&state, number, Some("nope"), None)
             .await
             .unwrap_err();
         assert_eq!(
@@ -296,15 +337,18 @@ mod tests {
             "untouched"
         );
 
-        assert!(set_assignee(&state, 999, Some("bob"))
+        assert!(set_assignee(&state, 999, Some("bob"), None)
             .await
             .unwrap()
             .is_none());
 
-        let cleared = set_assignee(&state, number, None).await.unwrap().unwrap();
+        let cleared = set_assignee(&state, number, None, None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(cleared.assignee, None);
         assert_eq!(get(&state, number).await.assignee, None);
-        set_assignee(&state, number, Some("   "))
+        set_assignee(&state, number, Some("   "), None)
             .await
             .unwrap()
             .unwrap();
@@ -315,7 +359,7 @@ mod tests {
     async fn set_reviewers_canonicalises_and_refuses_the_author_and_unknowns() {
         let (_tmp, state, record) = service().await;
         let number = record.number;
-        let set = set_reviewers(&state, number, &names(&["carol", "bob", "bob", "  "]))
+        let set = set_reviewers(&state, number, &names(&["carol", "bob", "bob", "  "]), None)
             .await
             .unwrap()
             .unwrap();
@@ -331,7 +375,7 @@ mod tests {
 
         // The author (created_by) is refused as a reviewer, named; the
         // stored list stands.
-        let error = set_reviewers(&state, number, &names(&["bob", "alice"]))
+        let error = set_reviewers(&state, number, &names(&["bob", "alice"]), None)
             .await
             .unwrap_err();
         assert_eq!(
@@ -344,14 +388,14 @@ mod tests {
         );
 
         // An unknown user is refused naming them; bootstrap is accepted.
-        let error = set_reviewers(&state, number, &names(&["nope"]))
+        let error = set_reviewers(&state, number, &names(&["nope"]), None)
             .await
             .unwrap_err();
         assert_eq!(
             refusal_message(&error).as_deref(),
             Some("unknown user 'nope'")
         );
-        set_reviewers(&state, number, &names(&[BOOTSTRAP_IDENTITY, "dave"]))
+        set_reviewers(&state, number, &names(&[BOOTSTRAP_IDENTITY, "dave"]), None)
             .await
             .unwrap()
             .unwrap();
@@ -362,13 +406,16 @@ mod tests {
         );
 
         // An unknown request answers None (the lane's typed 404).
-        assert!(set_reviewers(&state, 999, &names(&["bob"]))
+        assert!(set_reviewers(&state, 999, &names(&["bob"]), None)
             .await
             .unwrap()
             .is_none());
 
         // Clearing with an empty list.
-        let cleared = set_reviewers(&state, number, &[]).await.unwrap().unwrap();
+        let cleared = set_reviewers(&state, number, &[], None)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(cleared.reviewers.is_empty());
         assert!(get(&state, number).await.reviewers.is_empty());
     }
@@ -385,7 +432,9 @@ mod tests {
 
         let mut over = pool.clone();
         over.push(BOOTSTRAP_IDENTITY.to_string());
-        let error = set_reviewers(&state, number, &over).await.unwrap_err();
+        let error = set_reviewers(&state, number, &over, None)
+            .await
+            .unwrap_err();
         let message = refusal_message(&error).unwrap();
         assert!(
             message.contains("at most 10 reviewers") && message.contains("11 were given"),
@@ -404,12 +453,17 @@ mod tests {
             "eleven that collapse to ten are still over the cap"
         );
         let repeated: Vec<String> = (0..21).flat_map(|_| names(&["bob", "carol"])).collect();
-        let error = set_reviewers(&state, number, &repeated).await.unwrap_err();
+        let error = set_reviewers(&state, number, &repeated, None)
+            .await
+            .unwrap_err();
         assert!(refusal_message(&error).unwrap().contains("at most 10"));
 
         // Exactly at the cap is accepted and stored sorted (the pool's
         // spelling already is).
-        set_reviewers(&state, number, &pool).await.unwrap().unwrap();
+        set_reviewers(&state, number, &pool, None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(get(&state, number).await.reviewers.len(), MAX_REVIEWERS);
     }
 
@@ -420,11 +474,11 @@ mod tests {
     #[tokio::test]
     async fn user_delete_cascades_both_fields_in_one_transaction() {
         let (_tmp, state, first) = service().await;
-        set_assignee(&state, first.number, Some("bob"))
+        set_assignee(&state, first.number, Some("bob"), None)
             .await
             .unwrap()
             .unwrap();
-        set_reviewers(&state, first.number, &names(&["bob", "carol"]))
+        set_reviewers(&state, first.number, &names(&["bob", "carol"]), None)
             .await
             .unwrap()
             .unwrap();
@@ -437,12 +491,17 @@ mod tests {
             })
             .await
             .unwrap();
-        set_reviewers(&state, second.number, &names(&["carol", "dave"]))
+        set_reviewers(&state, second.number, &names(&["carol", "dave"]), None)
             .await
             .unwrap()
             .unwrap();
 
-        let cascade = state.user_registry.delete("bob").await.unwrap().unwrap();
+        let cascade = state
+            .user_registry
+            .delete("bob", None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             cascade,
             PeopleCascade {
@@ -460,7 +519,12 @@ mod tests {
             names(&["carol"]),
             "bob dropped, the rest stands"
         );
-        let carol = state.user_registry.delete("carol").await.unwrap().unwrap();
+        let carol = state
+            .user_registry
+            .delete("carol", None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             carol,
             PeopleCascade {
@@ -474,7 +538,12 @@ mod tests {
 
         // A user one request names still deletes with that count; the same
         // name again answers None and changes nothing.
-        let dave = state.user_registry.delete("dave").await.unwrap().unwrap();
+        let dave = state
+            .user_registry
+            .delete("dave", None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             dave,
             PeopleCascade {
@@ -484,20 +553,25 @@ mod tests {
                 comments: 0
             }
         );
-        assert!(state.user_registry.delete("dave").await.unwrap().is_none());
+        assert!(state
+            .user_registry
+            .delete("dave", None)
+            .await
+            .unwrap()
+            .is_none());
         assert!(get(&state, second.number).await.reviewers.is_empty());
 
         // The bootstrap identity is not a registry row: nothing cascades.
         assert!(state
             .user_registry
-            .delete(BOOTSTRAP_IDENTITY)
+            .delete(BOOTSTRAP_IDENTITY, None)
             .await
             .unwrap()
             .is_none());
 
         // No dangling name: a later set of the SAME name is an unknown user,
         // and no record names either deleted identity.
-        let error = set_assignee(&state, first.number, Some("bob"))
+        let error = set_assignee(&state, first.number, Some("bob"), None)
             .await
             .unwrap_err();
         assert_eq!(
@@ -529,7 +603,11 @@ mod tests {
 
         // A user re-created under the same name must not resurrect on any
         // request that named them: the FIELDS are gone, not hidden.
-        state.user_registry.create("bob", "reader").await.unwrap();
+        state
+            .user_registry
+            .create("bob", "reader", None)
+            .await
+            .unwrap();
         assert_eq!(get(&state, first.number).await.assignee, None);
     }
 

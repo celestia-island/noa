@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod event_store;
 pub mod git_http;
 mod handlers;
 pub mod issue_store;

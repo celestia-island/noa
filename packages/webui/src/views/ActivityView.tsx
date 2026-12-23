@@ -1,110 +1,153 @@
-import { computed, defineComponent } from "vue";
+import { computed, defineComponent, ref, shallowRef } from "vue";
 import { RouterLink } from "vue-router";
 
 import {
   HkAdminTablePage,
+  HkAlert,
+  HkButton,
+  HkCard,
+  HkLoadMore,
+  HkPageHeader,
+  HTable,
   type HTableColumn,
 } from "@celestia-island/hikari";
 
 import { gateway } from "@/api/gateway";
-import { useAsyncData, useErrorCopy } from "@/composables/useAsyncData";
-import { useRelativeTime, useT } from "@/i18n";
+import type { GatewayError } from "@/api/types";
+import type { ActivityEventsResult, EventRecord } from "@/bindings";
+import { PageState } from "@/components/PageState";
+import { toGatewayError, useAsyncData, useErrorCopy } from "@/composables/useAsyncData";
+import { useRelativeTime, useT, useTranslateOr } from "@/i18n";
 
 import "./activity.scss";
 
-/** How many projects the feed fans out over, and how many newest entries it
- *  keeps. The console's activity endpoint does not exist: the feed is derived
- *  from the data the server already exposes, so it is bounded on purpose —
- *  a "recent activity" roster, not an audit log. */
-const AGGREGATE_PROJECT_LIMIT = 10;
-const FEED_LIMIT = 60;
-
-/** One derived feed entry, before it becomes a table row. */
-interface ActivityEntry {
-  id: string;
-  /** Milliseconds since the epoch — the feed's sort key. */
-  time: number;
-  /** i18n key of the entry's kind label. */
-  kindKey: string;
-  actor: string;
-  subject: string;
-  /** Deep link to the entry's home, when one exists. */
-  to?: string;
+/** The page an event's subject lives on, derived from its spelling:
+ *  `merge_request:<repo>:<n>`, `issue:<n>`, `label:<name>`,
+ *  `milestone:<name>`, `user:<name>`. A subject this build does not know
+ *  links nowhere: the title still reads, the row just is not a door. The
+ *  separator cannot appear inside a segment (a repo, label, milestone or
+ *  user name is `[a-z0-9-]`), so the split is exact. */
+function subjectRoute(subject: string): string | undefined {
+  const [kind, ...rest] = subject.split(":");
+  const digits = (value: string | undefined) =>
+    value !== undefined && /^\d+$/.test(value) ? value : undefined;
+  switch (kind) {
+    case "merge_request": {
+      const number = digits(rest[1]);
+      if (rest.length !== 2 || number === undefined) return undefined;
+      // An empty repo is the bare route, exactly like the request lists.
+      const repo = rest[0];
+      return repo
+        ? `/projects/${encodeURIComponent(repo)}/merge-requests/${number}`
+        : `/merge-requests/${number}`;
+    }
+    case "issue": {
+      const number = digits(rest[0]);
+      return rest.length === 1 && number !== undefined ? `/issues/${number}` : undefined;
+    }
+    case "label":
+      return rest.length === 1 && rest[0] ? "/labels" : undefined;
+    case "milestone":
+      return rest.length === 1 && rest[0] ? "/milestones" : undefined;
+    case "user":
+      return rest.length === 1 && rest[0] ? "/users" : undefined;
+    default:
+      return undefined;
+  }
 }
 
 /**
- * The console's one activity feed: merge requests (created), snapshots
- * (timestamp) and pipeline runs (started) merged into a single time-ordered
- * roster.
+ * The console's one activity feed, read from the SERVER'S log (slice 6a):
+ * one `activity.events` call on load, polled on the family cadence,
+ * replacing the client-side fan-out that merged `prs.list` +
+ * `snapshots.list` + ten `runs.list` answers in the browser.
  *
- * The feed is a SINGLE-COLUMN table: every row is one composed line — time ·
- * kind · actor · subject — because an activity entry is a sentence, not a
- * record with orthogonal fields. It polls on the family cadence, and the
- * relative times therefore stay current as each poll recomputes them.
+ * The feed is a SINGLE-COLUMN table: every row is one composed line -- time
+ * · kind · actor · title -- because an activity entry is a sentence, not a
+ * record with orthogonal fields. The relative times stay current as each
+ * poll recomputes them.
+ *
+ * Paging: the answer's `next` is a cursor. "Load more" (hikari's unified
+ * bottom indicator, `HkLoadMore`) asks for the older page and APPENDS it;
+ * the appended pages survive a poll of the newest one, and a failed older
+ * read is an inline error with Retry beside rows that stay on screen. A hard
+ * error is still "nothing ever loaded" -- the console's error anatomy with a
+ * Retry that re-runs the lane -- while a failed poll over rows already on
+ * screen is the scaffold's stale banner.
  */
 export default defineComponent({
   name: "ActivityView",
   setup() {
     const { t } = useT();
+    const translateOr = useTranslateOr();
     const relativeTime = useRelativeTime();
 
-    async function loadActivity(): Promise<ActivityEntry[]> {
-      const projects = await gateway.listProjects();
-      const names = projects
-        .slice(0, AGGREGATE_PROJECT_LIMIT)
-        .map((project) => project.name);
-      const [mergeRequests, snapshots, runResults] = await Promise.all([
-        gateway.listMergeRequests(),
-        gateway.listSnapshots(),
-        Promise.allSettled(names.map((name) => gateway.listRuns(name))),
-      ]);
-
-      const entries: ActivityEntry[] = [];
-
-      for (const record of mergeRequests) {
-        entries.push({
-          id: `mr:${record.repo}:${record.number}`,
-          time: record.created_at * 1000,
-          kindKey: "mr.title",
-          actor: record.author,
-          subject: record.title,
-          to: record.repo
-            ? `/projects/${encodeURIComponent(record.repo)}/merge-requests/${record.number}`
-            : `/merge-requests/${record.number}`,
-        });
-      }
-
-      for (const snapshot of snapshots) {
-        entries.push({
-          id: `snapshot:${snapshot.id}`,
-          // Snapshot timestamps are microseconds (crate::now_micros).
-          time: snapshot.timestamp / 1000,
-          kindKey: "common.snapshot",
-          actor: snapshot.author,
-          subject: snapshot.message || snapshot.id.slice(0, 10),
-        });
-      }
-
-      for (const result of runResults) {
-        if (result.status !== "fulfilled") continue;
-        for (const run of result.value) {
-          entries.push({
-            id: `run:${run.repo}:${run.number}`,
-            time: run.started_us / 1000,
-            kindKey: "nav.runs",
-            actor: run.actor,
-            subject: run.kind,
-          });
-        }
-      }
-
-      return entries.sort((a, b) => b.time - a.time).slice(0, FEED_LIMIT);
-    }
-
-    const feed = useAsyncData(() => loadActivity(), {
+    // The newest page: one call with the server's default size.
+    const feed = useAsyncData(() => gateway.activityEvents(), {
       poll: true,
       label: () => t("activity.title"),
     });
+
+    // The older pages the reader asked for, in order. The next cursor is
+    // the LAST appended page's -- never the newest page's, which would
+    // restart the walk over rows already on screen.
+    const olderPages = shallowRef<ActivityEventsResult[]>([]);
+    const olderLoading = ref(false);
+    const olderError = shallowRef<GatewayError | null>(null);
+
+    const next = computed<string | null>(() => {
+      const pages = olderPages.value;
+      return pages.length > 0
+        ? (pages[pages.length - 1]!.next ?? null)
+        : (feed.data.value?.next ?? null);
+    });
+
+    // Newest first, the appended pages behind the newest one; an id seen
+    // twice (a poll that grew the first page into an appended row) is
+    // shown once.
+    const events = computed<EventRecord[]>(() => {
+      const seen = new Set<string>();
+      const rows: EventRecord[] = [];
+      const all = [
+        ...(feed.data.value?.events ?? []),
+        ...olderPages.value.flatMap((page) => page.events),
+      ];
+      for (const event of all) {
+        if (seen.has(event.id)) continue;
+        seen.add(event.id);
+        rows.push(event);
+      }
+      return rows;
+    });
+
+    async function loadOlder(): Promise<void> {
+      const before = next.value;
+      if (before === null || olderLoading.value) return;
+      olderLoading.value = true;
+      olderError.value = null;
+      try {
+        // Only the cursor rides: the server's default page sizes both pages.
+        const page = await gateway.activityEvents({ before });
+        olderPages.value = [...olderPages.value, page];
+      } catch (caught) {
+        // The rows already on screen stay; the reader retries in place.
+        olderError.value = toGatewayError(caught);
+      } finally {
+        olderLoading.value = false;
+      }
+    }
+
+    const rows = computed(() =>
+      events.value.map((event) => ({
+        id: event.id,
+        timeLabel: relativeTime(event.created_us / 1000),
+        // A kind this build has no string for shows its raw spelling.
+        kindLabel: translateOr(`activity.kind.${event.kind}`, event.kind),
+        actor: event.actor,
+        subject: event.title,
+        to: subjectRoute(event.subject) ?? "",
+      })),
+    );
 
     const errorCopy = useErrorCopy(feed.error, t);
     const errorText = computed(() =>
@@ -112,9 +155,6 @@ export default defineComponent({
         ? `${errorCopy.value.title} — ${errorCopy.value.description}`
         : undefined,
     );
-    // Hard failure = nothing ever loaded (the scaffold's error state replaces
-    // the body); a failed poll over rows already on screen is a banner, so a
-    // refresh miss never wipes data the user was reading.
     const hardError = computed(() =>
       feed.error.value && rows.value.length === 0 ? errorText.value : undefined,
     );
@@ -122,26 +162,56 @@ export default defineComponent({
       feed.error.value && rows.value.length > 0 ? errorText.value : undefined,
     );
 
-    const rows = computed(() =>
-      (feed.data.value ?? []).map((entry) => ({
-        id: entry.id,
-        timeLabel: relativeTime(entry.time),
-        kindLabel: t(entry.kindKey),
-        actor: entry.actor,
-        subject: entry.subject,
-        to: entry.to ?? "",
-      })),
+    const olderCopy = useErrorCopy(olderError, t);
+    const olderErrorText = computed(() =>
+      olderError.value
+        ? `${olderCopy.value.title} — ${olderCopy.value.description}`
+        : undefined,
     );
 
     const columns = computed<HTableColumn[]>(() => [
       { key: "entry", title: t("activity.title") },
     ]);
 
-    return () => (
+    // The single-column sentence cell, forwarded to HTable by name. Bound to
+    // an identifier: JSX children given as an inline object literal are not
+    // normalized to slots the way a bound one is.
+    const tableSlots = {
+      "cell-entry": ({ row }: { row: Record<string, unknown> }) => {
+        const to = String(row["to"] ?? "");
+        const actor = String(row["actor"] ?? "");
+        const subject = String(row["subject"] ?? "");
+        return (
+          <span class="noa-activity-row">
+            <span class="noa-activity-time noa-muted">{String(row["timeLabel"])}</span>
+            <span class="noa-activity-kind">{String(row["kindLabel"])}</span>
+            <span class="noa-activity-actor">{actor || t("common.none")}</span>
+            {to ? (
+              <RouterLink class="noa-link noa-activity-subject" to={to} title={subject}>
+                {subject}
+              </RouterLink>
+            ) : (
+              <span class="noa-activity-subject" title={subject}>
+                {subject}
+              </span>
+            )}
+          </span>
+        );
+      },
+    };
+
+    return () =>
+      hardError.value ? (
+        // Nothing ever loaded: the standard error state (title + Retry),
+        // under the page's own header so the lane stays named.
+        <div class="noa-page">
+          <HkPageHeader title={t("activity.title")} />
+          <PageState error={feed.error.value} onRetry={() => void feed.reload()} />
+        </div>
+      ) : (
       <HkAdminTablePage
         title={t("activity.title")}
         loading={feed.loading.value}
-        error={hardError.value}
         staleError={staleError.value}
         rows={rows.value}
         columns={columns.value}
@@ -149,39 +219,35 @@ export default defineComponent({
         emptyTitle={t("activity.empty.title")}
         emptyDescription={t("activity.empty.description")}
         v-slots={{
-          "cell-entry": ({ row }: { row: Record<string, unknown> }) => {
-            const to = String(row["to"] ?? "");
-            const actor = String(row["actor"] ?? "");
-            return (
-              <span class="noa-activity-row">
-                <span class="noa-activity-time noa-muted">
-                  {String(row["timeLabel"])}
-                </span>
-                <span class="noa-activity-kind">{String(row["kindLabel"])}</span>
-                <span class="noa-activity-actor">
-                  {actor || t("common.none")}
-                </span>
-                {to ? (
-                  <RouterLink
-                    class="noa-link noa-activity-subject"
-                    to={to}
-                    title={String(row["subject"])}
-                  >
-                    {String(row["subject"])}
-                  </RouterLink>
-                ) : (
-                  <span
-                    class="noa-activity-subject"
-                    title={String(row["subject"])}
-                  >
-                    {String(row["subject"])}
-                  </span>
-                )}
-              </span>
-            );
-          },
+          // The scaffold's default table plus the pager beneath it: the
+          // `body` slot replaces the table card wholesale, so the table is
+          // rendered here exactly as the scaffold would, then the bottom
+          // indicator (or the inline Retry) follows it.
+          body: () => (
+            <>
+              <HkCard padded={false}>
+                <HTable columns={columns.value} rows={rows.value} rowKey="id">
+                  {tableSlots}
+                </HTable>
+              </HkCard>
+              {olderErrorText.value ? (
+                <div class="noa-activity-older" role="alert">
+                  <HkAlert message={olderErrorText.value} />
+                  <HkButton variant="ghost" size="sm" onClick={loadOlder}>
+                    {t("common.retry")}
+                  </HkButton>
+                </div>
+              ) : next.value === null ? (
+                // Nothing older is stored: the indicator's end sentence,
+                // carrying how many rows that is.
+                <HkLoadMore state="end" shown={rows.value.length} />
+              ) : (
+                <HkLoadMore state={olderLoading.value ? "loading" : "idle"} onLoadMore={loadOlder} />
+              )}
+            </>
+          ),
         }}
       />
-    );
+      );
   },
 });

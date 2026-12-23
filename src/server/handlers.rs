@@ -68,6 +68,10 @@ pub struct AppState {
     /// Issue tracker (slice 4e): issues, their comments and label
     /// attachments — cached for the same reason as `pr_store`.
     pub issue_store: crate::server::issue_store::IssueStore,
+    /// Activity log (slice 6a): one append-only table every hooked write
+    /// appends to, read newest first by `activity.events` — cached for the
+    /// same reason as `pr_store`.
+    pub event_store: crate::server::event_store::EventStore,
     /// `diff.file`'s line-diff lane: the permit pool that bounds how many
     /// line diffs run at once (see `rpc::DIFF_FILE_SLOTS`). The server
     /// binary owns ONE `AppState`, so one pool per process; tests get one
@@ -95,6 +99,8 @@ impl AppState {
                 .expect("milestone store init is startup-critical"),
             issue_store: crate::server::issue_store::IssueStore::new(Arc::clone(&db))
                 .expect("issue store init is startup-critical"),
+            event_store: crate::server::event_store::EventStore::new(Arc::clone(&db))
+                .expect("event store init is startup-critical"),
             diff_file_slots: Arc::new(tokio::sync::Semaphore::new(
                 crate::server::rpc::DIFF_FILE_SLOTS,
             )),

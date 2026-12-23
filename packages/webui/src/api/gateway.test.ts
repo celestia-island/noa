@@ -103,6 +103,9 @@ describe("rpc gateway adapter", () => {
     await rpc.search("needle");
     await rpc.search("needle", []);
     await rpc.search("needle", ["projects", "runs"]);
+    await rpc.activityEvents();
+    await rpc.activityEvents({ before: "0:60" });
+    await rpc.activityEvents({ limit: 20, before: "0:60" });
     expect(hub.latest.calls).toEqual([
       { method: "system.health", params: {} },
       { method: "repos.list", params: {} },
@@ -167,6 +170,11 @@ describe("rpc gateway adapter", () => {
       { method: "search.query", params: { q: "needle" } },
       { method: "search.query", params: { q: "needle" } },
       { method: "search.query", params: { q: "needle", kinds: ["projects", "runs"] } },
+      // An absent limit is the server's default page and an absent cursor
+      // the newest row: neither member rides.
+      { method: "activity.events", params: {} },
+      { method: "activity.events", params: { before: "0:60" } },
+      { method: "activity.events", params: { limit: 20, before: "0:60" } },
     ]);
     expect(hub.clients).toHaveLength(1);
   });

@@ -19,6 +19,8 @@ import {
 } from "@celestia-island/plana-rpc-client";
 
 import type {
+  ActivityEventsParams,
+  ActivityEventsResult,
   BlobGetParams,
   BlobGetResult,
   CreatePrBody,
@@ -269,6 +271,13 @@ export interface NoaGateway {
    *  users. `kinds` narrows the corpora; absent = all. A non-admin gets an
    *  empty `users` array with `users_searchable: false`, never a refusal. */
   search(query: string, kinds?: string[]): Promise<SearchResult>;
+  /** One page of the server-side activity log (`activity.events`), newest
+   *  first: the console's Activity feed in ONE call, instead of a fan-out
+   *  over the list endpoints merged in the browser. `before` is the cursor
+   *  the previous page's `next` named (only older events come back); an
+   *  absent `limit` is the server's default page. `next` is the cursor
+   *  the older page starts at, `null` once nothing older is stored. */
+  activityEvents(params?: ActivityEventsParams): Promise<ActivityEventsResult>;
   /** One snapshot record by id (`snapshots.get`) -- the typed lookup the
    *  browse tree needs to resolve a snapshot's tree hash. */
   getSnapshot(params: SnapshotGetParams): Promise<SnapshotRecord>;
@@ -803,6 +812,10 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
       if (kinds && kinds.length > 0) request.kinds = kinds;
       return invoke<SearchResult>("search.query", request);
     },
+    // Absent members are pruned: the server reads a missing limit as its
+    // default page and a missing cursor as "the newest".
+    activityEvents: (params = {}) =>
+      invoke<ActivityEventsResult>("activity.events", prune(params satisfies ActivityEventsParams)),
     getSnapshot: (params) => invoke<SnapshotRecord>("snapshots.get", params satisfies SnapshotGetParams),
     // An absent or empty path lists the root: the server reads a missing
     // member as None, and prune keeps "" out of the request instead.
