@@ -930,4 +930,57 @@ describe("issue tracker", () => {
       wrapper.unmount();
     }
   });
+
+  it("shows no error from a close or a comment that is refused after a same-route change", async () => {
+    const shelf: Shelf = {
+      issues: [ISSUE7, { ...ISSUE7, number: 8, title: "Second issue" }],
+      catalog: [],
+      attached: [],
+      comments: [],
+    };
+    const base = responder(shelf);
+    let rejectClose!: () => void;
+    let rejectComment!: () => void;
+    const closeHeld = new Promise<void>((resolve) => {
+      rejectClose = resolve;
+    });
+    const commentHeld = new Promise<void>((resolve) => {
+      rejectComment = resolve;
+    });
+    hub.respond = async (call) => {
+      if (call.method === "issues.close") {
+        await closeHeld;
+        throw statusRefusal(403, "close refused for #7")(call.method);
+      }
+      if (call.method === "issues.comments.create") {
+        await commentHeld;
+        throw statusRefusal(403, "comment refused for #7")(call.method);
+      }
+      return base(call);
+    };
+    const { wrapper, router } = await mountPage(IssueDetailView, "/issues/7");
+    try {
+      await actionButton(wrapper, "Close issue")!.trigger("click");
+      await settle(2);
+      await wrapper.find(".noa-issue-composer textarea").setValue("A refused comment for #7");
+      await button(wrapper, "Comment")!.trigger("click");
+      await settle(2);
+
+      void router.push("/issues/8");
+      await settle(5);
+      expect(wrapper.text()).toContain("#8 Second issue");
+      rejectClose();
+      rejectComment();
+      await settle(5);
+      // Both refusals are about #7: #8 shows neither, and its controls are
+      // free again (the busy flags reset in finally).
+      expect(wrapper.text()).not.toContain("close refused for #7");
+      expect(wrapper.text()).not.toContain("comment refused for #7");
+      expect(wrapper.findAll(".hk-alert-error")).toHaveLength(0);
+      expect(actionButton(wrapper, "Close issue")!.attributes("disabled")).toBeUndefined();
+      expect(hub.count("issues.get")).toBe(2);
+    } finally {
+      wrapper.unmount();
+    }
+  });
 });
