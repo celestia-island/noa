@@ -19,8 +19,8 @@
 // file open inside it -- the COMMITS tab's own two params (the Changes tab
 // reads `file` for the request's whole diff; the page drops the commits tab's
 // selection when the reader leaves it). A click writes the route and the
-// route drives the expansion, so a deep link, back / forward and the click
-// all take the one path.
+// route drives the expansion, so a deep link and the click take the one path
+// (every toggle is a `replace`, so the history gains no entry).
 
 import { computed, defineComponent, reactive, ref, watch, type PropType } from "vue";
 import { useRoute, useRouter } from "vue-router";
@@ -120,16 +120,29 @@ export const MrCommitDiff = defineComponent({
       return read?.status === "ready" ? read.files : [];
     }
 
+    /** Per-commit read sequence: a list read may land only into the key it
+     *  was issued for, and only while it is still the newest attempt for that
+     *  key -- a retry that replaced the entry must not be overwritten by the
+     *  attempt it replaced. Reads for OTHER commits are independent: a slow
+     *  answer for commit A lands in A's slot while commit B is expanded, so
+     *  the body on screen (B's) never shows A's files, and going back to A
+     *  needs no second read. */
+    const readSeq = new Map<string, number>();
+
     async function ensure(sha: string): Promise<void> {
       const kept = reads.get(sha);
       if (kept && kept.status !== "error") return;
       const commit = commitOf(sha);
       if (!commit) return;
+      const mine = (readSeq.get(sha) ?? 0) + 1;
+      readSeq.set(sha, mine);
       reads.set(sha, { status: "loading" });
       try {
         const result = await gateway.diffSnapshots(pairOf(commit));
+        if (readSeq.get(sha) !== mine) return;
         reads.set(sha, { status: "ready", files: result.files });
       } catch (error) {
+        if (readSeq.get(sha) !== mine) return;
         reads.set(sha, { status: "error", error: toGatewayError(error) });
       }
     }

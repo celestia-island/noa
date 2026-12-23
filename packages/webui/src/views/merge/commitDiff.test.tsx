@@ -427,6 +427,49 @@ describe("merge request commit diff", () => {
     }
   });
 
+  it("a late file list for the first commit never lands under the second", async () => {
+    // The first commit's read is HELD while the reader moves on to the
+    // merge commit; when it finally answers, its files must go to its own
+    // key only -- never paint under the commit that is expanded now.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const base = responder();
+    let lists = 0;
+    const custom: Responder = async (call) => {
+      if (call.method === "diff.snapshots") {
+        lists += 1;
+        if (lists === 1) await held;
+      }
+      return base(call);
+    };
+    const { wrapper } = await mountAt("/merge-requests/7?tab=commits", custom);
+    try {
+      await toggle(wrapper, "linear commit").trigger("click");
+      await settle(2);
+      // Still loading (held): the skeleton stands in for the body. Move on to
+      // the merge commit, which answers at once.
+      expect(body(wrapper).find(".noa-diff-skeleton").exists()).toBe(true);
+      await toggle(wrapper, "merge commit").trigger("click");
+      await settle();
+      expect(body(wrapper).text()).toContain("Compared with its first parent.");
+      release();
+      await settle(4);
+      // The late linear answer landed in its own slot: the merge body is
+      // still the one on screen and carries none of the linear files.
+      expect(body(wrapper).text()).not.toContain("README.md");
+      expect(wrapper.findAll(".noa-commit-diff")).toHaveLength(1);
+      // And going back to the linear commit shows its answer without a read.
+      await toggle(wrapper, "linear commit").trigger("click");
+      await settle();
+      expect(hub.count("diff.snapshots")).toBe(2);
+      expect(body(wrapper).text()).toContain("README.md");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it("a failed file-list read is an inline error with a Retry that reads again", async () => {
     let fail = true;
     const base = responder();

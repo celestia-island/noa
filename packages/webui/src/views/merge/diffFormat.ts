@@ -56,7 +56,7 @@ export type PanelState =
 
 /** The sentinel the server reads as the empty tree (`snapshot::EMPTY_SNAPSHOT`,
  *  `SnapshotId::is_empty`): the base side of a root commit's diff. */
-export const EMPTY_SNAPSHOT = "noa_empty";
+const EMPTY_SNAPSHOT = "noa_empty";
 
 /** The base side of one commit's own diff: its FIRST parent -- the one a
  *  merge commit (two parents) is compared with as well -- or the empty

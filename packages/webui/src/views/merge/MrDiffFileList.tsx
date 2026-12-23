@@ -25,6 +25,7 @@ import { useT } from "@/i18n";
 import { DiffPanelBody } from "./DiffPanelBody";
 import { KIND_ORDER, KIND_VARIANT, type ChangesRow, type PanelState } from "./diffFormat";
 import "@/views/browse/browse.scss";
+import "./merge.scss";
 
 /** The panel under a row: a span row carrying the file it belongs to. Its
  *  key differs from the file row's so the keyed diff never collides. */
