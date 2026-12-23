@@ -42,6 +42,7 @@
 //! | `merge_request.created` | `MilestoneStore::create_pr` (`prs.create`) | same transaction |
 //! | `merge_request.merged` | `pr_handlers::merge_pr` | after the write |
 //! | `merge_request.closed` | `pr_handlers::close_pr` | after the write |
+//! | `merge_request.updated` | `PrStore::update_fields` (`prs.update`) | same transaction |
 //! | `review.submitted` | `ReviewStore::set_review` | same transaction |
 //! | `comment.created` | `ReviewStore::add_comment`, `IssueStore::add_comment` | same transaction |
 //! | `issue.created` | `IssueStore::create` | same transaction |
@@ -116,6 +117,7 @@ pub enum EventKind {
     MergeRequestCreated,
     MergeRequestMerged,
     MergeRequestClosed,
+    MergeRequestUpdated,
     ReviewSubmitted,
     CommentCreated,
     IssueCreated,
@@ -138,10 +140,11 @@ impl EventKind {
     /// `activity.events` validates a `kinds` filter against (and names in
     /// its unknown-kind refusal). The order here is the enum's own; the
     /// reference docs may list them in another order.
-    pub const ALL: [EventKind; 18] = [
+    pub const ALL: [EventKind; 19] = [
         EventKind::MergeRequestCreated,
         EventKind::MergeRequestMerged,
         EventKind::MergeRequestClosed,
+        EventKind::MergeRequestUpdated,
         EventKind::ReviewSubmitted,
         EventKind::CommentCreated,
         EventKind::IssueCreated,
@@ -165,6 +168,7 @@ impl EventKind {
             EventKind::MergeRequestCreated => "merge_request.created",
             EventKind::MergeRequestMerged => "merge_request.merged",
             EventKind::MergeRequestClosed => "merge_request.closed",
+            EventKind::MergeRequestUpdated => "merge_request.updated",
             EventKind::ReviewSubmitted => "review.submitted",
             EventKind::CommentCreated => "comment.created",
             EventKind::IssueCreated => "issue.created",
@@ -827,6 +831,7 @@ mod tests {
             EventKind::MergeRequestCreated,
             EventKind::MergeRequestMerged,
             EventKind::MergeRequestClosed,
+            EventKind::MergeRequestUpdated,
             EventKind::ReviewSubmitted,
             EventKind::CommentCreated,
             EventKind::IssueCreated,
@@ -879,6 +884,7 @@ mod tests {
                 "merge_request.created",
                 "merge_request.merged",
                 "merge_request.closed",
+                "merge_request.updated",
                 "review.submitted",
                 "comment.created",
                 "issue.created",

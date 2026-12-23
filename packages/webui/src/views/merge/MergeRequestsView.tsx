@@ -786,6 +786,10 @@ export default defineComponent({
                       }}
                       label={t("mr.new.field.title")}
                       required
+                      // The server stores at most 200 characters and refuses
+                      // more (the rule the edit form enforces too), so the
+                      // field stops at the cap instead of failing on submit.
+                      {...{ maxlength: "200" }}
                       submitOnEnter={() => void submitCreate()}
                     />
                     <HkInput

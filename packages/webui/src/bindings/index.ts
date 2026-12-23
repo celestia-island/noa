@@ -95,6 +95,7 @@ export * from "./pr_assignee_entry";
 export * from "./pr_assignee_bulk_result";
 export * from "./pr_reviewers_entry";
 export * from "./pr_reviewers_bulk_result";
+export * from "./pr_update_params";
 export * from "./issue_record";
 export * from "./issue_comment";
 export * from "./issues_list_params";

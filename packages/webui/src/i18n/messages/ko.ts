@@ -188,6 +188,12 @@ const messages: Record<string, string> = {
   "noa::mr.detail.mergeSquash": "병합(스쿼시)",
   "noa::mr.detail.merging": "병합 중…",
   "noa::mr.detail.close": "병합 요청 닫기",
+  "noa::mr.detail.edit": "병합 요청 편집",
+  "noa::mr.edit.field.title": "제목",
+  "noa::mr.edit.field.body": "설명",
+  "noa::mr.edit.save": "저장",
+  "noa::mr.edit.saving": "저장 중…",
+  "noa::mr.edit.unchanged": "제목 또는 설명을 변경하면 저장할 수 있습니다.",
   "noa::mr.detail.commits.empty": "이 브랜치와 기준 사이에 다른 커밋이 없습니다.",
 
   // ── review: comments, verdicts and the merge gate (slice 3c) ──
@@ -451,6 +457,7 @@ const messages: Record<string, string> = {
   "noa::activity.kind.merge_request.created": "병합 요청 열림",
   "noa::activity.kind.merge_request.closed": "병합 요청 닫힘",
   "noa::activity.kind.merge_request.merged": "병합 요청 병합됨",
+  "noa::activity.kind.merge_request.updated": "병합 요청 편집됨",
   "noa::activity.kind.review.submitted": "검토 제출됨",
   "noa::activity.kind.comment.created": "댓글 작성됨",
   "noa::activity.kind.issue.created": "이슈 열림",

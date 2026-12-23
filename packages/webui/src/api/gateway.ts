@@ -83,6 +83,7 @@ import type {
   PrReviewersBulkResult,
   PrReviewersEntry,
   PrReviewersSetParams,
+  PrUpdateParams,
   RegisterRepoBody,
   RepoCommitsParams,
   RepoCommitsResult,
@@ -167,6 +168,10 @@ export interface NoaGateway {
   createMergeRequest(input: CreateMergeRequestInput): Promise<MergeRequestRecord>;
   mergeMergeRequest(number: number, squash: boolean): Promise<MergeRequestRecord>;
   closeMergeRequest(number: number): Promise<MergeRequestRecord>;
+  /** Change only the given fields of one merge request (`prs.update`): the
+   *  server trims them, keeps an absent field, and refuses a merged request
+   *  (merged history is immutable) and a blank title. */
+  updateMergeRequest(number: number, patch: { title?: string; body?: string }): Promise<MergeRequestRecord>;
   /** The request's comments, oldest first (`prs.comments.list`). */
   listComments(number: number): Promise<PrComment[]>;
   /** Post a comment as the signed-in identity (`prs.comments.create`); the
@@ -689,6 +694,12 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
     mergeMergeRequest: (number, squash) =>
       invoke<MergeRequestRecord>("prs.merge", { number, squash } satisfies MergePrParams),
     closeMergeRequest: (number) => invoke<MergeRequestRecord>("prs.close", { number } satisfies PrNumberParams),
+    updateMergeRequest: (number, patch) => {
+      const request: PrUpdateParams = { number };
+      if (patch.title !== undefined) request.title = patch.title;
+      if (patch.body !== undefined) request.body = patch.body;
+      return invoke<MergeRequestRecord>("prs.update", request);
+    },
     listComments: async (number) =>
       envelope<PrComment>(
         await invoke<unknown>("prs.comments.list", { number } satisfies PrNumberParams),
