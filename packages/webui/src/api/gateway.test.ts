@@ -74,6 +74,9 @@ describe("rpc gateway adapter", () => {
     await rpc.listUsers();
     await rpc.createUser({ name: "dana", role: "reader" });
     await rpc.deleteUser("dana");
+    await rpc.exportBackup();
+    await rpc.exportBackup("/srv/noa-backup");
+    await rpc.exportBackup("   ");
     await rpc.listRuns("demo");
     await rpc.listMirrorJobs();
     await rpc.upsertMirrorJob(MIRROR_JOB);
@@ -153,6 +156,11 @@ describe("rpc gateway adapter", () => {
       // the role, so the gateway never prunes it.
       { method: "users.create", params: { name: "dana", role: "reader" } },
       { method: "users.delete", params: { name: "dana" } },
+      // Absent and blank out mean the server's noa-backup default: the
+      // member is pruned; a real path rides trimmed.
+      { method: "admin.export", params: {} },
+      { method: "admin.export", params: { out: "/srv/noa-backup" } },
+      { method: "admin.export", params: {} },
       { method: "runs.list", params: { repo: "demo" } },
       { method: "mirror.jobs.list", params: {} },
       // The whole job record rides the upsert; delete names the job.
@@ -300,6 +308,26 @@ describe("rpc gateway adapter", () => {
     const rpc = createRpcGateway("http://noa.test");
     await expect(rpc.deleteProject("demo")).resolves.toEqual({ deleted: true });
     expect(hub.calls("repos.delete").map((call) => call.params)).toEqual([{ name: "demo" }]);
+  });
+
+  it("passes the backup export answer through verbatim: manifest files and the resolved out", async () => {
+    const exported = {
+      schema: "noa.backup/1",
+      version: "0.1.2",
+      out: "/srv/noa-backup",
+      files: [
+        { name: "noa.redb", sha256: "a".repeat(64), bytes: 4096 },
+        { name: "pilot.bundle", sha256: "0123456789abcdef".repeat(4), bytes: 1024 },
+      ],
+    };
+    hub.respond = canned({ "admin.export": exported });
+    const rpc = createRpcGateway("http://noa.test");
+    await expect(rpc.exportBackup("/srv/noa-backup")).resolves.toEqual(exported);
+    await expect(rpc.exportBackup()).resolves.toEqual(exported);
+    expect(hub.calls("admin.export").map((call) => call.params)).toEqual([
+      { out: "/srv/noa-backup" },
+      {},
+    ]);
   });
 
   it("unwraps the review envelopes and passes a verdict and a summary through verbatim", async () => {

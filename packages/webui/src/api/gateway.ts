@@ -21,6 +21,8 @@ import {
 import type {
   ActivityEventsParams,
   ActivityEventsResult,
+  AdminExportParams,
+  AdminExportResult,
   BlobGetParams,
   BlobGetResult,
   CreatePrBody,
@@ -325,6 +327,13 @@ export interface NoaGateway {
    *  every record that named the user in the same transaction and the
    *  answer carries the four counts. An unknown name is the typed 404. */
   deleteUser(name: string): Promise<UserDeleteResult>;
+  /** Export the server's live state (`admin.export`, admin only) into a
+   *  directory on the SERVER: the consistent database copy, one git bundle
+   *  per mirror scratch, and `manifest.json`. Absent or blank `out` uses
+   *  the server's `noa-backup` default (the REST route's own default). The
+   *  answer is the manifest plus the resolved `out` the REST body does not
+   *  carry; a failure carries the server's own export message. */
+  exportBackup(out?: string): Promise<AdminExportResult>;
   listRuns(repo: string): Promise<RunRecord[]>;
   /** A repo's branches and tags, derived from the shared ref namespace
    *  (`repos.refs.list`): branches default-first then alphabetical, tags
@@ -879,6 +888,16 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
     createUser: (input) =>
       invoke<UserCreateResult>("users.create", { name: input.name, role: input.role } satisfies UserCreateParams),
     deleteUser: (name) => invoke<UserDeleteResult>("users.delete", { name } satisfies UserDeleteParams),
+    // An absent or blank out lands in the server's default `noa-backup`:
+    // the member is pruned rather than sent blank, and a value rides
+    // trimmed (the server trims too).
+    exportBackup: (out) => {
+      const trimmed = out?.trim() ?? "";
+      return invoke<AdminExportResult>(
+        "admin.export",
+        trimmed ? ({ out: trimmed } satisfies AdminExportParams) : {},
+      );
+    },
     listRuns: (repo) => invoke<RunRecord[]>("runs.list", { repo } satisfies RunsListParams),
     listRepoRefs: (params) =>
       invoke<RepoRefsResult>("repos.refs.list", { repo: params.repo } satisfies RepoRefsParams),
