@@ -134,6 +134,36 @@
   gap: var(--space-8, 0.5rem);
 }
 
+// ── commits: one commit expanded into its own diff (slice 5c) ──────
+// The commits table keeps the span-row panel contract above: the expanded
+// commit's body (its file list, the inline diff) rides one cell under its
+// row. Only the anatomy this table introduces lives here.
+
+// The message cell: the message truncated to the column, the merge marker
+// after it (never clipped away by a long message).
+.noa-commit-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+  max-width: 100%;
+
+  > .noa-truncate {
+    min-width: 0;
+  }
+}
+
+// The merge marker: the badge inside the span that carries its tooltip
+// (the badge component takes no title of its own).
+.noa-commit-merge {
+  display: inline-flex;
+  flex: none;
+}
+
+// The expanded commit's body: breathing room inside the span cell.
+.noa-commit-diff {
+  padding: var(--space-8, 0.5rem) var(--space-12, 0.75rem) var(--space-12, 0.75rem);
+}
+
 // ── labels (slice 4a) ───────────────────────────────────────────────
 // The Overview labels line and the editor modal's checkbox list, colour
 // swatches and inline create form. Tokens only: a label colour is painted
