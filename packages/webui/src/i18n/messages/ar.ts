@@ -616,6 +616,14 @@ const messages: Record<string, string> = {
   "noa::issues.composer.placeholder": "اكتب تعليقًا…",
   "noa::issues.composer.submit": "تعليق",
   "noa::issues.composer.posting": "جارٍ النشر…",
+
+  // The detail page's inline title / description edit (slice 7c).
+  "noa::issues.detail.edit": "تحرير المشكلة",
+  "noa::issues.edit.field.title": "العنوان",
+  "noa::issues.edit.field.body": "الوصف",
+  "noa::issues.edit.save": "حفظ",
+  "noa::issues.edit.saving": "جارٍ الحفظ…",
+  "noa::issues.edit.unchanged": "غيّر العنوان أو الوصف لتتمكن من الحفظ.",
 };
 
 export default messages;

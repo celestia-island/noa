@@ -616,6 +616,14 @@ const messages: Record<string, string> = {
   "noa::issues.composer.placeholder": "댓글을 입력하세요…",
   "noa::issues.composer.submit": "댓글",
   "noa::issues.composer.posting": "게시 중…",
+
+  // The detail page's inline title / description edit (slice 7c).
+  "noa::issues.detail.edit": "이슈 편집",
+  "noa::issues.edit.field.title": "제목",
+  "noa::issues.edit.field.body": "설명",
+  "noa::issues.edit.save": "저장",
+  "noa::issues.edit.saving": "저장 중…",
+  "noa::issues.edit.unchanged": "제목 또는 설명을 변경하면 저장할 수 있습니다.",
 };
 
 export default messages;

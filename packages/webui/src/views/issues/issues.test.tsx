@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { defineComponent, h, nextTick } from "vue";
 import { createMemoryHistory, createRouter, type Router } from "vue-router";
 
-import { provideActionBar } from "@celestia-island/hikari";
+import { formatDateTime, provideActionBar } from "@celestia-island/hikari";
 
 import { setRpcClientFactory } from "@/api/gateway";
 import type { IssueComment, IssueRecord, LabelRecord } from "@/bindings";
@@ -27,6 +27,12 @@ import IssuesView from "./IssuesView";
 //   * the detail page renders the header, body, labels and comments, posts a
 //     comment and appends the ANSWER (no re-read), flips the state pill from
 //     the Close/Reopen answer, saves labels through issues.labels.set,
+//   * the header's Edit issue opens ONE inline form over the title and
+//     description: issues.update carries only the fields whose trimmed draft
+//     differs from the record, the ANSWER replaces it (header title and
+//     updated stamp, no re-read), an unchanged draft disables Save, a
+//     refused save keeps the form with the server's message, and leaving
+//     the issue drops the draft,
 //   * a reader sees none of the write affordances (create / Close / Edit /
 //     composer), while the read side stays rendered.
 
@@ -73,6 +79,12 @@ const ISSUE7: IssueRecord = {
   created_us: 1_700_000_000_000_000,
   updated_us: 1_700_000_100_000_000,
 };
+
+/** What the fake's issues.update adds to updated_us on a REAL change (1 day). */
+const EDIT_BUMP_US = 86_400_000_000;
+
+/** The English hint on a Save button whose draft equals the record. */
+const UNCHANGED_HINT = "Change the title or the description to save.";
 
 interface Shelf {
   issues: IssueRecord[];
@@ -124,6 +136,35 @@ function responder(shelf: Shelf): Responder {
         };
         shelf.comments = [...shelf.comments, comment];
         return comment;
+      }
+      case "issues.update": {
+        const params = call.params as { number: number; title?: string; body?: string };
+        const issue = shelf.issues.find((record) => record.number === params.number);
+        if (!issue) throw internalRefusal("issues.update");
+        // The store's canonicalizers: trim, refuse a blank title.
+        const title = params.title === undefined ? undefined : params.title.trim();
+        if (title !== undefined && title.length === 0) {
+          throw statusRefusal(400, "issue title must not be empty")(call.method);
+        }
+        const body = params.body === undefined ? undefined : params.body.trim();
+        // A field equal to the stored one is no change: the same record, no
+        // bump. The answer is a FRESH record and the shelf entry is REPLACED,
+        // never mutated in place, so a page that failed to adopt the answer
+        // would still show the old title.
+        const changed =
+          (title !== undefined && title !== issue.title) ||
+          (body !== undefined && body !== issue.body);
+        if (!changed) return { ...issue };
+        const updated: IssueRecord = {
+          ...issue,
+          updated_us: issue.updated_us + EDIT_BUMP_US,
+        };
+        if (title !== undefined) updated.title = title;
+        if (body !== undefined) updated.body = body;
+        shelf.issues = shelf.issues.map((record) =>
+          record.number === params.number ? updated : record,
+        );
+        return { ...updated };
       }
       case "issues.close":
       case "issues.reopen": {
@@ -418,6 +459,241 @@ describe("issue tracker", () => {
     }
   });
 
+  it("edits the title in place, sending only the changed field and adopting the answer", async () => {
+    const shelf: Shelf = {
+      issues: [ISSUE7],
+      catalog: [BUG],
+      attached: [BUG],
+      comments: [COMMENT],
+    };
+    hub.respond = responder(shelf);
+    const { wrapper } = await mountPage(IssueDetailView, "/issues/7");
+    try {
+      const before = hub.calls().length;
+      // The header cluster carries Edit issue beside Close issue. Opening the
+      // form makes NO RPC call: it is seeded from the record the page holds.
+      expect(actionButton(wrapper, "Close issue")).toBeDefined();
+      const edit = actionButton(wrapper, "Edit issue");
+      expect(edit).toBeDefined();
+      await edit!.trigger("click");
+      await settle(2);
+      expect(hub.calls().length).toBe(before);
+      expect((wrapper.find(".noa-issue-edit input").element as HTMLInputElement).value).toBe(
+        "Add feature",
+      );
+      expect(
+        (wrapper.find(".noa-issue-edit textarea").element as HTMLTextAreaElement).value,
+      ).toBe("Ship the feature");
+      expect(wrapper.find(".noa-issue-edit input").attributes("maxlength")).toBe("200");
+      // The labels line and the composer stay mounted while the form is open,
+      // and the header entry has nothing left to open.
+      expect(labelsBadges(wrapper)).toEqual(["bug"]);
+      expect(wrapper.find(".noa-issue-composer textarea").exists()).toBe(true);
+      expect(actionButton(wrapper, "Edit issue")!.attributes("disabled")).toBeDefined();
+
+      // A draft that differs only around the edges is not a change.
+      await wrapper.find(".noa-issue-edit input").setValue("  Add feature  ");
+      await settle(2);
+      const save = button(wrapper, "Save");
+      expect(save!.attributes("disabled")).toBeDefined();
+      expect(save!.attributes("title")).toBe(UNCHANGED_HINT);
+
+      await wrapper.find(".noa-issue-edit input").setValue("Add the feature");
+      await settle(2);
+      expect(button(wrapper, "Save")!.attributes("disabled")).toBeUndefined();
+      expect(button(wrapper, "Save")!.attributes("title")).toBeUndefined();
+      await button(wrapper, "Save")!.trigger("click");
+      await settle(4);
+      // ONLY the changed field rides the request.
+      expect(hub.calls("issues.update").map((call) => call.params)).toEqual([
+        { number: 7, title: "Add the feature" },
+      ]);
+      // The answer replaced the record: the header follows, the form closed,
+      // the body stays, the server's updated_us is what the metadata shows,
+      // and there was no second read.
+      expect(wrapper.text()).toContain("#7 Add the feature");
+      expect(wrapper.text()).not.toContain("#7 Add feature");
+      expect(wrapper.find(".noa-issue-edit").exists()).toBe(false);
+      expect(wrapper.find(".noa-prose").text()).toBe("Ship the feature");
+      expect(wrapper.find(".noa-facts").text()).toContain(
+        formatDateTime((ISSUE7.updated_us + EDIT_BUMP_US) / 1000),
+      );
+      expect(hub.count("issues.get")).toBe(1);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("edits the description alone, both fields together, and clears a description", async () => {
+    const shelf: Shelf = { issues: [ISSUE7], catalog: [], attached: [], comments: [] };
+    hub.respond = responder(shelf);
+    const { wrapper } = await mountPage(IssueDetailView, "/issues/7");
+    try {
+      // The body alone.
+      await actionButton(wrapper, "Edit issue")!.trigger("click");
+      await settle(2);
+      await wrapper.find(".noa-issue-edit textarea").setValue("Ship it with tests");
+      await settle(2);
+      await button(wrapper, "Save")!.trigger("click");
+      await settle(4);
+      expect(hub.calls("issues.update").map((call) => call.params)).toEqual([
+        { number: 7, body: "Ship it with tests" },
+      ]);
+      expect(wrapper.find(".noa-prose").text()).toBe("Ship it with tests");
+      expect(wrapper.text()).toContain("#7 Add feature");
+
+      // Both fields.
+      await actionButton(wrapper, "Edit issue")!.trigger("click");
+      await settle(2);
+      await wrapper.find(".noa-issue-edit input").setValue("Add the feature");
+      await wrapper.find(".noa-issue-edit textarea").setValue("Ship it with tests and docs");
+      await settle(2);
+      await button(wrapper, "Save")!.trigger("click");
+      await settle(4);
+      expect(hub.calls("issues.update").map((call) => call.params)).toEqual([
+        { number: 7, body: "Ship it with tests" },
+        { number: 7, title: "Add the feature", body: "Ship it with tests and docs" },
+      ]);
+      expect(wrapper.text()).toContain("#7 Add the feature");
+      expect(wrapper.find(".noa-prose").text()).toBe("Ship it with tests and docs");
+
+      // Clearing an existing description IS a change: an explicit empty body.
+      await actionButton(wrapper, "Edit issue")!.trigger("click");
+      await settle(2);
+      await wrapper.find(".noa-issue-edit textarea").setValue("");
+      await settle(2);
+      expect(button(wrapper, "Save")!.attributes("disabled")).toBeUndefined();
+      await button(wrapper, "Save")!.trigger("click");
+      await settle(4);
+      expect(hub.calls("issues.update").at(-1)!.params).toEqual({ number: 7, body: "" });
+      expect(wrapper.find(".noa-prose").exists()).toBe(false);
+      expect(wrapper.text()).toContain("No description was provided.");
+      expect(hub.count("issues.get")).toBe(1);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("edits an issue without a description without ever sending its empty body", async () => {
+    const shelf: Shelf = { issues: [CLOSED_ISSUE], catalog: [], attached: [], comments: [] };
+    hub.respond = responder(shelf);
+    const { wrapper } = await mountPage(IssueDetailView, "/issues/2");
+    try {
+      expect(wrapper.text()).toContain("No description was provided.");
+      await actionButton(wrapper, "Edit issue")!.trigger("click");
+      await settle(2);
+      // The form starts from an empty textarea with nothing to save.
+      const textarea = wrapper.find(".noa-issue-edit textarea");
+      expect((textarea.element as HTMLTextAreaElement).value).toBe("");
+      expect(button(wrapper, "Save")!.attributes("disabled")).toBeDefined();
+      // Typed, then cleared: "" against the stored "" is no change either.
+      await textarea.setValue("a draft");
+      await settle(2);
+      expect(button(wrapper, "Save")!.attributes("disabled")).toBeUndefined();
+      await textarea.setValue("");
+      await settle(2);
+      expect(button(wrapper, "Save")!.attributes("disabled")).toBeDefined();
+      // A title change rides alone; the empty body is left out.
+      await wrapper.find(".noa-issue-edit input").setValue("Second task, revised");
+      await settle(2);
+      await button(wrapper, "Save")!.trigger("click");
+      await settle(4);
+      expect(hub.calls("issues.update").map((call) => call.params)).toEqual([
+        { number: 2, title: "Second task, revised" },
+      ]);
+      expect(wrapper.text()).toContain("#2 Second task, revised");
+      expect(wrapper.text()).toContain("No description was provided.");
+      expect(hub.count("issues.get")).toBe(1);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("keeps Save disabled while nothing changed and closes on Cancel without a call", async () => {
+    const shelf: Shelf = { issues: [ISSUE7], catalog: [], attached: [], comments: [] };
+    hub.respond = responder(shelf);
+    const { wrapper } = await mountPage(IssueDetailView, "/issues/7");
+    try {
+      await actionButton(wrapper, "Edit issue")!.trigger("click");
+      await settle(2);
+      expect(button(wrapper, "Save")!.attributes("disabled")).toBeDefined();
+      expect(button(wrapper, "Save")!.attributes("title")).toBe(UNCHANGED_HINT);
+      // Edited, then restored: unchanged again.
+      await wrapper.find(".noa-issue-edit input").setValue("Add feature!");
+      await settle(2);
+      expect(button(wrapper, "Save")!.attributes("disabled")).toBeUndefined();
+      await wrapper.find(".noa-issue-edit input").setValue("Add feature");
+      await settle(2);
+      expect(button(wrapper, "Save")!.attributes("disabled")).toBeDefined();
+      // A description that differs only around the edges is no change either.
+      await wrapper.find(".noa-issue-edit textarea").setValue("  Ship the feature  ");
+      await settle(2);
+      expect(button(wrapper, "Save")!.attributes("disabled")).toBeDefined();
+
+      // Cancel drops the draft and paints the record; nothing was sent.
+      await wrapper.find(".noa-issue-edit textarea").setValue("a draft that must not survive");
+      await settle(2);
+      await button(wrapper, "Cancel")!.trigger("click");
+      await settle(2);
+      expect(wrapper.find(".noa-issue-edit").exists()).toBe(false);
+      expect(wrapper.find(".noa-prose").text()).toBe("Ship the feature");
+      expect(hub.count("issues.update")).toBe(0);
+      // Reopening starts from the record, not from the dropped draft.
+      await actionButton(wrapper, "Edit issue")!.trigger("click");
+      await settle(2);
+      expect(
+        (wrapper.find(".noa-issue-edit textarea").element as HTMLTextAreaElement).value,
+      ).toBe("Ship the feature");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("keeps the form and the draft open with the server's message when a save is refused", async () => {
+    const shelf: Shelf = { issues: [ISSUE7], catalog: [], attached: [], comments: [] };
+    hub.respond = responder(shelf);
+    const { wrapper } = await mountPage(IssueDetailView, "/issues/7");
+    try {
+      await actionButton(wrapper, "Edit issue")!.trigger("click");
+      await settle(2);
+      await wrapper.find(".noa-issue-edit input").setValue("   ");
+      await settle(2);
+      // A blank title IS a change, so Save is enabled: the server is the gate
+      // and its own message is the copy.
+      await button(wrapper, "Save")!.trigger("click");
+      await settle(4);
+      expect(hub.calls("issues.update").map((call) => call.params)).toEqual([
+        { number: 7, title: "" },
+      ]);
+      expect(wrapper.find(".noa-issue-edit").exists()).toBe(true);
+      expect(wrapper.find(".noa-issue-edit .hk-alert").text()).toContain(
+        "issue title must not be empty",
+      );
+      expect(
+        (wrapper.find(".noa-issue-edit input").element as HTMLInputElement).value,
+      ).toBe("   ");
+      expect(wrapper.text()).toContain("#7 Add feature");
+
+      // The message speaks for the last attempt and stays until the next one
+      // (the milestone editor's rule); the corrected retry goes through and
+      // closes the form.
+      await wrapper.find(".noa-issue-edit input").setValue("Add the feature");
+      await settle(2);
+      expect(wrapper.find(".noa-issue-edit .hk-alert").exists()).toBe(true);
+      await button(wrapper, "Save")!.trigger("click");
+      await settle(4);
+      expect(hub.calls("issues.update").map((call) => call.params)).toEqual([
+        { number: 7, title: "" },
+        { number: 7, title: "Add the feature" },
+      ]);
+      expect(wrapper.find(".noa-issue-edit").exists()).toBe(false);
+      expect(wrapper.text()).toContain("#7 Add the feature");
+      expect(hub.count("issues.get")).toBe(1);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it("hides the write affordances for a reader on the list and the detail", async () => {
     const shelf: Shelf = {
       issues: [OPEN_ISSUE, ISSUE7],
@@ -442,7 +718,9 @@ describe("issue tracker", () => {
       expect(detail.wrapper.text()).toContain("Discussion is read-only for your role.");
       expect(actionButton(detail.wrapper, "Close issue")).toBeUndefined();
       expect(actionButton(detail.wrapper, "Reopen issue")).toBeUndefined();
+      expect(actionButton(detail.wrapper, "Edit issue")).toBeUndefined();
       expect(detail.wrapper.find(".noa-issue-composer").exists()).toBe(false);
+      expect(detail.wrapper.find(".noa-issue-edit").exists()).toBe(false);
       expect(button(detail.wrapper, "Edit")).toBeUndefined();
       expect(button(detail.wrapper, "Comment")).toBeUndefined();
     } finally {
@@ -466,10 +744,12 @@ describe("issue tracker", () => {
       );
       expect(wrapper.find(".noa-issue-composer").exists()).toBe(false);
       expect(actionButton(wrapper, "Close issue")).toBeUndefined();
+      expect(actionButton(wrapper, "Edit issue")).toBeUndefined();
     } finally {
       wrapper.unmount();
     }
   });
+
   it("drops the previous issue while a same-route number change is in flight", async () => {
     const shelf: Shelf = {
       issues: [ISSUE7, { ...ISSUE7, number: 8, title: "Second issue" }],
@@ -498,6 +778,97 @@ describe("issue tracker", () => {
       release();
       await settle(5);
       expect(wrapper.text()).toContain("#8 Second issue");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("drops an unsaved edit draft on a same-route number change", async () => {
+    const shelf: Shelf = {
+      issues: [
+        ISSUE7,
+        { ...ISSUE7, number: 8, title: "Second issue", body: "Other body" },
+      ],
+      catalog: [],
+      attached: [],
+      comments: [],
+    };
+    hub.respond = responder(shelf);
+    const { wrapper, router } = await mountPage(IssueDetailView, "/issues/7");
+    try {
+      await actionButton(wrapper, "Edit issue")!.trigger("click");
+      await settle(2);
+      await wrapper.find(".noa-issue-edit input").setValue("A draft for #7");
+      await settle(2);
+      expect(button(wrapper, "Save")!.attributes("disabled")).toBeUndefined();
+
+      void router.push("/issues/8");
+      await settle(5);
+      // The form, the draft and its enabled Save are gone with the old
+      // issue; nothing was sent on the way out.
+      expect(wrapper.find(".noa-issue-edit").exists()).toBe(false);
+      expect(wrapper.text()).toContain("#8 Second issue");
+      expect(hub.count("issues.update")).toBe(0);
+
+      // The next issue's form opens from ITS record, not from the draft.
+      const edit = actionButton(wrapper, "Edit issue");
+      expect(edit!.attributes("disabled")).toBeUndefined();
+      await edit!.trigger("click");
+      await settle(2);
+      expect((wrapper.find(".noa-issue-edit input").element as HTMLInputElement).value).toBe(
+        "Second issue",
+      );
+      expect(
+        (wrapper.find(".noa-issue-edit textarea").element as HTMLTextAreaElement).value,
+      ).toBe("Other body");
+      expect(button(wrapper, "Save")!.attributes("disabled")).toBeDefined();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("does not adopt a save that answers after the page moved to another issue", async () => {
+    const shelf: Shelf = {
+      issues: [
+        ISSUE7,
+        { ...ISSUE7, number: 8, title: "Second issue", body: "Other body" },
+      ],
+      catalog: [],
+      attached: [],
+      comments: [],
+    };
+    const base = responder(shelf);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    hub.respond = async (call) => {
+      if (call.method === "issues.update") await held;
+      return base(call);
+    };
+    const { wrapper, router } = await mountPage(IssueDetailView, "/issues/7");
+    try {
+      await actionButton(wrapper, "Edit issue")!.trigger("click");
+      await settle(2);
+      await wrapper.find(".noa-issue-edit input").setValue("A late title for #7");
+      await settle(2);
+      await button(wrapper, "Save")!.trigger("click");
+      await settle(2);
+      expect(hub.count("issues.update")).toBe(1);
+
+      // The page moves on while the save is still in flight.
+      void router.push("/issues/8");
+      await settle(5);
+      expect(wrapper.text()).toContain("#8 Second issue");
+      release();
+      await settle(5);
+      // The late answer describes #7: it must not replace #8's record, and
+      // the header's Edit issue is usable again once it lands.
+      expect(wrapper.text()).toContain("#8 Second issue");
+      expect(wrapper.text()).not.toContain("A late title for #7");
+      expect(wrapper.find(".noa-issue-edit").exists()).toBe(false);
+      expect(actionButton(wrapper, "Edit issue")!.attributes("disabled")).toBeUndefined();
+      expect(hub.count("issues.get")).toBe(2);
     } finally {
       wrapper.unmount();
     }
