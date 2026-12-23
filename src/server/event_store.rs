@@ -19,7 +19,9 @@
 //! Every HOOKED write appends exactly one event ([`EventKind`] is the closed
 //! list). NOT hooked yet (deliberately, recorded as residuals): the
 //! label/milestone setters on a request or issue (`prs.labels.set`,
-//! `issues.labels.set`, `prs.milestone.set`) and `repos.register`. The actor is the identity name the
+//! `issues.labels.set`, `prs.milestone.set`), `repos.register` and the
+//! mirror job management writes (`mirror.jobs.upsert` / `mirror.jobs.delete`
+//! / `mirror.run`, REST twins included). The actor is the identity name the
 //! handler already has (the connection identity on the RPC lane, the
 //! middleware's identity on REST); [`SYSTEM_ACTOR`] stands in when a write
 //! carries none.

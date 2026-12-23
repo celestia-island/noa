@@ -56,6 +56,12 @@ import type {
   MilestoneRecord,
   MilestoneUpdateParams,
   MilestonesListResult,
+  MirrorJob,
+  MirrorJobDeleteParams,
+  MirrorJobDeleteResult,
+  MirrorJobUpsertParams,
+  MirrorRunParams,
+  MirrorRunResult,
   PrLabelEntry,
   PrMilestoneBulkParams,
   PrMilestoneBulkResult,
@@ -131,24 +137,11 @@ export interface RegisterProjectInput {
   default_branch?: string;
 }
 
-/** Mirrors `server::mirror_store::MirrorJob` field for field. */
-export interface MirrorJobRecord {
-  name: string;
-  remote_url: string;
-  github_slug: string;
-  branches: string[];
-  tags: boolean;
-  pr_heads: boolean;
-  backflow: boolean;
-  canary_push: boolean;
-  enabled: boolean;
-  last_run_us?: number | null;
-  /** `ok` | `error`. */
-  last_status?: string | null;
-  last_detail?: string | null;
-  /** `git` | `api` — the transport lane that served the last wave. */
-  last_lane?: string | null;
-}
+/** The mirror job record (`server::mirror_store::MirrorJob`, ts-rs binding):
+ *  the upsert carries it whole and the server answers the saved record. The
+ *  `last_*` bookkeeping members are optional on the wire -- omitting them on
+ *  an update keeps what the stored row holds. */
+export type MirrorJobRecord = MirrorJob;
 
 export interface NoaGateway {
   /** Cheap authenticated call used as the connection probe. */
@@ -331,6 +324,20 @@ export interface NoaGateway {
    *  the request so the server picks it. */
   listRepoCommits(params: RepoCommitsParams): Promise<RepoCommitsResult>;
   listMirrorJobs(): Promise<MirrorJobRecord[]>;
+  /** Create or update one mirror job (`mirror.jobs.upsert`, write); the
+   *  whole job record rides the call and the server validates it exactly as
+   *  it validates the REST body (a bad name / remote_url / github_slug /
+   *  branch list is INVALID_PARAMS naming it). Resolves with the saved job. */
+  upsertMirrorJob(job: MirrorJobRecord): Promise<MirrorJobRecord>;
+  /** Delete one mirror job (`mirror.jobs.delete`, admin only). `repo_kept`
+   *  says the repository catalog row was kept because open merge requests
+   *  still reference the name; an unknown name is the typed 404. */
+  deleteMirrorJob(name: string): Promise<MirrorJobDeleteResult>;
+  /** Trigger a mirror run (`mirror.run`, write): one job by name, or every
+   *  enabled job when the name is absent. The answer is only `{ started }`
+   *  -- the run is asynchronous, and an unknown job name still starts (the
+   *  engine logs `unknown job` and returns, recording nothing). */
+  runMirrorJob(job?: string): Promise<MirrorRunResult>;
   getGithubConfig(): Promise<{ configured: boolean }>;
   listGithubInstallations(): Promise<unknown[]>;
 }
@@ -864,6 +871,16 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
       return invoke<RepoCommitsResult>("repos.commits", request);
     },
     listMirrorJobs: () => invoke<MirrorJobRecord[]>("mirror.jobs.list", {}),
+    upsertMirrorJob: (job) =>
+      invoke<MirrorJobRecord>("mirror.jobs.upsert", { job } satisfies MirrorJobUpsertParams),
+    deleteMirrorJob: (name) =>
+      invoke<MirrorJobDeleteResult>("mirror.jobs.delete", {
+        name,
+      } satisfies MirrorJobDeleteParams),
+    // An absent (or empty) job name is pruned: the member's absence is the
+    // "run every enabled job" signal the server reads as None.
+    runMirrorJob: (job) =>
+      invoke<MirrorRunResult>("mirror.run", prune({ job } satisfies MirrorRunParams)),
     getGithubConfig: () => invoke<{ configured: boolean }>("github.config", {}),
     listGithubInstallations: async () => {
       // GitHub's own installation payload; the REST adapter tolerated a
