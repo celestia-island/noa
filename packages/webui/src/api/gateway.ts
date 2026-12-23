@@ -275,8 +275,11 @@ export interface NoaGateway {
    *  first: the console's Activity feed in ONE call, instead of a fan-out
    *  over the list endpoints merged in the browser. `before` is the cursor
    *  the previous page's `next` named (only older events come back); an
-   *  absent `limit` is the server's default page. `next` is the cursor
-   *  the older page starts at, `null` once nothing older is stored. */
+   *  absent `limit` is the server's default page. `kinds` narrows the page
+   *  to exact event-kind spellings and `actor` to one exact identity name
+   *  (both filter before paging; absent / empty = every row). `next` is
+   *  the cursor the older page starts at, `null` once nothing older
+   *  matches. */
   activityEvents(params?: ActivityEventsParams): Promise<ActivityEventsResult>;
   /** One snapshot record by id (`snapshots.get`) -- the typed lookup the
    *  browse tree needs to resolve a snapshot's tree hash. */
@@ -501,13 +504,15 @@ function envelope<T>(body: unknown, key: string): T[] {
   return Array.isArray(rows) ? (rows as T[]) : [];
 }
 
-/** Named params without their absent members: `undefined` / `null` / `""` all
- *  meant "no filter" on the REST twin's query string, and the server's
- *  `Option<String>` fields read a missing member as None the same way. */
+/** Named params without their absent members: `undefined` / `null` / `""`
+ *  and an empty array all mean "no filter" -- the REST twin's empty query
+ *  string, and the server's `Option<String>` fields read a missing member
+ *  as None the same way. */
 function prune(params: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(params)) {
     if (value === undefined || value === null || value === "") continue;
+    if (Array.isArray(value) && value.length === 0) continue;
     out[key] = value;
   }
   return out;
@@ -813,7 +818,8 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
       return invoke<SearchResult>("search.query", request);
     },
     // Absent members are pruned: the server reads a missing limit as its
-    // default page and a missing cursor as "the newest".
+    // default page, a missing cursor as "the newest", and an absent (or
+    // empty, pruned) kinds / actor as "no filter".
     activityEvents: (params = {}) =>
       invoke<ActivityEventsResult>("activity.events", prune(params satisfies ActivityEventsParams)),
     getSnapshot: (params) => invoke<SnapshotRecord>("snapshots.get", params satisfies SnapshotGetParams),
