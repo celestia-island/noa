@@ -136,7 +136,7 @@ const messages: Record<string, string> = {
   "noa::projects.new.creating": "등록 중…",
   "noa::projects.delete": "삭제",
   "noa::projects.delete.title": "프로젝트 삭제",
-  "noa::projects.delete.confirm": "프로젝트 “{name}”을(를) 삭제할까요? 카탈로그 행과 참조가 제거되며 되돌릴 수 없습니다. 같은 이름의 미러 작업이 남아 있거나 열린 병합 요청이 있으면 서버가 삭제를 거부합니다 — 먼저 해당 미러 작업을 삭제하거나 그 요청들을 닫거나 병합하세요.",
+  "noa::projects.delete.confirm": "프로젝트 “{name}”을(를) 삭제할까요? 카탈로그 행과 이름 아래의 참조가 제거됩니다(예약된 mirror 저장소는 참조를 유지합니다). 되돌릴 수 없습니다. 같은 이름의 미러 작업이 남아 있거나 열린 병합 요청이 있으면 서버가 삭제를 거부합니다 — 먼저 해당 미러 작업을 삭제하거나 그 요청들을 닫거나 병합하세요.",
   "noa::projects.delete.deleting": "삭제 중…",
   "noa::projects.delete.done": "“{name}”을(를) 삭제했습니다.",
 

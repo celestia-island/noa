@@ -741,7 +741,9 @@ impl RepoDeleteError {
 
 /// Delete one repository from the catalogue with the guard chain both
 /// transports share. `Ok(())` = the catalog row and its `<name>/` refs were
-/// removed in one transaction; `Err(RepoDeleteError)` names the refusal.
+/// removed in one transaction (the reserved `mirror` row keeps its `mirror/`
+/// refs: the row goes, the replica namespace stays); `Err(RepoDeleteError)`
+/// names the refusal.
 /// One implementation for `DELETE /api/v1/repos/{name}` and `repos.delete`.
 pub async fn delete_repo_guarded(state: &AppState, name: &str) -> Result<(), RepoDeleteError> {
     // Existence first: a ghost name answers 404 regardless of jobs (a job

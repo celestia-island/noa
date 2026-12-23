@@ -136,7 +136,7 @@ const messages: Record<string, string> = {
   "noa::projects.new.creating": "Enregistrement…",
   "noa::projects.delete": "Supprimer",
   "noa::projects.delete.title": "Supprimer le projet",
-  "noa::projects.delete.confirm": "Supprimer le projet « {name} » ? Sa ligne de catalogue et ses références sont supprimées, et cette action est irréversible. Le serveur refuse tant qu'une tâche de miroir existe encore pour ce nom ou tant qu'il reste des demandes de fusion ouvertes — supprimez d'abord cette tâche de miroir ou fermez / fusionnez ces demandes.",
+  "noa::projects.delete.confirm": "Supprimer le projet « {name} » ? Sa ligne de catalogue et les références sous son nom sont supprimées (le dépôt miroir réservé conserve ses références), et cette action est irréversible. Le serveur refuse tant qu'une tâche de miroir existe encore pour ce nom ou tant qu'il reste des demandes de fusion ouvertes — supprimez d'abord cette tâche de miroir ou fermez / fusionnez ces demandes.",
   "noa::projects.delete.deleting": "Suppression…",
   "noa::projects.delete.done": "« {name} » supprimé.",
 

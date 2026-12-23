@@ -278,8 +278,9 @@
 //! -- INVALID_PARAMS carrying `data.http_status = 409` and the exact same
 //! message (`repo '<name>' still has a mirror job; delete the job first` /
 //! `repo '<name>' has N open PR(s); close or merge them first`), leaving the
-//! row untouched -- and a pass removes the row and its refs in one
-//! transaction and answers `{ deleted: true }` (the REST 204 drops the
+//! row untouched -- and a pass removes the row and its `<name>/` refs in one
+//! transaction (the reserved `mirror` row keeps its `mirror/` refs: the row
+//! goes, the replica namespace stays) and answers `{ deleted: true }` (the REST 204 drops the
 //! field). Unlike `mirror.jobs.delete` there is no `repo_kept` flag: this
 //! route REFUSES while open PRs exist rather than keeping the row. A storage
 //! failure is the constant internal error. A delete appends no activity

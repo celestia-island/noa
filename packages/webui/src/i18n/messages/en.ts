@@ -136,7 +136,7 @@ const messages: Record<string, string> = {
   "noa::projects.new.creating": "Registering…",
   "noa::projects.delete": "Delete",
   "noa::projects.delete.title": "Delete project",
-  "noa::projects.delete.confirm": "Delete project “{name}”? Its catalogue row and refs are removed, and it cannot be undone. The server refuses while a mirror job still exists for it or while it has open merge requests — delete that mirror job or close or merge those requests first.",
+  "noa::projects.delete.confirm": "Delete project “{name}”? Its catalogue row and the refs under its name are removed (the reserved mirror repository keeps its refs), and it cannot be undone. The server refuses while a mirror job still exists for it or while it has open merge requests — delete that mirror job or close or merge those requests first.",
   "noa::projects.delete.deleting": "Deleting…",
   "noa::projects.delete.done": "Deleted “{name}”.",
 

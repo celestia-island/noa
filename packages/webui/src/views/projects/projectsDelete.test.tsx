@@ -77,6 +77,10 @@ async function mountPage(role: "admin" | "operator" | "reader", shelf: Shelf, se
   useSessionStore().identity = { name: role === "admin" ? "ada" : "viewer", role };
   const store = useProjectsStore();
   store.items = [...shelf.repos];
+  // The app's store has already loaded once by the time a page mounts:
+  // marking that is what makes a FORCED reload the only way the store
+  // picks up a delete (a plain load() would be a no-op).
+  store.loaded = true;
   if (selected) store.select(selected);
   const router = createRouter({
     history: createMemoryHistory(),
@@ -265,7 +269,23 @@ describe("projects page delete", () => {
 
   it("clears the selected project when the deleted row was the current selection", async () => {
     const shelf: Shelf = { repos: [DEMO, API] };
-    hub.respond = responder(shelf);
+    const base = responder(shelf);
+    // Hold the catalogue reload the delete starts: the selection must be
+    // clear BEFORE any refresh lands, so the picker never even briefly
+    // names the deleted repository (a refresh that reconciles later is not
+    // what this pins).
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let lists = 0;
+    hub.respond = async (call) => {
+      if (call.method === "repos.list") {
+        lists += 1;
+        if (lists === 2) await held;
+      }
+      return base(call);
+    };
     const { wrapper, store } = await mountPage("admin", shelf, "demo");
     try {
       expect(store.selected).toBe("demo");
@@ -273,12 +293,18 @@ describe("projects page delete", () => {
       await rowButtons(wrapper, "demo", "Delete")[0]!.trigger("click");
       await settle(2);
       await modalButton(wrapper, "Delete")!.trigger("click");
+      await settle(3);
+      // The delete answered and the reload is still in flight.
+      expect(hub.count("repos.delete")).toBe(1);
+      expect(hub.count("repos.list")).toBe(2);
+      expect(store.selected).toBe("");
+      expect(wrapper.find(".test-picker").text()).toBe("");
+      expect(window.localStorage.getItem("noa.project")).toBeNull();
+      release();
       await settle(4);
       expect(store.selected).toBe("");
       expect(store.current).toBeNull();
-      expect(wrapper.find(".test-picker").text()).toBe("");
       expect(store.items.map((repo) => repo.name)).toEqual(["api"]);
-      expect(window.localStorage.getItem("noa.project")).toBeNull();
     } finally {
       wrapper.unmount();
     }

@@ -136,7 +136,7 @@ const messages: Record<string, string> = {
   "noa::projects.new.creating": "登録中…",
   "noa::projects.delete": "削除",
   "noa::projects.delete.title": "プロジェクトを削除",
-  "noa::projects.delete.confirm": "プロジェクト「{name}」を削除しますか？カタログ行と参照が削除され、元に戻せません。同じ名前のミラージョブが残っている場合や、オープン中のマージリクエストがある場合、サーバーは削除を拒否します——先にそのミラージョブを削除するか、これらのリクエストを閉じる／マージしてください。",
+  "noa::projects.delete.confirm": "プロジェクト「{name}」を削除しますか？カタログ行と名前に属する参照が削除されます（予約された mirror リポジトリは参照を保持します）。元に戻せません。同じ名前のミラージョブが残っている場合や、オープン中のマージリクエストがある場合、サーバーは削除を拒否します——先にそのミラージョブを削除するか、これらのリクエストを閉じるかマージしてください。",
   "noa::projects.delete.deleting": "削除しています…",
   "noa::projects.delete.done": "「{name}」を削除しました。",
 

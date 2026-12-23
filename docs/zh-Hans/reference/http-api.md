@@ -399,12 +399,12 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   给出 `job` 只运行该任务，缺省或 `null` 运行全部 `enabled` 任务；立即返回 `{ started: true }`（REST 的 202 响应体）。**不存在的 `job` 名不会被拒绝**：
   任务照样启动并立即应答 `started: true`，随后引擎只记日志 `unknown job` 并返回——**不记录任何东西**（没有这一行可轮询）——与 REST 车道完全一致。
 
-仓库目录的删除同样只在 RPC 车道提供：`repos.delete { name }`（**admin**，与 REST 的 `DELETE /api/v1/repos/{name}` 是同一份守卫删除
+仓库目录的删除在两条车道都提供：RPC 侧的 `repos.delete { name }`（**admin**，与 REST 的 `DELETE /api/v1/repos/{name}` 共用同一份守卫删除
 `repo_registry::delete_repo_guarded`，两条车道共用）。按 REST 的同一顺序守卫：目录里没有该名称（幽灵名，即使有同名镜像任务或 open PR）
 → 404（`-32602` 带 `data.http_status = 404`，消息 `repo '<name>' not found`）；仍有存活的镜像任务
 → 409（`-32602` 带 `data.http_status = 409`，消息 `repo '<name>' still has a mirror job; delete the job first`）；
 仍有 **open** 的合并请求 → 409（`-32602` 带 `data.http_status = 409`，消息 `repo '<name>' has N open PR(s); close or merge them first`）；
-三种拒绝都不改任何数据。通过后在一个写事务里删掉目录行及该仓库名下的引用（`<name>/` 前缀；保留的旧 `mirror` 行除外）并返回 `{ deleted: true }`——
+三种拒绝都不改任何数据。通过后在一个写事务里删掉目录行，并删掉该仓库名下的引用（`<name>/` 前缀；唯一的例外是保留的旧 `mirror` 行：目录行照删，但它的 `mirror/` 引用是副本命名空间，不随删除清掉）并返回 `{ deleted: true }`——
 REST 的裸 204 丢掉的字段在这里。与 `mirror.jobs.delete` 不同，没有 `repo_kept`：存在 open PR 时本方法直接拒绝而不是保留目录行。
 删除不追加活动事件（`repos.delete` 与 `repos.register` 同在尚未挂钩的残余清单里）。
 

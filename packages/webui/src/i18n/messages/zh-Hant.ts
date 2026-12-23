@@ -136,7 +136,7 @@ const messages: Record<string, string> = {
   "noa::projects.new.creating": "正在註冊…",
   "noa::projects.delete": "刪除",
   "noa::projects.delete.title": "刪除專案",
-  "noa::projects.delete.confirm": "刪除專案「{name}」？其目錄列與參照會被移除，此操作無法復原。若仍有同名鏡像工作或開啟的合併請求，伺服器會拒絕刪除——請先刪除該鏡像工作，或關閉／合併這些請求。",
+  "noa::projects.delete.confirm": "刪除專案「{name}」？其目錄列與名下的參照會被移除（保留的 mirror 儲存庫只刪目錄列，不動它的參照），此操作無法復原。若仍有同名鏡像工作或開啟的合併請求，伺服器會拒絕刪除——請先刪除該鏡像工作，或關閉／合併這些請求。",
   "noa::projects.delete.deleting": "正在刪除…",
   "noa::projects.delete.done": "已刪除「{name}」。",
 
