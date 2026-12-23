@@ -265,6 +265,35 @@ describe("activity page", () => {
     }
   });
 
+  it("names an edited merge request by its own kind and deep-links it", async () => {
+    // Slice 7d: prs.update appends merge_request.updated on the request's
+    // subject; the row carries the kind's own label and links to the request.
+    hub.respond = (call) =>
+      call.method === "activity.events"
+        ? {
+            events: [
+              event("20000:6", "merge_request.updated", "merge_request:demo:7", "Add the feature", "ada"),
+              event("20000:5", "issue.updated", "issue:3", "Calm skies", "ada"),
+            ],
+            next: null,
+          }
+        : [];
+    const { wrapper } = await mountPage();
+    try {
+      const lines = rows(wrapper);
+      expect(lines).toHaveLength(2);
+      expect(lines[0]!.find(".noa-activity-kind").text()).toBe("Merge request edited");
+      expect(lines[0]!.text()).toContain("ada");
+      expect(lines[0]!.text()).toContain("Add the feature");
+      // A subject naming its repo deep-links into the project-scoped route.
+      expect(subjects(wrapper)[0]!.attributes("href")).toBe("/projects/demo/merge-requests/7");
+      // The issue edit keeps its own label: the two kinds are distinct rows.
+      expect(lines[1]!.find(".noa-activity-kind").text()).toBe("Issue edited");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it("loads the older page on request, sending the cursor and appending behind the newest rows", async () => {
     const responder: Responder = (call) => {
       if (call.method !== "activity.events") return [];
@@ -740,7 +769,7 @@ describe("activity page", () => {
     // The whole group table: each option commits its own kinds array, and
     // All commits no kinds at all (the query is empty again).
     const cases: Array<[string, string | null, string[] | null]> = [
-      ["Merge requests", "merge-requests", ["merge_request.created", "merge_request.merged", "merge_request.closed"]],
+      ["Merge requests", "merge-requests", ["merge_request.created", "merge_request.updated", "merge_request.merged", "merge_request.closed"]],
       ["Reviews & comments", "reviews", ["review.submitted", "comment.created"]],
       ["Issues", "issues", ["issue.created", "issue.updated", "issue.closed", "issue.reopened"]],
       ["Labels & milestones", "labels-milestones", ["label.created", "label.deleted", "milestone.created", "milestone.updated", "milestone.deleted"]],

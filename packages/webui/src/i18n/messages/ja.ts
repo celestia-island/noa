@@ -188,6 +188,12 @@ const messages: Record<string, string> = {
   "noa::mr.detail.mergeSquash": "マージ（スカッシュ）",
   "noa::mr.detail.merging": "マージ中…",
   "noa::mr.detail.close": "マージリクエストをクローズ",
+  "noa::mr.detail.edit": "マージリクエストを編集",
+  "noa::mr.edit.field.title": "タイトル",
+  "noa::mr.edit.field.body": "説明",
+  "noa::mr.edit.save": "保存",
+  "noa::mr.edit.saving": "保存中…",
+  "noa::mr.edit.unchanged": "タイトルまたは説明を変更すると保存できます。",
   "noa::mr.detail.commits.empty": "このブランチとベースの間に、差分となるコミットはありません。",
 
   // ── review: comments, verdicts and the merge gate (slice 3c) ──
@@ -451,6 +457,7 @@ const messages: Record<string, string> = {
   "noa::activity.kind.merge_request.created": "マージリクエスト作成",
   "noa::activity.kind.merge_request.closed": "マージリクエストクローズ",
   "noa::activity.kind.merge_request.merged": "マージリクエストマージ",
+  "noa::activity.kind.merge_request.updated": "マージリクエスト編集",
   "noa::activity.kind.review.submitted": "レビュー提出",
   "noa::activity.kind.comment.created": "コメント投稿",
   "noa::activity.kind.issue.created": "課題作成",

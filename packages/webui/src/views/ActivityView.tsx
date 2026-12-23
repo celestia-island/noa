@@ -86,7 +86,7 @@ const KIND_GROUPS: ActivityKindGroup[] = [
   {
     id: "merge-requests",
     labelKey: "activity.filter.group.mergeRequests",
-    kinds: ["merge_request.created", "merge_request.merged", "merge_request.closed"],
+    kinds: ["merge_request.created", "merge_request.updated", "merge_request.merged", "merge_request.closed"],
   },
   {
     id: "reviews",

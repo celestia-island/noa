@@ -188,6 +188,12 @@ const messages: Record<string, string> = {
   "noa::mr.detail.mergeSquash": "Слить (сжатие коммитов)",
   "noa::mr.detail.merging": "Слияние…",
   "noa::mr.detail.close": "Закрыть запрос на слияние",
+  "noa::mr.detail.edit": "Изменить запрос на слияние",
+  "noa::mr.edit.field.title": "Заголовок",
+  "noa::mr.edit.field.body": "Описание",
+  "noa::mr.edit.save": "Сохранить",
+  "noa::mr.edit.saving": "Сохранение…",
+  "noa::mr.edit.unchanged": "Измените заголовок или описание, чтобы сохранить.",
   "noa::mr.detail.commits.empty": "Нет коммитов, отличающих эту ветку от её базы.",
 
   // ── review: comments, verdicts and the merge gate (slice 3c) ──
@@ -451,6 +457,7 @@ const messages: Record<string, string> = {
   "noa::activity.kind.merge_request.created": "Запрос на слияние открыт",
   "noa::activity.kind.merge_request.closed": "Запрос на слияние закрыт",
   "noa::activity.kind.merge_request.merged": "Запрос на слияние слит",
+  "noa::activity.kind.merge_request.updated": "Запрос на слияние изменён",
   "noa::activity.kind.review.submitted": "Ревью отправлено",
   "noa::activity.kind.comment.created": "Комментарий добавлен",
   "noa::activity.kind.issue.created": "Задача открыта",
