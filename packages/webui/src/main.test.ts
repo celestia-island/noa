@@ -4,10 +4,10 @@ import { createMemoryHistory, createRouter } from "vue-router";
 import { openHyperlink, provideHyperlinkCoordinator } from "@celestia-island/hikari";
 
 // The bootstrap install (slice 7h): the coordinator lives in `main.ts`,
-// which no suite imports -- so a dropped or mis-ordered install would ship
-// the very regression the coordinator fixes, on a green suite. This pins
-// the wiring: importing the bootstrap module installs the coordinator, and
-// an in-console link is routed rather than opened in a new tab.
+// which no suite imports -- so a dropped install would ship the very
+// regression the coordinator fixes, on a green suite. This pins the wiring:
+// importing the bootstrap module installs the coordinator, and an in-console
+// link is routed rather than opened in a new tab.
 
 describe("the bootstrap installs the hyperlink coordinator", () => {
   it("routes an in-console link once main.ts has run", async () => {

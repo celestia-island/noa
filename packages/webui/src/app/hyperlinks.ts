@@ -69,7 +69,7 @@ export function installHyperlinkCoordinator(router: { push(target: string): unkn
       // Not the router's: an external link keeps its href and the default
       // opener; an empty href or a bare anchor is swallowed (null).
       const kind = classifyHyperlink(info.href);
-      return kind === "internal" || info.href.trim() === "" ? null : info.href;
+      return kind === "internal" ? null : info.href;
     },
   });
 }

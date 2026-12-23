@@ -93,14 +93,17 @@ describe("the console's hyperlink coordinator", () => {
   });
 
   it("swallows an empty href and a bare anchor instead of opening this origin", async () => {
-    installHyperlinkCoordinator({ push: vi.fn() });
+    const push = vi.fn();
+    installHyperlinkCoordinator({ push });
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     try {
       // `[x]()` survives sanitising as <a href="">; the default opener would
       // turn it into a new tab of the console (which under hash routing is
-      // a 404), and a bare anchor likewise.
+      // a 404), and a bare anchor likewise. Neither may reach the router
+      // either: an empty path pushed would navigate to the current route.
       expect(await openHyperlink("", { source: "markdown" })).toBeNull();
       expect(await openHyperlink("#section", { source: "markdown" })).toBeNull();
+      expect(push).not.toHaveBeenCalled();
       expect(open).not.toHaveBeenCalled();
     } finally {
       open.mockRestore();
