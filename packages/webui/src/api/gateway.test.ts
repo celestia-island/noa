@@ -28,6 +28,17 @@ import {
 
 const MR = { number: 7, repo: "demo", title: "Add feature", body: "body", state: "open", base: "main", head: "work", base_snapshot: "abc", author: "ada", created_at: 1_700_000_000 };
 const USER = { name: "u", role: "reader", created_us: 1 };
+const MIRROR_JOB = {
+  name: "pilot",
+  remote_url: "https://github.com/celestia-island/noa.git",
+  github_slug: "celestia-island/noa",
+  branches: ["master"],
+  tags: false,
+  pr_heads: false,
+  backflow: false,
+  canary_push: false,
+  enabled: true,
+};
 
 describe("rpc gateway adapter", () => {
   let hub: FakeRpcHub;
@@ -62,6 +73,10 @@ describe("rpc gateway adapter", () => {
     await rpc.deleteUser("dana");
     await rpc.listRuns("demo");
     await rpc.listMirrorJobs();
+    await rpc.upsertMirrorJob(MIRROR_JOB);
+    await rpc.deleteMirrorJob("pilot");
+    await rpc.runMirrorJob("pilot");
+    await rpc.runMirrorJob();
     await rpc.getGithubConfig();
     await rpc.listGithubInstallations();
     await rpc.me();
@@ -132,6 +147,12 @@ describe("rpc gateway adapter", () => {
       { method: "users.delete", params: { name: "dana" } },
       { method: "runs.list", params: { repo: "demo" } },
       { method: "mirror.jobs.list", params: {} },
+      // The whole job record rides the upsert; delete names the job.
+      { method: "mirror.jobs.upsert", params: { job: MIRROR_JOB } },
+      { method: "mirror.jobs.delete", params: { name: "pilot" } },
+      { method: "mirror.run", params: { job: "pilot" } },
+      // An absent job runs every enabled job: the member is pruned.
+      { method: "mirror.run", params: {} },
       { method: "github.config", params: {} },
       { method: "github.installations", params: {} },
       { method: "me", params: {} },
@@ -235,6 +256,21 @@ describe("rpc gateway adapter", () => {
       { name: "dana", role: "admin" },
     ]);
     expect(hub.calls("users.delete").map((call) => call.params)).toEqual([{ name: "dana" }]);
+  });
+
+  it("passes the mirror writes through: the saved job, the delete outcome and the run ack", async () => {
+    const saved = { ...MIRROR_JOB, branches: ["master", "feature/x"], enabled: false };
+    const removed = { deleted: true, repo_kept: true };
+    hub.respond = canned({
+      "mirror.jobs.upsert": saved,
+      "mirror.jobs.delete": removed,
+      "mirror.run": { started: true },
+    });
+    const rpc = createRpcGateway("http://noa.test");
+    await expect(rpc.upsertMirrorJob(MIRROR_JOB)).resolves.toEqual(saved);
+    await expect(rpc.deleteMirrorJob("pilot")).resolves.toEqual(removed);
+    await expect(rpc.runMirrorJob("pilot")).resolves.toEqual({ started: true });
+    await expect(rpc.runMirrorJob()).resolves.toEqual({ started: true });
   });
 
   it("unwraps the review envelopes and passes a verdict and a summary through verbatim", async () => {
