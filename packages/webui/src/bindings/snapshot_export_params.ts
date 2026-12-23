@@ -11,9 +11,11 @@
 export type SnapshotExportParams = { 
 /**
  * Mirror job name whose scratch clone receives the commit
- * (`<scratch_dir>/<repo>.git`); trimmed, must be a non-empty single
- * path segment (a `/` or `\` would escape the scratch dir and is
- * refused).
+ * (`<scratch_dir>/<repo>.git`); trimmed and validated by the shared
+ * `validate_export_repo` rule: one path segment (no `/`, `\`, NUL or
+ * `:`), not `.`/`..`, non-empty -- anything else is INVALID_PARAMS
+ * before any filesystem lookup (the REST twin's `{name}` is
+ * percent-decoded, so `..%2Fpilot` lands here too and answers 400).
  */
 repo: string, 
 /**
