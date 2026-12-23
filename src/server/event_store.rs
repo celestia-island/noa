@@ -66,7 +66,8 @@
 //! [`EventFilter`] narrows a page to some kind spellings and/or one exact
 //! actor. The filter runs BEFORE paging: the scan walks the table backwards
 //! collecting matching rows, so a filter reads and decodes the rows it
-//! skips (an unfiltered page decodes every row it returns and no more).
+//! skips (an unfiltered page decodes exactly the rows it returns plus the
+//! one probe row that decides `next`).
 //!
 //! A refusal the store states itself (a malformed or unknown cursor) is an
 //! [`ActivityRefusal`]: the RPC lane maps it to INVALID_PARAMS with this
@@ -128,9 +129,10 @@ pub enum EventKind {
 }
 
 impl EventKind {
-    /// Every kind the server writes, in the order the docs list them: the
-    /// ONE spelling list `activity.events` validates a `kinds` filter
-    /// against (and names in its unknown-kind refusal).
+    /// Every kind the server writes -- the ONE closed spelling list that
+    /// `activity.events` validates a `kinds` filter against (and names in
+    /// its unknown-kind refusal). The order here is the enum's own; the
+    /// reference docs may list them in another order.
     pub const ALL: [EventKind; 18] = [
         EventKind::MergeRequestCreated,
         EventKind::MergeRequestMerged,
@@ -291,6 +293,13 @@ pub struct EventFilter<'a> {
     pub kinds: Option<Vec<&'a str>>,
     /// Exact actor name; `None` = every actor.
     pub actor: Option<&'a str>,
+    /// Whether `user.*` account events are visible to this caller. A hidden
+    /// row is skipped BEFORE the page is counted and BEFORE the probe row is
+    /// read, and a `before` cursor naming a hidden row is refused as an
+    /// unknown cursor -- so the answer's `next` never accounts for rows the
+    /// caller may not see (a cursor computed over hidden rows would let a
+    /// non-admin count them page by page).
+    pub include_user_events: bool,
 }
 
 /// The Unix day a timestamp falls in.
@@ -393,6 +402,7 @@ impl EventStore {
             .as_ref()
             .map(|kinds| kinds.iter().map(|kind| (*kind).to_string()).collect());
         let actor = filter.actor.map(str::to_string);
+        let include_user_events = filter.include_user_events;
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || {
             let txn = db.begin_read()?;
@@ -408,10 +418,20 @@ impl EventStore {
                 // retention prune removed is a position nowhere, not an
                 // empty page.
                 Some(Some(key)) => {
-                    if table.get(key)?.is_none() {
-                        return Err(refuse(ActivityRefusal::UnknownCursor(echo(
-                            before.as_deref().unwrap_or_default(),
-                        ))));
+                    match table.get(key)? {
+                        None => {
+                            return Err(refuse(ActivityRefusal::UnknownCursor(echo(
+                                before.as_deref().unwrap_or_default(),
+                            ))))
+                        }
+                        Some(guard) => {
+                            let record: EventRecord = rmp_serde::from_slice(guard.value())?;
+                            if !include_user_events && record.kind.starts_with("user.") {
+                                return Err(refuse(ActivityRefusal::UnknownCursor(echo(
+                                    before.as_deref().unwrap_or_default(),
+                                ))));
+                            }
+                        }
                     }
                     Some(key)
                 }
@@ -429,6 +449,11 @@ impl EventStore {
             for entry in table.range((Bound::Unbounded, end))?.rev() {
                 let (_, value) = entry?;
                 let record: EventRecord = rmp_serde::from_slice(value.value())?;
+                // Hidden account rows are skipped before the filter and the
+                // page count: they take no slot and the probe never sees them.
+                if !include_user_events && record.kind.starts_with("user.") {
+                    continue;
+                }
                 if let Some(kinds) = &kinds {
                     if !kinds.contains(&record.kind) {
                         continue;
@@ -777,6 +802,46 @@ mod tests {
         assert_eq!(older[1].title, "day10-2");
     }
 
+    /// `EventKind::ALL` is the closed spelling list: every variant named
+    /// once, and every spelling round-trips through `parse_kind`. A variant
+    /// added to the enum without adding it here (or to `as_str`) fails
+    /// here.
+    #[test]
+    fn the_kind_spelling_list_covers_every_variant() {
+        let manual = [
+            EventKind::MergeRequestCreated,
+            EventKind::MergeRequestMerged,
+            EventKind::MergeRequestClosed,
+            EventKind::ReviewSubmitted,
+            EventKind::CommentCreated,
+            EventKind::IssueCreated,
+            EventKind::IssueUpdated,
+            EventKind::IssueClosed,
+            EventKind::IssueReopened,
+            EventKind::LabelCreated,
+            EventKind::LabelDeleted,
+            EventKind::MilestoneCreated,
+            EventKind::MilestoneUpdated,
+            EventKind::MilestoneDeleted,
+            EventKind::AssigneeSet,
+            EventKind::ReviewersSet,
+            EventKind::UserCreated,
+            EventKind::UserDeleted,
+        ];
+        let mut listed: Vec<&str> = EventKind::ALL.iter().map(|kind| kind.as_str()).collect();
+        let mut manual: Vec<&str> = manual.iter().map(|kind| kind.as_str()).collect();
+        listed.sort_unstable();
+        manual.sort_unstable();
+        assert_eq!(listed, manual, "ALL names every variant exactly once");
+        for kind in EventKind::ALL {
+            let matches = EventKind::ALL
+                .iter()
+                .filter(|known| known.as_str() == kind.as_str())
+                .count();
+            assert_eq!(matches, 1, "every spelling maps back to ONE variant");
+        }
+    }
+
     #[tokio::test]
     async fn a_long_multibyte_title_is_cut_on_a_character() {
         let (_tmp, store) = store().await;
@@ -836,6 +901,7 @@ mod tests {
         let by_kind = EventFilter {
             kinds: Some(vec!["comment.created"]),
             actor: None,
+            include_user_events: true,
         };
         let (rows, next) = store.list(10, None, &by_kind).await.unwrap();
         assert_eq!(titles(&rows), ["comment-bob", "comment-ada"]);
@@ -845,6 +911,7 @@ mod tests {
         let by_actor = EventFilter {
             kinds: None,
             actor: Some("bob"),
+            include_user_events: true,
         };
         let (rows, next) = store.list(10, None, &by_actor).await.unwrap();
         assert_eq!(titles(&rows), ["label-bob", "comment-bob"]);
@@ -854,6 +921,7 @@ mod tests {
         let both = EventFilter {
             kinds: Some(vec!["comment.created", "issue.created"]),
             actor: Some("bob"),
+            include_user_events: true,
         };
         let (rows, next) = store.list(10, None, &both).await.unwrap();
         assert_eq!(titles(&rows), ["comment-bob"]);
@@ -864,6 +932,7 @@ mod tests {
         let none = EventFilter {
             kinds: Some(vec![]),
             actor: None,
+            include_user_events: true,
         };
         let (rows, next) = store.list(10, None, &none).await.unwrap();
         assert!(rows.is_empty());
@@ -887,6 +956,7 @@ mod tests {
         let filter = EventFilter {
             kinds: Some(vec!["issue.created"]),
             actor: None,
+            include_user_events: true,
         };
 
         let (first, next) = store.list(2, None, &filter).await.unwrap();
@@ -928,14 +998,17 @@ mod tests {
             EventFilter {
                 kinds: Some(vec!["label.created"]),
                 actor: None,
+                include_user_events: true,
             },
             EventFilter {
                 kinds: None,
                 actor: Some("nobody"),
+                include_user_events: true,
             },
             EventFilter {
                 kinds: Some(vec!["issue.created"]),
                 actor: Some("bob"),
+                include_user_events: true,
             },
         ] {
             let (rows, next) = store.list(10, None, &filter).await.unwrap();
@@ -956,6 +1029,7 @@ mod tests {
         let filter = EventFilter {
             kinds: Some(vec!["issue.created"]),
             actor: Some("bob"),
+            include_user_events: true,
         };
         // The cursor may name a row the filter itself excludes: it is still
         // a position in the table.

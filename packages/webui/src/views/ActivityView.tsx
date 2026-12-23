@@ -288,7 +288,9 @@ export default defineComponent({
         if (generation !== filterGeneration || headNext.value !== anchor) return;
         olderError.value = toGatewayError(caught);
       } finally {
-        olderLoading.value = false;
+        // Only the read that still owns the pager clears the flag: a filter
+        // change or a reload already started a new walk (and cleared it).
+        if (generation === filterGeneration) olderLoading.value = false;
       }
     }
 
@@ -301,6 +303,10 @@ export default defineComponent({
       olderAnchor.value = null;
       olderPages.value = [];
       olderError.value = null;
+      // The abandoned older read must not keep the pager spinning: the new
+      // feed's `Load more` is usable immediately, and the old read's finally
+      // no longer owns the flag (its generation is stale).
+      olderLoading.value = false;
       void feed.reload();
     }
 

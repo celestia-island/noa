@@ -688,6 +688,9 @@ describe("activity page", () => {
       await applyFilterBar(wrapper);
       expect(rows(wrapper)).toHaveLength(1);
       expect(rows(wrapper)[0]!.text()).toContain("Filtered four");
+      // The new feed's pager is usable IMMEDIATELY: the abandoned unfiltered
+      // read no longer owns the loading flag while it is still in flight.
+      expect(pagerState(wrapper)).toBe("idle");
 
       // The stale page lands after the change: dropped, never appended.
       pending.resolve(OLDER);
@@ -730,6 +733,39 @@ describe("activity page", () => {
       expect(wrapper.text()).toContain("Calm skies");
     } finally {
       wrapper.unmount();
+    }
+  });
+
+  it("maps every kind group to its kinds and All to no filter", async () => {
+    // The whole group table: each option commits its own kinds array, and
+    // All commits no kinds at all (the query is empty again).
+    const cases: Array<[string, string | null, string[] | null]> = [
+      ["Merge requests", "merge-requests", ["merge_request.created", "merge_request.merged", "merge_request.closed"]],
+      ["Reviews & comments", "reviews", ["review.submitted", "comment.created"]],
+      ["Issues", "issues", ["issue.created", "issue.updated", "issue.closed", "issue.reopened"]],
+      ["Labels & milestones", "labels-milestones", ["label.created", "label.deleted", "milestone.created", "milestone.updated", "milestone.deleted"]],
+      ["People", "people", ["assignee.set", "reviewers.set", "user.created", "user.deleted"]],
+      ["All", null, null],
+    ];
+    for (const [label, group, kinds] of cases) {
+      hub.respond = (call) => (call.method === "activity.events" ? FIRST : []);
+      const { wrapper, router } = await mountPage("/activity?group=issues&actor=bob");
+      try {
+        await openFilters(wrapper);
+        await pickGroup(wrapper, label);
+        await applyFilterBar(wrapper);
+        const params = hub.calls("activity.events").at(-1)!.params as Record<string, unknown>;
+        expect(params["actor"], label).toBe("bob");
+        if (kinds === null) {
+          expect(params["kinds"], label).toBeUndefined();
+        } else {
+          expect(params["kinds"], label).toEqual(kinds);
+        }
+        const query = router.currentRoute.value.query as Record<string, unknown>;
+        expect(query["group"] ?? null, label).toBe(group);
+      } finally {
+        wrapper.unmount();
+      }
     }
   });
 

@@ -5192,23 +5192,24 @@ async fn activity_events(
     }
     let kinds = activity_kind_filter(params.kinds.as_deref().unwrap_or(&[]))?;
     let actor = activity_actor_filter(params.actor.as_deref())?;
+    // Account events (who was created/deleted, and by which admin) are the
+    // same class of fact `users.list` gates: a role that may not list
+    // accounts does not read them here either. The gate rides the STORE scan
+    // (`include_user_events`): hidden rows are skipped before the page is
+    // counted and before the probe row, and a cursor naming a hidden row is
+    // refused as unknown -- so `next` never accounts for rows the caller
+    // may not see (a cursor computed over hidden rows would leak their
+    // count one page at a time).
     let filter = event_store::EventFilter {
         kinds,
         actor: actor.as_deref(),
+        include_user_events: users_admin,
     };
-    let (mut events, next) = state
+    let (events, next) = state
         .event_store
         .list(limit, params.before.as_deref(), &filter)
         .await
         .map_err(|error| activity_store_error("activity.events read", error))?;
-    // Account events (who was created/deleted, and by which admin) are the
-    // same class of fact `users.list` gates: a role that may not list
-    // accounts does not read them here either. The page's next cursor is
-    // still the store's -- a short (even empty) page is honest, the cursor
-    // walks on.
-    if !users_admin {
-        events.retain(|event| !event.kind.starts_with("user."));
-    }
     wire_result(&ActivityEventsResult { events, next }, "activity.events")
 }
 
@@ -12930,6 +12931,10 @@ mod tests {
             "the cursor is the page's last RETURNED row: {admin}"
         );
 
+        // A reader asking for account events gets an EMPTY page and NO
+        // cursor: the store skips the hidden rows before counting the page
+        // and before the probe, so next cannot disclose that hidden rows
+        // exist (or how many).
         let reader_page = activity(
             &app,
             &reader,
@@ -12938,9 +12943,35 @@ mod tests {
         .await;
         assert_eq!(
             reader_page,
-            json!({ "events": [], "next": admin["events"][0]["id"] }),
-            "the gate empties the page but keeps the store's cursor"
+            json!({ "events": [], "next": null }),
+            "hidden account events take no page slot and no cursor"
         );
+        // A cursor naming a hidden row reads as unknown to a reader.
+        let hidden_id = admin["events"][0]["id"].clone();
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("activity.events", json!({ "before": hidden_id })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("unknown activity cursor"),
+            "{body}"
+        );
+        // The same cursor is a perfectly good position for the admin.
+        let admin_older = activity(
+            &app,
+            TOKEN,
+            json!({ "before": admin["events"][0]["id"], "kinds": ["user.created"] }),
+        )
+        .await;
+        assert_eq!(admin_older["events"][0]["title"], "dana", "{admin_older}");
     }
 
     /// Binding files the `ts(export_to = ...)` attribute declares into the
