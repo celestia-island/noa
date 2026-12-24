@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { RpcError } from "@celestia-island/plana-rpc-client";
 
+import type { PrThread } from "@/bindings";
+
 import {
   createRpcGateway,
   gateway,
@@ -39,6 +41,10 @@ const MIRROR_JOB = {
   canary_push: false,
   enabled: true,
 };
+// The head tree `prs.threads.list` answers, and an inline anchor minted on
+// it (the server refuses a create whose anchor names any other tree).
+const HEAD_TREE = "tree-head";
+const ANCHOR = { path: "src/a.ts", old_line: null, new_line: 12, head_tree: HEAD_TREE };
 
 describe("rpc gateway adapter", () => {
   let hub: FakeRpcHub;
@@ -117,6 +123,11 @@ describe("rpc gateway adapter", () => {
     await rpc.listReviews(7);
     await rpc.submitReview(7, "changes_requested");
     await rpc.reviewSummary(7);
+    await rpc.listThreads({ number: 7 });
+    await rpc.createThread({ number: 7, body: "nit: name this", anchor: ANCHOR });
+    await rpc.createThread({ number: 7, body: "PR-level note", anchor: null });
+    await rpc.replyThread({ number: 7, thread: 1, body: "agreed" });
+    await rpc.resolveThread({ number: 7, thread: 1, resolved: true });
     await rpc.getMergeStatus(7);
     await rpc.listRepoRefs({ repo: "demo" });
     await rpc.listRepoCommits({ repo: "demo" });
@@ -206,6 +217,13 @@ describe("rpc gateway adapter", () => {
       { method: "prs.reviews.list", params: { number: 7 } },
       { method: "prs.review.submit", params: { number: 7, verdict: "changes_requested" } },
       { method: "prs.review.summary", params: { number: 7 } },
+      // The thread calls ride exactly as the wire takes them, and a
+      // PR-level thread states its absent anchor as null, never omitted.
+      { method: "prs.threads.list", params: { number: 7 } },
+      { method: "prs.threads.create", params: { number: 7, body: "nit: name this", anchor: ANCHOR } },
+      { method: "prs.threads.create", params: { number: 7, body: "PR-level note", anchor: null } },
+      { method: "prs.threads.reply", params: { number: 7, thread: 1, body: "agreed" } },
+      { method: "prs.threads.resolve", params: { number: 7, thread: 1, resolved: true } },
       { method: "prs.mergeStatus", params: { number: 7 } },
       { method: "repos.refs.list", params: { repo: "demo" } },
       // The optional ref and limit are pruned when absent, like every other
@@ -440,6 +458,75 @@ describe("rpc gateway adapter", () => {
     await expect(rpc.listReviews(7)).resolves.toEqual([review]);
     await expect(rpc.submitReview(7, "approved")).resolves.toEqual(review);
     await expect(rpc.reviewSummary(7)).resolves.toEqual(summary);
+  });
+
+  it("passes the review threads through verbatim, each write sent exactly as the wire takes it", async () => {
+    const anchored: PrThread = {
+      id: 1,
+      anchor: { ...ANCHOR, line_text: "export const a = 1;" },
+      posts: [{ seq: 1, author: "ada", body: "nit: name this", created_us: 10 }],
+      resolved_by: null,
+      resolved_us: null,
+      created_us: 10,
+    };
+    const prLevel: PrThread = {
+      ...anchored,
+      id: 2,
+      anchor: null,
+      posts: [{ seq: 1, author: "ada", body: "PR-level note", created_us: 11 }],
+      created_us: 11,
+    };
+    const replied: PrThread = {
+      ...anchored,
+      posts: [...anchored.posts, { seq: 2, author: "bob", body: "agreed", created_us: 12 }],
+    };
+    const resolved: PrThread = { ...replied, resolved_by: "bob", resolved_us: 13 };
+    const listed = { head_tree: HEAD_TREE, threads: [anchored, prLevel] };
+    const rpc = createRpcGateway("http://noa.test");
+    hub.respond = canned({
+      "prs.threads.list": listed,
+      "prs.threads.create": anchored,
+      "prs.threads.reply": replied,
+      "prs.threads.resolve": resolved,
+    });
+    // The typed result passes through verbatim: the list keeps its head tree
+    // beside the threads, and each write answers the stored thread.
+    await expect(rpc.listThreads({ number: 7 })).resolves.toEqual(listed);
+    await expect(rpc.createThread({ number: 7, body: "nit: name this", anchor: ANCHOR })).resolves.toEqual(anchored);
+    await expect(rpc.replyThread({ number: 7, thread: 1, body: "agreed" })).resolves.toEqual(replied);
+    await expect(rpc.resolveThread({ number: 7, thread: 1, resolved: true })).resolves.toEqual(resolved);
+    // A PR-level thread states its absent anchor explicitly: null rides as
+    // null, never pruned (the server reads null and absent alike).
+    hub.respond = canned({ "prs.threads.create": prLevel });
+    await expect(rpc.createThread({ number: 7, body: "PR-level note", anchor: null })).resolves.toEqual(prLevel);
+    expect(hub.latest.calls).toEqual([
+      { method: "prs.threads.list", params: { number: 7 } },
+      { method: "prs.threads.create", params: { number: 7, body: "nit: name this", anchor: ANCHOR } },
+      { method: "prs.threads.reply", params: { number: 7, thread: 1, body: "agreed" } },
+      { method: "prs.threads.resolve", params: { number: 7, thread: 1, resolved: true } },
+      { method: "prs.threads.create", params: { number: 7, body: "PR-level note", anchor: null } },
+    ]);
+  });
+
+  it("keeps the typed 404 for an unknown thread on reply and resolve", async () => {
+    const rpc = createRpcGateway("http://noa.test");
+    // The server's own message rides along as evidence -- an unknown thread
+    // id on that PR is the typed 404 and nothing is written -- through the
+    // same mapping every method's 404 takes (snapshots.export above).
+    for (const [method, call] of [
+      ["prs.threads.reply", () => rpc.replyThread({ number: 7, thread: 9, body: "agreed" })],
+      ["prs.threads.resolve", () => rpc.resolveThread({ number: 7, thread: 9, resolved: true })],
+    ] as const) {
+      hub.respond = () => {
+        throw statusRefusal(404, "thread #9 of pull request #7 not found")(method);
+      };
+      await expect(call()).rejects.toMatchObject({
+        kind: "notFound",
+        status: 404,
+        message: "thread #9 of pull request #7 not found",
+      });
+    }
+    expect(hub.calls().map((call) => call.method)).toEqual(["prs.threads.reply", "prs.threads.resolve"]);
   });
 
   it("passes the merge status preview through verbatim", async () => {

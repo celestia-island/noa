@@ -85,6 +85,11 @@ import type {
   PrReviewersBulkResult,
   PrReviewersEntry,
   PrReviewersSetParams,
+  PrThread,
+  PrThreadCreateParams,
+  PrThreadReplyParams,
+  PrThreadResolveParams,
+  PrThreadsListResult,
   PrUpdateParams,
   RefInput,
   RefResolution,
@@ -105,6 +110,7 @@ import type {
   SnapshotExportParams,
   SnapshotExportResult,
   SnapshotGetParams,
+  ThreadAnchorInput,
   TreeListParams,
   TreeListResult,
   UserCreateParams,
@@ -199,6 +205,36 @@ export interface NoaGateway {
   /** The review gate as the server states it (`prs.review.summary`): the
    *  counts, the policy's requirement and the reasons a merge is blocked. */
   reviewSummary(number: number): Promise<ReviewSummary>;
+  /** Every review thread of the request, by id, beside the head tree of
+   *  its current diff pair (`prs.threads.list`): a thread is outdated when
+   *  its anchor's `head_tree` differs from that tree, a verdict the server
+   *  never stores; closed and merged requests read like open ones. */
+  listThreads({ number }: { number: number }): Promise<PrThreadsListResult>;
+  /** Open a thread as the signed-in identity (`prs.threads.create`), on the
+   *  given anchor or PR-level when it is `null`; the server trims the body
+   *  and refuses an empty or oversize one, a request that is not open, and
+   *  an anchor whose `head_tree` is not the current one or whose `path` is
+   *  not one of the diff's changed paths -- writing nothing. */
+  createThread({ number, body, anchor }: {
+    number: number;
+    body: string;
+    anchor: ThreadAnchorInput | null;
+  }): Promise<PrThread>;
+  /** Append a reply to a thread as the signed-in identity
+   *  (`prs.threads.reply`); the body follows the comment rule, a request
+   *  that is not open is refused, and an unknown thread id is the typed
+   *  404. Resolves with the stored thread, posts oldest first. */
+  replyThread({ number, thread, body }: { number: number; thread: number; body: string }): Promise<PrThread>;
+  /** Resolve a thread, or clear its resolution (`prs.threads.resolve`); the
+   *  server records the signed-in identity and the time and answers the
+   *  stored thread; a request that is not open is refused and an unknown
+   *  thread id is the typed 404. Already in the target state, nothing
+   *  changes and the stored resolver and time are kept. */
+  resolveThread({ number, thread, resolved }: {
+    number: number;
+    thread: number;
+    resolved: boolean;
+  }): Promise<PrThread>;
   /** The merge gate previewed (`prs.mergeStatus`): the same checks
    *  `prs.merge` enforces, reported without writing anything. */
   getMergeStatus(number: number): Promise<MergeStatusResult>;
@@ -825,6 +861,17 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
     submitReview: (number, verdict) =>
       invoke<PrReview>("prs.review.submit", { number, verdict } satisfies PrReviewSubmitParams),
     reviewSummary: (number) => invoke<ReviewSummary>("prs.review.summary", { number } satisfies PrNumberParams),
+    listThreads: ({ number }) =>
+      invoke<PrThreadsListResult>("prs.threads.list", { number } satisfies PrNumberParams),
+    // The thread params ride exactly as the wire takes them -- no renames,
+    // nothing pruned: `anchor: null` IS the PR-level spelling (the server
+    // reads null and absent alike), so the page states which it means.
+    createThread: ({ number, body, anchor }) =>
+      invoke<PrThread>("prs.threads.create", { number, body, anchor } satisfies PrThreadCreateParams),
+    replyThread: ({ number, thread, body }) =>
+      invoke<PrThread>("prs.threads.reply", { number, thread, body } satisfies PrThreadReplyParams),
+    resolveThread: ({ number, thread, resolved }) =>
+      invoke<PrThread>("prs.threads.resolve", { number, thread, resolved } satisfies PrThreadResolveParams),
     getMergeStatus: (number) =>
       invoke<MergeStatusResult>("prs.mergeStatus", { number } satisfies PrNumberParams),
     listLabels: async () => {
