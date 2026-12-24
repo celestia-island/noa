@@ -130,6 +130,8 @@ function responder(shelf: Shelf): Responder {
         return { comments: [] };
       case "prs.reviews.list":
         return { reviews: [] };
+      case "prs.threads.list":
+        return { head_tree: "tree-head", threads: [] };
       case "milestones.list":
         return { milestones: [] };
       case "users.list":

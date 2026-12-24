@@ -233,6 +233,17 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "{count} одобрение(я) относятся к старому head",
   "noa::mr.review.overviewChip": "Ревью: одобрений {approvals} из {required}",
 
+  // ── inline review threads ──
+  "noa::mr.threads.title": "Треды",
+  "noa::mr.threads.empty": "Тредов пока нет.",
+  "noa::mr.threads.outdated": "Устаревший",
+  "noa::mr.threads.resolved": "Решён",
+  "noa::mr.threads.resolve": "Решить",
+  "noa::mr.threads.unresolve": "Отменить решение",
+  "noa::mr.threads.reply.placeholder": "Написать ответ…",
+  "noa::mr.threads.reply.submit": "Ответить",
+  "noa::mr.threads.reply.posting": "Отправка…",
+
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "Проверки слияния",
   "noa::mr.mergeStatus.mergeable": "Можно слить",

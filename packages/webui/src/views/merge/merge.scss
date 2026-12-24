@@ -117,6 +117,70 @@
   margin-top: var(--space-12, 0.75rem);
 }
 
+// ── inline review threads ────────────────────────────────────────────
+// The threads card above the comments card: one row per anchored thread,
+// its anchor label and pills, the posts and the reply / resolve controls.
+// Tokens only, as above.
+
+.noa-threads {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12, 0.75rem);
+}
+
+.noa-thread {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 0.5rem);
+}
+
+.noa-thread + .noa-thread {
+  padding-top: var(--space-12, 0.75rem);
+  border-top: 1px solid var(--border-input);
+}
+
+// The anchor label, the outdated and resolved pills, and the resolve
+// toggle pushed to the end of the head row.
+.noa-thread-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+  flex-wrap: wrap;
+}
+
+.noa-thread-anchor {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.noa-thread-resolve {
+  margin-left: auto;
+}
+
+.noa-thread-posts {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 0.5rem);
+}
+
+.noa-thread-post {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4, 0.25rem);
+}
+
+// The reply composer shares the comment composer's anatomy; inside a
+// thread it needs no bottom margin of its own.
+.noa-thread-reply {
+  margin-bottom: 0;
+}
+
 // ── changes: the inline diff panel (slice 3d) ──────────────────────
 // The panel is a span row of the file table (hikari's span-row contract)
 // and the diff inside it is hikari's own HkDiffViewer; only the spacing
