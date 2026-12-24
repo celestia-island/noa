@@ -233,6 +233,17 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "{count} 件の承認は古い head に対するものです",
   "noa::mr.review.overviewChip": "レビュー：承認 {approvals} / {required}",
 
+  // ── inline review threads ──
+  "noa::mr.threads.title": "スレッド",
+  "noa::mr.threads.empty": "スレッドはまだありません。",
+  "noa::mr.threads.outdated": "古いスレッド",
+  "noa::mr.threads.resolved": "解決済み",
+  "noa::mr.threads.resolve": "解決",
+  "noa::mr.threads.unresolve": "解決を解除",
+  "noa::mr.threads.reply.placeholder": "返信を書く…",
+  "noa::mr.threads.reply.submit": "返信",
+  "noa::mr.threads.reply.posting": "投稿中…",
+
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "マージチェック",
   "noa::mr.mergeStatus.mergeable": "マージ可能",

@@ -24,6 +24,12 @@
 // The count nouns are chosen by their number (one / other): the console's
 // translator is a plain lookup, so "1 change request" and "2 change
 // requests" are two keys, not one template.
+//
+// Inline review threads are the third read (`prs.threads.list`): the
+// current head tree beside every thread, so an anchor from another head
+// reads outdated (derive it, never store it); a reply or the resolve
+// toggle writes and re-reads the whole discussion, and the server stays
+// the gate on what a role or a closed request may write.
 
 import { computed, defineComponent, ref, watch, type PropType } from "vue";
 
@@ -38,7 +44,14 @@ import {
 
 import { gateway } from "@/api/gateway";
 import type { GatewayError } from "@/api/types";
-import type { PrComment, PrReview, ReviewSummary, ReviewVerdict } from "@/bindings";
+import type {
+  PrComment,
+  PrReview,
+  PrThread,
+  ReviewSummary,
+  ReviewVerdict,
+  ThreadAnchor,
+} from "@/bindings";
 import { PageState } from "@/components/PageState";
 import { ProseBody } from "@/components/ProseBody";
 import { toGatewayError, useAsyncData, useErrorCopy } from "@/composables/useAsyncData";
@@ -107,6 +120,19 @@ function gateLine(t: (key: string, params?: Record<string, string | number>) => 
 interface Discussion {
   comments: PrComment[];
   reviews: PrReview[];
+  /** The head tree of the request's current diff pair: a thread anchored
+   *  on another head reads outdated. */
+  headTree: string;
+  threads: PrThread[];
+}
+
+/** The anchor's label: `path:line`, the head line when the anchor names
+ *  one (an addition or a context line) and the base line otherwise (a
+ *  deletion). The path rides in the mono face so a long one stays
+ *  readable. */
+function anchorLabel(anchor: ThreadAnchor): string {
+  const line = anchor.new_line ?? anchor.old_line;
+  return line === null ? anchor.path : `${anchor.path}:${line}`;
 }
 
 /** The pill's label over the gate: what it decided, or that there is no gate. */
@@ -170,17 +196,28 @@ export const MrDiscussion = defineComponent({
       return readOnly.value ? t("mr.review.readOnly") : t("mr.review.readOnlyClosed");
     }
 
-    // Comments and verdicts in one read: they are one discussion.
+    // Comments, verdicts and threads in one read: they are one discussion.
     const discussion = useAsyncData<Discussion>(async () => {
-      const [comments, reviews] = await Promise.all([
+      const [comments, reviews, threadList] = await Promise.all([
         gateway.listComments(props.number),
         gateway.listReviews(props.number),
+        gateway.listThreads({ number: props.number }),
       ]);
-      return { comments, reviews };
+      return {
+        comments,
+        reviews,
+        headTree: threadList.head_tree,
+        threads: threadList.threads,
+      };
     }, { poll: false });
 
     const draft = ref("");
     const posting = ref(false);
+    // One reply draft per thread; one write in flight at a time (the busy
+    // label names the thread it belongs to).
+    const replyDrafts = ref<Record<number, string>>({});
+    const replying = ref<number | null>(null);
+    const resolving = ref<number | null>(null);
     const submitting = ref<ReviewVerdict | null>(null);
     const writeError = ref<GatewayError | null>(null);
     const writeErrorCopy = useErrorCopy(writeError, t);
@@ -230,10 +267,49 @@ export const MrDiscussion = defineComponent({
       }
     }
 
+    function replyDraft(threadId: number): string {
+      return replyDrafts.value[threadId] ?? "";
+    }
+
+    async function reply(threadId: number): Promise<void> {
+      const body = replyDraft(threadId).trim();
+      if (!body || replying.value !== null) return;
+      replying.value = threadId;
+      writeError.value = null;
+      try {
+        await gateway.replyThread({ number: props.number, thread: threadId, body });
+        replyDrafts.value[threadId] = "";
+        await discussion.reload();
+      } catch (error) {
+        writeError.value = toGatewayError(error);
+      } finally {
+        replying.value = null;
+      }
+    }
+
+    async function toggleResolve(thread: PrThread): Promise<void> {
+      if (resolving.value !== null) return;
+      resolving.value = thread.id;
+      writeError.value = null;
+      try {
+        await gateway.resolveThread({
+          number: props.number,
+          thread: thread.id,
+          resolved: thread.resolved_by === null,
+        });
+        await discussion.reload();
+      } catch (error) {
+        writeError.value = toGatewayError(error);
+      } finally {
+        resolving.value = null;
+      }
+    }
+
     watch(
       () => props.number,
       () => {
         draft.value = "";
+        replyDrafts.value = {};
         writeError.value = null;
         void discussion.reload();
       },
@@ -276,6 +352,106 @@ export const MrDiscussion = defineComponent({
         );
       }
       return <p class="noa-muted">{t("common.loading")}</p>;
+    }
+
+    function renderThread(thread: PrThread, anchor: ThreadAnchor, headTree: string) {
+      const resolved = thread.resolved_by !== null;
+      const outdated = anchor.head_tree !== headTree;
+      return (
+        <li key={thread.id} class="noa-thread">
+          <div class="noa-thread-head">
+            <span class="noa-mono noa-thread-anchor">{anchorLabel(anchor)}</span>
+            {outdated ? <HkStatusPill state="warn" label={t("mr.threads.outdated")} /> : null}
+            {resolved ? (
+              <HkStatusPill
+                state="ok"
+                label={t("mr.threads.resolved")}
+                {...({ title: thread.resolved_by ?? undefined } as Record<string, string | undefined>)}
+              />
+            ) : null}
+            {canWrite.value ? (
+              <span class="noa-thread-resolve">
+                <HkButton
+                  variant="outline"
+                  size="sm"
+                  loading={resolving.value === thread.id}
+                  disabled={resolving.value !== null}
+                  onClick={() => {
+                    void toggleResolve(thread);
+                  }}
+                >
+                  {resolved ? t("mr.threads.unresolve") : t("mr.threads.resolve")}
+                </HkButton>
+              </span>
+            ) : null}
+          </div>
+          <ul class="noa-thread-posts">
+            {thread.posts.map((post) => (
+              <li key={post.seq} class="noa-thread-post">
+                <div class="noa-comment-head">
+                  <span class="noa-comment-author">{post.author}</span>
+                  <span class="noa-muted">{relative(post.created_us / 1000)}</span>
+                </div>
+                <ProseBody content={post.body} />
+              </li>
+            ))}
+          </ul>
+          {canWrite.value ? (
+            <div class="noa-comment-composer noa-thread-reply">
+              <HkInput
+                modelValue={replyDraft(thread.id)}
+                onUpdate:modelValue={(value: string) => {
+                  replyDrafts.value[thread.id] = value;
+                }}
+                type="textarea"
+                rows={2}
+                autoGrow
+                autoGrowMax={160}
+                label={t("mr.threads.reply.placeholder")}
+                hideLabel
+                placeholder={t("mr.threads.reply.placeholder")}
+                disabled={replying.value === thread.id}
+                submitOnEnter={() => {
+                  void reply(thread.id);
+                }}
+              />
+              <HkButton
+                variant="primary"
+                size="sm"
+                loading={replying.value === thread.id}
+                disabled={replying.value !== null || replyDraft(thread.id).trim().length === 0}
+                onClick={() => {
+                  void reply(thread.id);
+                }}
+              >
+                {replying.value === thread.id
+                  ? t("mr.threads.reply.posting")
+                  : t("mr.threads.reply.submit")}
+              </HkButton>
+            </div>
+          ) : null}
+        </li>
+      );
+    }
+
+    function renderThreads(data: Discussion) {
+      // A PR-level thread (`anchor: null`) is not a shape this card draws:
+      // the console never opens one, so it is hidden instead of rendered
+      // second-hand.
+      const threads = data.threads.flatMap((thread) =>
+        thread.anchor === null ? [] : [{ thread, anchor: thread.anchor }],
+      );
+      return (
+        <HkCard title={t("mr.threads.title")}>
+          {threads.length === 0 ? (
+            <p class="noa-muted">{t("mr.threads.empty")}</p>
+          ) : (
+            <ul class="noa-threads">
+              {threads.map(({ thread, anchor }) => renderThread(thread, anchor, data.headTree))}
+            </ul>
+          )}
+        </HkCard>
+      );
     }
 
     function renderReview(data: Discussion) {
@@ -339,58 +515,61 @@ export const MrDiscussion = defineComponent({
           {discussion.error.value && data ? <HkAlert variant="error" message={discussionErrorText.value} /> : null}
           {data ? (
             <div class="noa-split">
-              <HkCard title={t("mr.review.comments.title")}>
-                {canWrite.value ? null : (
-                  <p class="noa-muted">{readOnlyNote()}</p>
-                )}
-                {canWrite.value ? (
-                  <div class="noa-comment-composer">
-                    <HkInput
-                      modelValue={draft.value}
-                      onUpdate:modelValue={(value: string) => {
-                        draft.value = value;
-                      }}
-                      type="textarea"
-                      rows={3}
-                      autoGrow
-                      autoGrowMax={160}
-                      label={t("mr.review.composer.placeholder")}
-                      hideLabel
-                      placeholder={t("mr.review.composer.placeholder")}
-                      disabled={posting.value}
-                      submitOnEnter={() => {
-                        void post();
-                      }}
-                    />
-                    <HkButton
-                      variant="primary"
-                      size="sm"
-                      loading={posting.value}
-                      disabled={posting.value || draft.value.trim().length === 0}
-                      onClick={() => {
-                        void post();
-                      }}
-                    >
-                      {posting.value ? t("mr.review.composer.posting") : t("mr.review.composer.submit")}
-                    </HkButton>
-                  </div>
-                ) : null}
-                {data.comments.length === 0 ? (
-                  <p class="noa-muted">{t("mr.review.comments.empty")}</p>
-                ) : (
-                  <ul class="noa-comments">
-                    {data.comments.map((comment) => (
-                      <li key={comment.seq} class="noa-comment">
-                        <div class="noa-comment-head">
-                          <span class="noa-comment-author">{comment.author}</span>
-                          <span class="noa-muted">{relative(comment.created_us / 1000)}</span>
-                        </div>
-                        <ProseBody content={comment.body} />
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </HkCard>
+              <div class="noa-stack">
+                {renderThreads(data)}
+                <HkCard title={t("mr.review.comments.title")}>
+                  {canWrite.value ? null : (
+                    <p class="noa-muted">{readOnlyNote()}</p>
+                  )}
+                  {canWrite.value ? (
+                    <div class="noa-comment-composer">
+                      <HkInput
+                        modelValue={draft.value}
+                        onUpdate:modelValue={(value: string) => {
+                          draft.value = value;
+                        }}
+                        type="textarea"
+                        rows={3}
+                        autoGrow
+                        autoGrowMax={160}
+                        label={t("mr.review.composer.placeholder")}
+                        hideLabel
+                        placeholder={t("mr.review.composer.placeholder")}
+                        disabled={posting.value}
+                        submitOnEnter={() => {
+                          void post();
+                        }}
+                      />
+                      <HkButton
+                        variant="primary"
+                        size="sm"
+                        loading={posting.value}
+                        disabled={posting.value || draft.value.trim().length === 0}
+                        onClick={() => {
+                          void post();
+                        }}
+                      >
+                        {posting.value ? t("mr.review.composer.posting") : t("mr.review.composer.submit")}
+                      </HkButton>
+                    </div>
+                  ) : null}
+                  {data.comments.length === 0 ? (
+                    <p class="noa-muted">{t("mr.review.comments.empty")}</p>
+                  ) : (
+                    <ul class="noa-comments">
+                      {data.comments.map((comment) => (
+                        <li key={comment.seq} class="noa-comment">
+                          <div class="noa-comment-head">
+                            <span class="noa-comment-author">{comment.author}</span>
+                            <span class="noa-muted">{relative(comment.created_us / 1000)}</span>
+                          </div>
+                          <ProseBody content={comment.body} />
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </HkCard>
+              </div>
               {renderReview(data)}
             </div>
           ) : discussion.error.value ? (
