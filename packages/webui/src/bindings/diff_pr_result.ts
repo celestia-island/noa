@@ -19,6 +19,13 @@ base: string,
  */
 head: string, 
 /**
+ * The head snapshot's tree hash -- the identity `PrReview.head` stores
+ * and a thread anchor's `head_tree` is judged against; for a merged PR
+ * whose merge snapshot is on file, the merge snapshot's tree. Empty
+ * when the head is the empty-snapshot sentinel.
+ */
+head_tree: string, 
+/**
  * Where that pair came from; see [DiffPrSource].
  */
 source: DiffPrSource, 

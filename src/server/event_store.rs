@@ -48,6 +48,7 @@
 //! | `merge_request.updated` | `PrStore::update_fields` (`prs.update`) | same transaction |
 //! | `review.submitted` | `ReviewStore::set_review` | same transaction |
 //! | `comment.created` | `ReviewStore::add_comment`, `IssueStore::add_comment` | same transaction |
+//! | `thread.created` / `thread.replied` / `thread.resolved` / `thread.reopened` | `ReviewStore::create_thread` / `reply` / `resolve_thread` (`resolved` true → resolved, false → reopened) | same transaction |
 //! | `issue.created` | `IssueStore::create` | same transaction |
 //! | `issue.updated` | `IssueStore::update` | same transaction |
 //! | `issue.closed` / `issue.reopened` | `IssueStore::set_state` | same transaction |
@@ -123,6 +124,10 @@ pub enum EventKind {
     MergeRequestUpdated,
     ReviewSubmitted,
     CommentCreated,
+    ThreadCreated,
+    ThreadReplied,
+    ThreadResolved,
+    ThreadReopened,
     IssueCreated,
     IssueUpdated,
     IssueClosed,
@@ -143,13 +148,17 @@ impl EventKind {
     /// `activity.events` validates a `kinds` filter against (and names in
     /// its unknown-kind refusal). The order here is the enum's own; the
     /// reference docs may list them in another order.
-    pub const ALL: [EventKind; 19] = [
+    pub const ALL: [EventKind; 23] = [
         EventKind::MergeRequestCreated,
         EventKind::MergeRequestMerged,
         EventKind::MergeRequestClosed,
         EventKind::MergeRequestUpdated,
         EventKind::ReviewSubmitted,
         EventKind::CommentCreated,
+        EventKind::ThreadCreated,
+        EventKind::ThreadReplied,
+        EventKind::ThreadResolved,
+        EventKind::ThreadReopened,
         EventKind::IssueCreated,
         EventKind::IssueUpdated,
         EventKind::IssueClosed,
@@ -174,6 +183,10 @@ impl EventKind {
             EventKind::MergeRequestUpdated => "merge_request.updated",
             EventKind::ReviewSubmitted => "review.submitted",
             EventKind::CommentCreated => "comment.created",
+            EventKind::ThreadCreated => "thread.created",
+            EventKind::ThreadReplied => "thread.replied",
+            EventKind::ThreadResolved => "thread.resolved",
+            EventKind::ThreadReopened => "thread.reopened",
             EventKind::IssueCreated => "issue.created",
             EventKind::IssueUpdated => "issue.updated",
             EventKind::IssueClosed => "issue.closed",
@@ -837,6 +850,10 @@ mod tests {
             EventKind::MergeRequestUpdated,
             EventKind::ReviewSubmitted,
             EventKind::CommentCreated,
+            EventKind::ThreadCreated,
+            EventKind::ThreadReplied,
+            EventKind::ThreadResolved,
+            EventKind::ThreadReopened,
             EventKind::IssueCreated,
             EventKind::IssueUpdated,
             EventKind::IssueClosed,
@@ -890,6 +907,10 @@ mod tests {
                 "merge_request.updated",
                 "review.submitted",
                 "comment.created",
+                "thread.created",
+                "thread.replied",
+                "thread.resolved",
+                "thread.reopened",
                 "issue.created",
                 "issue.updated",
                 "issue.closed",

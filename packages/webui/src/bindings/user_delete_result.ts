@@ -2,7 +2,7 @@
 import type { PeopleCascade } from "./people_cascade";
 
 /**
- * users.delete result: the cascade's four counts ride the answer, where
+ * users.delete result: the cascade's five counts ride the answer, where
  * the REST route's bare 204 drops them, so the console can say what the
  * delete cleared.
  */

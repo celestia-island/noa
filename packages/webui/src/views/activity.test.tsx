@@ -550,7 +550,14 @@ describe("activity page", () => {
       await settle(4);
       expect(router.currentRoute.value.query).toEqual({ group: "reviews", actor: "carol" });
       expect(hub.calls("activity.events").at(-1)!.params).toEqual({
-        kinds: ["review.submitted", "comment.created"],
+        kinds: [
+          "review.submitted",
+          "comment.created",
+          "thread.created",
+          "thread.replied",
+          "thread.resolved",
+          "thread.reopened",
+        ],
         actor: "carol",
       });
     } finally {
@@ -770,7 +777,18 @@ describe("activity page", () => {
     // All commits no kinds at all (the query is empty again).
     const cases: Array<[string, string | null, string[] | null]> = [
       ["Merge requests", "merge-requests", ["merge_request.created", "merge_request.updated", "merge_request.merged", "merge_request.closed"]],
-      ["Reviews & comments", "reviews", ["review.submitted", "comment.created"]],
+      [
+        "Reviews & comments",
+        "reviews",
+        [
+          "review.submitted",
+          "comment.created",
+          "thread.created",
+          "thread.replied",
+          "thread.resolved",
+          "thread.reopened",
+        ],
+      ],
       ["Issues", "issues", ["issue.created", "issue.updated", "issue.closed", "issue.reopened"]],
       ["Labels & milestones", "labels-milestones", ["label.created", "label.deleted", "milestone.created", "milestone.updated", "milestone.deleted"]],
       ["People", "people", ["assignee.set", "reviewers.set", "user.created", "user.deleted"]],
@@ -803,7 +821,17 @@ describe("activity page", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const { wrapper } = await mountPage("/activity?group=reviews&actor=bob");
     try {
-      const filtered = { kinds: ["review.submitted", "comment.created"], actor: "bob" };
+      const filtered = {
+        kinds: [
+          "review.submitted",
+          "comment.created",
+          "thread.created",
+          "thread.replied",
+          "thread.resolved",
+          "thread.reopened",
+        ],
+        actor: "bob",
+      };
       expect(hub.calls("activity.events").map((call) => call.params)).toEqual([filtered]);
       await vi.advanceTimersByTimeAsync(30_000);
       await settle(6);

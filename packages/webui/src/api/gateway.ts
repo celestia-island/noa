@@ -339,7 +339,7 @@ export interface NoaGateway {
   createUser(input: { name: string; role: string }): Promise<UserCreateResult>;
   /** Delete an account (`users.delete`, admin only); the server cascades
    *  every record that named the user in the same transaction and the
-   *  answer carries the four counts. An unknown name is the typed 404. */
+   *  answer carries the five cascade counts. An unknown name is the typed 404. */
   deleteUser(name: string): Promise<UserDeleteResult>;
   /** Export the server's live state (`admin.export`, admin only) into a
    *  directory on the SERVER: the consistent database copy, one git bundle

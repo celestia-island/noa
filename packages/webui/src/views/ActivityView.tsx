@@ -91,7 +91,14 @@ const KIND_GROUPS: ActivityKindGroup[] = [
   {
     id: "reviews",
     labelKey: "activity.filter.group.reviews",
-    kinds: ["review.submitted", "comment.created"],
+    kinds: [
+      "review.submitted",
+      "comment.created",
+      "thread.created",
+      "thread.replied",
+      "thread.resolved",
+      "thread.reopened",
+    ],
   },
   {
     id: "issues",
