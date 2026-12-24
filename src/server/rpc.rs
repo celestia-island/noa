@@ -6730,6 +6730,58 @@ mod tests {
         assert_eq!(body["result"]["status"], "ok");
     }
 
+    /// The WebSocket lane itself, over a real socket: the query token is
+    /// its one carriage. The fixture router is served on a TcpListener (the
+    /// upgrade needs a live socket, which `oneshot` cannot give) and a raw
+    /// RFC 6455 GET is written to it: with the token the upgrade answers
+    /// 101; without it, with a wrong one, and -- the rule this PR adds --
+    /// with the token on a plain POST, the answer is 401.
+    #[tokio::test]
+    async fn a_websocket_upgrade_authenticates_with_the_query_token() {
+        let (_tmp, app, _reader) = service().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        async fn handshake(addr: std::net::SocketAddr, path: String) -> StatusCode {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let read =
+                tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+                    .await
+                    .expect("the upgrade answers within 5s")
+                    .unwrap();
+            let head = String::from_utf8_lossy(&buf[..read]).to_string();
+            head.split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .unwrap_or_else(|| panic!("unreadable status line: {head}"))
+        }
+
+        assert_eq!(
+            handshake(addr, format!("{RPC_PATH}?token={TOKEN}")).await,
+            StatusCode::SWITCHING_PROTOCOLS
+        );
+        assert_eq!(
+            handshake(addr, RPC_PATH.to_string()).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            handshake(addr, format!("{RPC_PATH}?token=wrong")).await,
+            StatusCode::UNAUTHORIZED
+        );
+        serve.abort();
+    }
+
     /// The two halves of the rule, on the wire shape they read: the upgrade
     /// detection (case-insensitive `Upgrade: websocket`, absent on a POST)
     /// and the query read it gates (first `token=` pair, empty ignored).
