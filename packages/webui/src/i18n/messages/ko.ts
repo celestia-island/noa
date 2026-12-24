@@ -243,6 +243,12 @@ const messages: Record<string, string> = {
   "noa::mr.threads.reply.placeholder": "답글을 작성하세요…",
   "noa::mr.threads.reply.submit": "답글",
   "noa::mr.threads.reply.posting": "게시 중…",
+  "noa::mr.threads.count.one": "{count}개 스레드",
+  "noa::mr.threads.count.other": "{count}개 스레드",
+  "noa::mr.threads.composer.placeholder": "이 줄에 댓글 남기기…",
+  "noa::mr.threads.composer.submit": "게시",
+  "noa::mr.threads.composer.posting": "게시 중…",
+  "noa::mr.threads.composer.cancel": "취소",
 
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "병합 검사",

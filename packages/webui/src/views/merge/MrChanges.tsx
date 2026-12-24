@@ -28,17 +28,27 @@
 // pair itself changes under an open panel (a merge, a re-read), the panel
 // re-reads its hunks: a panel showing the old pair under a summary naming the
 // new one is a lie.
+//
+// The tab also carries the request's inline review threads: the list rides
+// beside the diff in one read, each file row names how many threads anchor
+// to it, and the open file's panel badges the lines a current-head thread
+// hangs on (hikari's keyed annotations). A refused thread list costs the
+// gutter its badges and leaves the diff standing -- never the reverse.
+// The head tree the LIST reports is the one head every anchor is judged
+// against; an anchor from another head is outdated and badges nothing.
 
 import { computed, defineComponent, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 
-import { HkAlert, HkButton, HkCard } from "@celestia-island/hikari";
+import { HkAlert, HkBadge, HkButton, HkCard } from "@celestia-island/hikari";
 
 import { gateway } from "@/api/gateway";
 import { GatewayError } from "@/api/types";
+import type { DiffPrResult, PrThread, PrThreadsListResult } from "@/bindings";
 import { PageState } from "@/components/PageState";
 import { toGatewayError, useAsyncData, useErrorCopy } from "@/composables/useAsyncData";
 import { useT } from "@/i18n";
+import { useSessionStore } from "@/stores/session";
 import { FileViewerDialog, type FileViewerState } from "@/views/browse/FileViewerDialog";
 import { decodeBlobText } from "@/views/browse/blobText";
 
@@ -55,11 +65,24 @@ const SOURCE_LABEL_KEYS: Record<string, string> = {
   "merge-snapshot": "mr.changes.source.mergeSnapshot",
 };
 
+/** The Changes tab's one read: the diff AND the request's thread list
+ *  beside it. The list is nullable -- a refused `prs.threads.list` leaves
+ *  the diff on screen with a gutter carrying no badges instead of blanking
+ *  the tab. `head_tree` is the list's own: the ONE current head tree every
+ *  anchor's `head_tree` is judged against. */
+interface ChangesData {
+  diff: DiffPrResult;
+  threads: PrThreadsListResult | null;
+}
+
 export const MrChanges = defineComponent({
   name: "MrChanges",
   props: {
     /** The merge request number the diff belongs to. */
     number: { type: Number, required: true },
+    /** The request's state: a merged or closed request is history, so its
+     *  gutter shows its threads but opens no composer. */
+    state: { type: String, required: true },
     /** Bumped by the page after a merge/close: the compared pair changes
      *  with the request's state, so a mounted panel must re-read it. */
     reloadToken: { type: Number, default: 0 },
@@ -68,24 +91,53 @@ export const MrChanges = defineComponent({
     const { t } = useT();
     const route = useRoute();
     const router = useRouter();
+    const session = useSessionStore();
 
-    const diff = useAsyncData(() => gateway.diffPr({ number: props.number }), { poll: false });
+    // The diff and the request's thread list ride ONE read: a refused list
+    // is not a refused diff -- `threads: null` leaves the files on screen
+    // and the gutter without badges. Every trigger that re-reads the diff
+    // (`number`, `reloadToken`, a thread opened in the panel) re-reads the
+    // list with it, so the list's `head_tree` and the diff's pair never
+    // disagree.
+    const changes = useAsyncData<ChangesData>(async () => {
+      const [diffResult, threadResult] = await Promise.all([
+        gateway.diffPr({ number: props.number }),
+        gateway.listThreads({ number: props.number }).catch(() => null),
+      ]);
+      return { diff: diffResult, threads: threadResult };
+    }, { poll: false });
 
     watch(
       () => props.number,
       () => {
-        void diff.reload();
+        void changes.reload();
       },
     );
 
     watch(
       () => props.reloadToken,
       () => {
-        void diff.reload();
+        void changes.reload();
       },
     );
 
-    const files = computed(() => diff.data.value?.files ?? []);
+    const diffData = computed<DiffPrResult | null>(() => changes.data.value?.diff ?? null);
+    const files = computed(() => diffData.value?.files ?? []);
+    /** The request's threads; empty while the list failed or has not landed. */
+    const threads = computed<PrThread[]>(() => changes.data.value?.threads?.threads ?? []);
+    /** The current head tree the LIST named: the one source an anchor's own
+     *  `head_tree` is judged outdated against. */
+    const headTree = computed(() => changes.data.value?.threads?.head_tree ?? "");
+    /** Who may open a thread from the gutter: a write role on a request
+     *  that is still open (the Discussion tab's own gate). */
+    const canWrite = computed(
+      () => session.identity?.role !== "reader" && props.state === "open",
+    );
+    /** How many threads anchor to a path, outdated ones included: a file row
+     *  names the discussion the file carries even when the line has moved. */
+    function threadCount(path: string): number {
+      return threads.value.filter((thread) => thread.anchor?.path === path).length;
+    }
 
     // ── the inline diff panel (one open at a time; `?file=` names it) ──
     const openPath = ref<string | null>(null);
@@ -95,7 +147,7 @@ export const MrChanges = defineComponent({
      *  moves under a mounted panel -- a merged request compares its snapshot
      *  against its first parent -- so it is read per call, never kept. */
     function pair(): DiffPair {
-      return { base: diff.data.value?.base ?? null, head: diff.data.value?.head ?? null };
+      return { base: diffData.value?.base ?? null, head: diffData.value?.head ?? null };
     }
 
     /** Open (or close) the panel for a path the list names: load its hunks
@@ -131,7 +183,7 @@ export const MrChanges = defineComponent({
       return typeof raw === "string" && raw !== "" ? raw : null;
     });
 
-    const comparedPair = () => [diff.data.value?.base ?? null, diff.data.value?.head ?? null];
+    const comparedPair = () => [diffData.value?.base ?? null, diffData.value?.head ?? null];
 
     // `?file=` opens that file once the list names it (a link into the
     // Changes tab, or back / forward); a path this request does not change
@@ -206,7 +258,7 @@ export const MrChanges = defineComponent({
       viewerPath.value = file.path;
       viewerOpen.value = true;
       viewerState.value = { kind: "loading" };
-      const head = diff.data.value?.head;
+      const head = diffData.value?.head;
       try {
         if (!head) {
           throw new GatewayError("the diff reported no head snapshot", "notFound", 404);
@@ -243,18 +295,18 @@ export const MrChanges = defineComponent({
     }
 
     // A failed re-read over files already on screen is a banner, not a wipe.
-    const errorCopy = useErrorCopy(diff.error, t);
+    const errorCopy = useErrorCopy(changes.error, t);
     const errorText = computed(
       () => errorCopy.value.title + " — " + errorCopy.value.description,
     );
 
     return () => {
-      const data = diff.data.value;
+      const data = diffData.value;
       const list = data?.files ?? [];
 
-      if (diff.loading.value && data === null) return <PageState loading />;
-      if (diff.error.value && data === null) {
-        return <PageState error={diff.error.value} onRetry={() => void diff.reload()} />;
+      if (changes.loading.value && data === null) return <PageState loading />;
+      if (changes.error.value && data === null) {
+        return <PageState error={changes.error.value} onRetry={() => void changes.reload()} />;
       }
 
       const sourceKey = data ? SOURCE_LABEL_KEYS[data.source] : undefined;
@@ -262,7 +314,7 @@ export const MrChanges = defineComponent({
 
       return (
         <div class="noa-stack">
-          {diff.error.value ? <HkAlert variant="error" message={errorText.value} /> : null}
+          {changes.error.value ? <HkAlert variant="error" message={errorText.value} /> : null}
           {list.length === 0 ? (
             <HkCard>
               <p class="noa-muted">{t("mr.changes.empty")}</p>
@@ -278,15 +330,33 @@ export const MrChanges = defineComponent({
                   files={list}
                   openPath={openPath.value}
                   panel={panel.state.value}
+                  number={props.number}
+                  headTree={headTree.value}
+                  threads={threads.value}
+                  canWrite={canWrite.value}
                   onToggle={toggle}
                   onRetry={reloadPanel}
+                  onThreadsChanged={() => {
+                    void changes.reload();
+                  }}
                   v-slots={{
-                    "path-extra": ({ file }: { file: ChangeFile }) =>
-                      offersHeadFile(file) ? (
-                        <HkButton variant="ghost" size="xs" onClick={() => void openFile(file)}>
-                          {t("mr.changes.openHeadFile")}
-                        </HkButton>
-                      ) : null,
+                    "path-extra": ({ file }: { file: ChangeFile }) => {
+                      const count = threadCount(file.path);
+                      return (
+                        <>
+                          {count > 0 ? (
+                            <HkBadge size="sm" variant="muted">
+                              {t(count === 1 ? "mr.threads.count.one" : "mr.threads.count.other", { count })}
+                            </HkBadge>
+                          ) : null}
+                          {offersHeadFile(file) ? (
+                            <HkButton variant="ghost" size="xs" onClick={() => void openFile(file)}>
+                              {t("mr.changes.openHeadFile")}
+                            </HkButton>
+                          ) : null}
+                        </>
+                      );
+                    },
                   }}
                 />
               </HkCard>

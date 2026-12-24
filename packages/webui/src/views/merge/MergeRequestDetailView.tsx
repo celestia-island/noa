@@ -756,7 +756,11 @@ export default defineComponent({
                     {activeTab.value === "overview" ? renderOverview(record) : null}
                     {activeTab.value === "commits" ? renderCommits() : null}
                     {activeTab.value === "changes" ? (
-                      <MrChanges number={record.number} reloadToken={changesToken.value} />
+                      <MrChanges
+                        number={record.number}
+                        state={record.state}
+                        reloadToken={changesToken.value}
+                      />
                     ) : null}
                     {activeTab.value === "discussion" ? (
                       <MrDiscussion

@@ -243,6 +243,12 @@ const messages: Record<string, string> = {
   "noa::mr.threads.reply.placeholder": "撰寫回覆…",
   "noa::mr.threads.reply.submit": "回覆",
   "noa::mr.threads.reply.posting": "發佈中…",
+  "noa::mr.threads.count.one": "{count} 個留言串",
+  "noa::mr.threads.count.other": "{count} 個留言串",
+  "noa::mr.threads.composer.placeholder": "在這一行撰寫留言…",
+  "noa::mr.threads.composer.submit": "發佈",
+  "noa::mr.threads.composer.posting": "發佈中…",
+  "noa::mr.threads.composer.cancel": "取消",
 
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "合併檢查",
