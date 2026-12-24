@@ -30,11 +30,13 @@
 //! ['ReviewGate'] turns a tally plus the policy's requirement into the
 //! decision and the human-readable reasons the console shows.
 //!
-//! Both writes are also activity events (slice 6a): a caller that hands
-//! `set_review` / `add_comment` an `EventHook` gets the event appended in
-//! the SAME write transaction as the row -- `review.submitted` and
-//! `comment.created`, both on the subject `merge_request:<repo>:<n>` titled
-//! with the request's own title, read inside that transaction.
+//! The review and comment writes are also activity events (slice 6a): a
+//! caller that hands `set_review` / `add_comment` an `EventHook` gets the
+//! event appended in the SAME write transaction as the row --
+//! `review.submitted` and `comment.created`, both on the subject
+//! `merge_request:<repo>:<n>` titled with the request's own title, read
+//! inside that transaction. The thread writes (slice 7k) take no
+//! `EventHook` yet; their events ride the wire slice.
 //!
 //! A thread write states its own refusals ([`ReviewRefusal`]: a blank or
 //! over-long post body, or an anchor that cannot be located); the RPC lane
@@ -62,6 +64,19 @@ const PR_THREADS: TableDefinition<(u64, u64), &[u8]> = TableDefinition::new("pr_
 /// trimming). One cap for the comment and thread lanes: a body that cannot be
 /// stored is refused, never silently truncated.
 pub const MAX_COMMENT_BYTES: usize = 16 * 1024;
+
+/// The largest anchor `line_text` stored (UTF-8 bytes). A source line can be
+/// arbitrarily long; the text is display-only (an anchor is identified by its
+/// path, lines and head tree), so it is truncated on a char boundary rather
+/// than refused.
+pub const MAX_LINE_TEXT_BYTES: usize = 1024;
+
+/// The largest number of posts one thread holds; a reply past it is refused.
+/// Bounds the whole-row rewrite a reply does (the row is one value).
+pub const MAX_THREAD_POSTS: usize = 200;
+
+/// The largest number of threads one PR holds; a create past it is refused.
+pub const MAX_THREADS_PER_PR: usize = 500;
 
 /// One comment on a pull request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
@@ -336,11 +351,11 @@ pub fn refusal_message(error: &anyhow::Error) -> Option<String> {
 fn canonical_post_body(raw: &str) -> std::result::Result<String, ReviewRefusal> {
     let body = raw.trim();
     if body.is_empty() {
-        return Err(ReviewRefusal("comment body must not be empty".to_string()));
+        return Err(ReviewRefusal("post body must not be empty".to_string()));
     }
     if body.len() > MAX_COMMENT_BYTES {
         return Err(ReviewRefusal(format!(
-            "comment body is {} bytes; at most {MAX_COMMENT_BYTES} are stored",
+            "post body is {} bytes; at most {MAX_COMMENT_BYTES} are stored",
             body.len()
         )));
     }
@@ -367,10 +382,26 @@ fn canonical_anchor(anchor: ThreadAnchor) -> std::result::Result<ThreadAnchor, R
             "thread anchor line numbers start at 1".to_string(),
         ));
     }
+    let line_text = cap_line_text(&anchor.line_text);
     Ok(ThreadAnchor {
         path: path.to_string(),
+        line_text,
         ..anchor
     })
+}
+
+/// The stored form of `line_text`: trimmed, at most [`MAX_LINE_TEXT_BYTES`]
+/// bytes, cut on a char boundary. Display-only.
+fn cap_line_text(raw: &str) -> String {
+    let text = raw.trim();
+    if text.len() <= MAX_LINE_TEXT_BYTES {
+        return text.to_string();
+    }
+    let mut end = MAX_LINE_TEXT_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
 }
 
 #[derive(Clone)]
@@ -511,13 +542,15 @@ impl ReviewStore {
         Ok(doomed.len() as u32)
     }
 
-    /// Remove every post the named identity wrote from every thread, inside
-    /// the same caller's write transaction -- the thread half of a user
-    /// delete. A thread whose OPENING post (`seq` 1) is gone is deleted
-    /// whole; any other thread keeps its remaining posts with their `seq`
-    /// gaps (`seq` orders the posts, it is not a counter). Returns how many
-    /// thread rows changed: one per thread deleted whole or rewritten with
-    /// fewer posts.
+    /// Remove every trace of the named identity from every thread, inside the
+    /// same caller's write transaction -- the thread half of a user delete:
+    /// its posts go from every thread, and any thread it had RESOLVED is
+    /// reopened (`resolved_by` / `resolved_us` cleared; a deleted identity's
+    /// name must not linger as a resolver). A thread whose OPENING post
+    /// (`seq` 1) is gone is deleted whole; any other thread keeps its
+    /// remaining posts with their `seq` gaps (`seq` orders the posts, it is
+    /// not a counter). Returns how many thread rows changed: one per thread
+    /// deleted whole or rewritten.
     // The user-delete cascade wires this in the next slice; until then the
     // unit tests are its only caller, so the library build sees no use.
     #[allow(dead_code)]
@@ -529,7 +562,9 @@ impl ReviewStore {
             let (key, value) = entry?;
             let (pr, id) = key.value();
             let mut thread: PrThread = rmp_serde::from_slice(value.value())?;
-            if !thread.posts.iter().any(|post| post.author == name) {
+            let authored = thread.posts.iter().any(|post| post.author == name);
+            let resolved = thread.resolved_by.as_deref() == Some(name);
+            if !authored && !resolved {
                 continue;
             }
             if thread
@@ -539,7 +574,13 @@ impl ReviewStore {
             {
                 doomed.push((pr, id));
             } else {
-                thread.posts.retain(|post| post.author != name);
+                if authored {
+                    thread.posts.retain(|post| post.author != name);
+                }
+                if resolved {
+                    thread.resolved_by = None;
+                    thread.resolved_us = None;
+                }
                 let data = rmp_serde::to_vec_named(&thread)?;
                 rewritten.push((pr, id, data));
             }
@@ -598,11 +639,22 @@ impl ReviewStore {
             let txn = db.begin_write()?;
             let thread = {
                 let mut table = txn.open_table(PR_THREADS)?;
-                let last = table
-                    .range((pr, 0)..=(pr, u64::MAX))?
-                    .next_back()
-                    .transpose()?;
-                let next = last.map(|(key, _)| key.value().1 + 1).unwrap_or(1);
+                // One pass over the PR's rows: the last id is the next one, and
+                // the row count is the per-PR cap check.
+                let mut last_id: Option<u64> = None;
+                let mut count: usize = 0;
+                for entry in table.range((pr, 0)..=(pr, u64::MAX))? {
+                    let (key, _) = entry?;
+                    last_id = Some(key.value().1);
+                    count += 1;
+                }
+                if count >= MAX_THREADS_PER_PR {
+                    return Err(ReviewRefusal(format!(
+                        "this pull request already has {count} threads; at most {MAX_THREADS_PER_PR} are stored"
+                    ))
+                    .into());
+                }
+                let next = last_id.map(|id| id + 1).unwrap_or(1);
                 let thread = PrThread {
                     id: next,
                     anchor,
@@ -651,6 +703,13 @@ impl ReviewStore {
                 };
                 let mut thread: PrThread = rmp_serde::from_slice(guard.value())?;
                 drop(guard);
+                if thread.posts.len() >= MAX_THREAD_POSTS {
+                    return Err(ReviewRefusal(format!(
+                        "this thread already has {} posts; at most {MAX_THREAD_POSTS} are stored",
+                        thread.posts.len()
+                    ))
+                    .into());
+                }
                 let seq = thread.posts.iter().map(|post| post.seq).max().unwrap_or(0) + 1;
                 thread.posts.push(PrPost {
                     seq,
@@ -1483,6 +1542,17 @@ mod tests {
             .await
             .unwrap_err();
         assert!(refusal_message(&error).unwrap().contains("start at 1"));
+        let error = store
+            .create_thread(
+                1,
+                "ada",
+                Some(line_anchor("src/lib.rs", None, Some(0))),
+                "zero on the new side",
+                6,
+            )
+            .await
+            .unwrap_err();
+        assert!(refusal_message(&error).unwrap().contains("start at 1"));
 
         // The path is stored trimmed.
         let trimmed = store
@@ -1646,8 +1716,10 @@ mod tests {
             vec!["bob"]
         );
 
-        // A new thread after the cascade allocates max-live-id + 1, so it
-        // neither reuses the deleted thread 1 nor collides with thread 3.
+        // A new thread after the cascade allocates max-live-id + 1. The
+        // deleted thread 1 was not the highest live id, so this proves the
+        // allocator reads stored ids rather than a counter; a deleted HIGHEST
+        // id would let the next create reuse it (a known residual).
         let fresh = store
             .create_thread(1, "ada", None, "new after cascade", 10)
             .await
@@ -1698,5 +1770,196 @@ mod tests {
             vec![1, 3, 4],
             "the next reply takes highest + 1, never the removed seq 2"
         );
+    }
+
+    #[tokio::test]
+    async fn test_a_fresh_store_reads_and_writes_before_any_prior_write() {
+        // A fresh store must have its thread table open: every other thread
+        // test writes before it reads (and a write transaction opens the
+        // table), so only a read-first test pins `ensure_tables`.
+        let (_tmp, store) = store().await;
+        assert!(store.list_threads(1).await.unwrap().is_empty());
+        assert!(store
+            .reply(1, 1, "bob", "nowhere", 1)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .resolve_thread(1, 1, true, "bob", 2)
+            .await
+            .unwrap()
+            .is_none());
+        let thread = store
+            .create_thread(1, "ada", None, "first", 3)
+            .await
+            .unwrap();
+        assert_eq!(thread.id, 1);
+    }
+
+    #[tokio::test]
+    async fn test_thread_and_post_caps_are_enforced() {
+        let (_tmp, store) = store().await;
+        // One thread holds at most MAX_THREAD_POSTS posts, opening post
+        // included; a refusal stores nothing and consumes no seq.
+        let thread = store
+            .create_thread(1, "ada", None, "root", 1)
+            .await
+            .unwrap();
+        for i in 2..=(MAX_THREAD_POSTS as i64) {
+            store
+                .reply(1, thread.id, "bob", "post", i)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let error = store
+            .reply(
+                1,
+                thread.id,
+                "bob",
+                "one too many",
+                MAX_THREAD_POSTS as i64 + 2,
+            )
+            .await
+            .unwrap_err();
+        let message = refusal_message(&error).unwrap();
+        assert!(message.contains("at most"), "{message}");
+        assert!(message.contains("200"), "{message}");
+        let listed = store.list_threads(1).await.unwrap();
+        assert_eq!(listed[0].posts.len(), MAX_THREAD_POSTS);
+
+        // A PR holds at most MAX_THREADS_PER_PR threads.
+        for i in 0..(MAX_THREADS_PER_PR - 1) {
+            store
+                .create_thread(2, "ada", None, "t", i as i64)
+                .await
+                .unwrap();
+        }
+        store
+            .create_thread(2, "ada", None, "the last allowed", 0)
+            .await
+            .unwrap();
+        let error = store
+            .create_thread(2, "ada", None, "one too many", 1)
+            .await
+            .unwrap_err();
+        let message = refusal_message(&error).unwrap();
+        assert!(message.contains("at most"), "{message}");
+        assert!(message.contains("500"), "{message}");
+        assert_eq!(
+            store.list_threads(2).await.unwrap().len(),
+            MAX_THREADS_PER_PR
+        );
+    }
+
+    #[tokio::test]
+    async fn test_line_text_is_capped_on_a_char_boundary_and_trimmed() {
+        let (_tmp, store) = store().await;
+        // 2 bytes per char: the cap falls inside a char and the cut backs
+        // off to a boundary.
+        let long = "é".repeat(MAX_LINE_TEXT_BYTES);
+        let mut anchor = line_anchor("src/a.rs", Some(1), None);
+        anchor.line_text = long;
+        let thread = store
+            .create_thread(1, "ada", Some(anchor), "t", 1)
+            .await
+            .unwrap();
+        let text = thread.anchor.unwrap().line_text;
+        assert!(text.len() <= MAX_LINE_TEXT_BYTES, "{}", text.len());
+        assert_eq!(text.len() % 2, 0, "cut on a char boundary");
+        assert!(text.chars().all(|c| c == 'é'));
+        assert!(!text.is_empty());
+        // A short line text is trimmed, not lost.
+        let mut anchor = line_anchor("src/a.rs", Some(2), None);
+        anchor.line_text = "  let y = 2;  ".to_string();
+        let thread = store
+            .create_thread(1, "ada", Some(anchor), "t2", 2)
+            .await
+            .unwrap();
+        assert_eq!(thread.anchor.unwrap().line_text, "let y = 2;");
+    }
+
+    #[tokio::test]
+    async fn test_clear_threads_in_reopens_threads_the_deleted_identity_resolved() {
+        let (_tmp, store) = store().await;
+        // bob opens; ada resolves it without posting anywhere.
+        let resolved_only = store
+            .create_thread(1, "bob", None, "root", 1)
+            .await
+            .unwrap();
+        store
+            .resolve_thread(1, resolved_only.id, true, "ada", 2)
+            .await
+            .unwrap()
+            .unwrap();
+        // A thread ada resolved and posted in: her post goes, it reopens.
+        let posted = store
+            .create_thread(1, "bob", None, "root2", 3)
+            .await
+            .unwrap();
+        store.reply(1, posted.id, "ada", "ada's", 4).await.unwrap();
+        store
+            .resolve_thread(1, posted.id, true, "ada", 5)
+            .await
+            .unwrap()
+            .unwrap();
+        // carol resolved a thread: untouched.
+        let carols = store
+            .create_thread(1, "bob", None, "root3", 6)
+            .await
+            .unwrap();
+        store
+            .resolve_thread(1, carols.id, true, "carol", 7)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let txn = store.db.begin_write().unwrap();
+        let changed = ReviewStore::clear_threads_in(&txn, "ada").unwrap();
+        txn.commit().unwrap();
+        assert_eq!(
+            changed, 2,
+            "the resolved-only thread + the one she posted in"
+        );
+
+        let listed = store.list_threads(1).await.unwrap();
+        assert_eq!(
+            (listed[0].resolved_by.as_deref(), listed[0].resolved_us),
+            (None, None)
+        );
+        assert_eq!(listed[0].posts.len(), 1, "only bob's opening post remains");
+        assert_eq!(
+            (listed[1].resolved_by.as_deref(), listed[1].resolved_us),
+            (None, None)
+        );
+        assert_eq!(listed[1].posts.len(), 1);
+        assert_eq!(
+            (listed[2].resolved_by.as_deref(), listed[2].resolved_us),
+            (Some("carol"), Some(7))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_an_explicit_null_anchor_decodes_like_an_absent_one() {
+        let (_tmp, store) = store().await;
+        let txn = store.db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(PR_THREADS).unwrap();
+            let row = rmp_serde::to_vec_named(&serde_json::json!({
+                "id": 3u64,
+                "anchor": serde_json::Value::Null,
+                "posts": [],
+                "resolved_by": null,
+                "resolved_us": null,
+                "created_us": 9i64
+            }))
+            .unwrap();
+            table.insert((1u64, 3u64), row.as_slice()).unwrap();
+        }
+        txn.commit().unwrap();
+        let listed = store.list_threads(1).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].anchor, None, "null and absent both mean PR-level");
+        assert_eq!(listed[0].id, 3);
     }
 }
