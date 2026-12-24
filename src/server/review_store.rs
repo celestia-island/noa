@@ -39,10 +39,12 @@
 //! `EventHook` yet; their events ride the wire slice.
 //!
 //! A thread write states its own refusals ([`ReviewRefusal`]: a blank or
-//! over-long post body, or an anchor that cannot be located); the RPC lane
-//! maps those to INVALID_PARAMS with the message. A user delete cascades
-//! here too (`clear_threads_in`): the deleted identity's posts go from every
-//! thread, and a thread whose opening post is gone is deleted whole.
+//! over-long post body, an anchor that cannot be located, or a cap reached --
+//! a thread at [`MAX_THREAD_POSTS`] posts or a PR at [`MAX_THREADS_PER_PR`]
+//! threads); the RPC lane maps those to INVALID_PARAMS with the message. A
+//! user delete cascades here too (`clear_threads_in`): the deleted identity's
+//! posts go from every thread, any thread it had resolved is reopened, and a
+//! thread whose opening post is gone is deleted whole.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -1860,8 +1862,9 @@ mod tests {
     #[tokio::test]
     async fn test_line_text_is_capped_on_a_char_boundary_and_trimmed() {
         let (_tmp, store) = store().await;
-        // 2 bytes per char: the cap falls inside a char and the cut backs
-        // off to a boundary.
+        // 2 bytes per char against an even cap: 1024 is exactly 512 chars,
+        // so this lands ON a boundary (the back-off is exercised by the CJK
+        // case below).
         let long = "é".repeat(MAX_LINE_TEXT_BYTES);
         let mut anchor = line_anchor("src/a.rs", Some(1), None);
         anchor.line_text = long;
