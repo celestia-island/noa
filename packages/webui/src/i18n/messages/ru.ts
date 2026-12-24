@@ -243,6 +243,12 @@ const messages: Record<string, string> = {
   "noa::mr.threads.reply.placeholder": "Написать ответ…",
   "noa::mr.threads.reply.submit": "Ответить",
   "noa::mr.threads.reply.posting": "Отправка…",
+  "noa::mr.threads.count.one": "{count} тред",
+  "noa::mr.threads.count.other": "{count} тредов",
+  "noa::mr.threads.composer.placeholder": "Комментировать эту строку…",
+  "noa::mr.threads.composer.submit": "Отправить",
+  "noa::mr.threads.composer.posting": "Отправка…",
+  "noa::mr.threads.composer.cancel": "Отмена",
 
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "Проверки слияния",

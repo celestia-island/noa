@@ -3,6 +3,10 @@
 // grouped by kind with the count in each band, each path a button, and the
 // ONE inline diff panel as a span row right under the open file.
 //
+// The open file's panel also carries the request's review threads (the
+// gutter annotations and the thread composer): a commit's diff has none, so
+// that whole group is optional and defaults to absent.
+//
 // The list, its pair and the panel's state belong to the owner (which read
 // them and keeps `?file=`); this component only names the open file, asks
 // for a toggle and shows the panel as it stands. The `path-extra` slot rides
@@ -19,7 +23,7 @@ import {
   type HkTableSection,
 } from "@celestia-island/hikari";
 
-import type { FileDiffKindWire, FileDiffWire } from "@/bindings";
+import type { FileDiffKindWire, FileDiffWire, PrThread } from "@/bindings";
 import { useT } from "@/i18n";
 
 import { DiffPanelBody } from "./DiffPanelBody";
@@ -44,12 +48,26 @@ export const MrDiffFileList = defineComponent({
     openPath: { type: String as PropType<string | null>, default: null },
     /** The open file's panel: its state as the owner read it. */
     panel: { type: Object as PropType<PanelState>, required: true },
+    /** The merge request the open file's threads belong to; null for a
+     *  commit's own diff (the Commits tab has no threads). */
+    number: { type: Number as PropType<number | null>, default: null },
+    /** The head tree the thread list reported: an anchor from another
+     *  head is outdated and badges nothing. */
+    headTree: { type: String, default: "" },
+    /** The request's threads: the open file's current-head anchors become
+     *  its gutter annotations. */
+    threads: { type: Array as PropType<PrThread[]>, default: () => [] },
+    /** Whether the viewer may open a thread from the gutter (write role on
+     *  an open request); the badges still show without it. */
+    canWrite: { type: Boolean, default: false },
   },
   emits: {
     /** A row's click: open it, or close it when it is the open one. */
     toggle: (path: string) => true,
     /** The open panel's Retry: read that file's hunks again. */
     retry: (path: string) => true,
+    /** The open panel opened a thread: the owner re-reads the thread list. */
+    threadsChanged: () => true,
   },
   setup(props, { emit, slots }) {
     const { t } = useT();
@@ -116,7 +134,16 @@ export const MrDiffFileList = defineComponent({
             const file = (row as unknown as DiffPanelRow).file;
             return (
               <div class="noa-diff-panel">
-                <DiffPanelBody state={props.panel} path={file.path} onRetry={() => emit("retry", file.path)} />
+                <DiffPanelBody
+                  state={props.panel}
+                  path={file.path}
+                  number={props.number}
+                  headTree={props.headTree}
+                  threads={props.threads}
+                  canWrite={props.canWrite}
+                  onRetry={() => emit("retry", file.path)}
+                  onThreadsChanged={() => emit("threadsChanged")}
+                />
               </div>
             );
           },

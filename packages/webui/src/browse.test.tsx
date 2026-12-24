@@ -799,6 +799,122 @@ describe("merge request sections", () => {
     }
   });
 
+  it("badges a line its thread hangs on, and a merged request opens no composer", async () => {
+    const anchor: ThreadAnchor = {
+      path: "src/a.ts",
+      old_line: null,
+      new_line: 2,
+      head_tree: "tree-head",
+      line_text: "const answer = 42;",
+    };
+    const opened: PrThread = {
+      id: 1,
+      anchor,
+      posts: [{ seq: 1, author: "bob", body: "why?", created_us: 1_700_000_000_000_000 }],
+      resolved_by: null,
+      resolved_us: null,
+      created_us: 1_700_000_000_000_000,
+    };
+    const base = mrResponder();
+    hub.respond = (call) => {
+      switch (call.method) {
+        case "prs.get":
+          return MERGED_MR;
+        case "prs.threads.list":
+          return { head_tree: "tree-head", threads: [opened] };
+        default:
+          return base(call);
+      }
+    };
+    const { wrapper } = await mountPage(
+      MergeRequestDetailView,
+      "/merge-requests/7?tab=changes&file=src/a.ts",
+    );
+    try {
+      // The Changes tab reads the thread list beside the diff.
+      expect(hub.calls("prs.threads.list").map((call) => call.params)).toEqual([{ number: 7 }]);
+      const addition = () =>
+        wrapper
+          .findAll(".hk-diff-viewer__line")
+          .find((line) => line.attributes("data-kind") === "add")!;
+      expect(addition().attributes("data-annotated")).toBe("new");
+      expect(addition().find(".hk-diff-viewer__anno").exists()).toBe(true);
+      // The request is merged: the badge stays, the composer never opens.
+      await addition().find(".hk-diff-viewer__anno").trigger("click");
+      await settle();
+      expect(wrapper.find(".noa-thread-composer").exists()).toBe(false);
+      expect(hub.calls("prs.threads.create")).toHaveLength(0);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("re-reads the thread list with the pair when the open panel follows a merge", async () => {
+    const anchor: ThreadAnchor = {
+      path: "src/a.ts",
+      old_line: null,
+      new_line: 2,
+      head_tree: "tree-head",
+      line_text: "const answer = 42;",
+    };
+    const opened: PrThread = {
+      id: 1,
+      anchor,
+      posts: [{ seq: 1, author: "bob", body: "why?", created_us: 1_700_000_000_000_000 }],
+      resolved_by: null,
+      resolved_us: null,
+      created_us: 1_700_000_000_000_000,
+    };
+    const pairs = [
+      { ...DIFF, base: "noa_base", head: "noa_snap1", source: "head-tip" },
+      { ...DIFF, base: "noa_parent", head: "noa_merged", source: "merge-snapshot" },
+    ];
+    const heads = ["tree-head", "tree-merged"];
+    let pairReads = 0;
+    let headReads = 0;
+    const base = mrResponder();
+    hub.respond = (call) => {
+      switch (call.method) {
+        case "prs.get":
+          return MR;
+        case "prs.merge":
+          return MERGED_MR;
+        case "diff.pr":
+          return pairs[Math.min(pairReads++, pairs.length - 1)]!;
+        case "prs.threads.list":
+          return { head_tree: heads[Math.min(headReads++, heads.length - 1)], threads: [opened] };
+        default:
+          return base(call);
+      }
+    };
+    const { wrapper } = await mountPage(
+      MergeRequestDetailView,
+      "/merge-requests/7?tab=changes&file=src/a.ts",
+    );
+    try {
+      const addition = () =>
+        wrapper
+          .findAll(".hk-diff-viewer__line")
+          .find((line) => line.attributes("data-kind") === "add")!;
+      expect(addition().find(".hk-diff-viewer__anno").exists()).toBe(true);
+      const merge = wrapper.findAll("button").find((button) => button.text() === "Merge (squash)")!;
+      await merge.trigger("click");
+      await settle(6);
+      // The list rode the same re-read as the diff and named the merged
+      // head tree, against which the old-head anchor is outdated.
+      expect(hub.count("prs.threads.list")).toBeGreaterThanOrEqual(2);
+      expect(hub.calls("diff.file").map((call) => call.params)).toEqual([
+        { base: "noa_base", head: "noa_snap1", path: "src/a.ts" },
+        { base: "noa_parent", head: "noa_merged", path: "src/a.ts" },
+      ]);
+      expect(wrapper.find(".hk-diff-viewer").exists()).toBe(true);
+      expect(addition().attributes("data-annotated")).toBeUndefined();
+      expect(wrapper.find(".hk-diff-viewer__anno").exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it("registers no section strip while the request is missing", async () => {
     hub.respond = (call) => {
       if (call.method === "prs.get") throw statusRefusal(404, "PR not found: #9")("prs.get");

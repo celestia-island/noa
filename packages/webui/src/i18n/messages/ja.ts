@@ -243,6 +243,12 @@ const messages: Record<string, string> = {
   "noa::mr.threads.reply.placeholder": "返信を書く…",
   "noa::mr.threads.reply.submit": "返信",
   "noa::mr.threads.reply.posting": "投稿中…",
+  "noa::mr.threads.count.one": "{count} 件のスレッド",
+  "noa::mr.threads.count.other": "{count} 件のスレッド",
+  "noa::mr.threads.composer.placeholder": "この行にコメントを書く…",
+  "noa::mr.threads.composer.submit": "投稿",
+  "noa::mr.threads.composer.posting": "投稿中…",
+  "noa::mr.threads.composer.cancel": "キャンセル",
 
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "マージチェック",
