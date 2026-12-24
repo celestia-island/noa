@@ -6710,13 +6710,13 @@ mod tests {
         let (status, body) = post(&app, &uri, call("system.health", json!({})), None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
         assert_eq!(body["error"]["code"], error_codes::AUTH_ERROR, "{body}");
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("missing credential"),
-            "{body}"
-        );
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("missing credential"), "{body}");
+        // The operator-facing hint names the ONE carriage the lane reads:
+        // a query token is refused on a POST, so the message must not invite
+        // it there -- it points at the WebSocket upgrade. Pinned because the
+        // wording was deliberately changed in this PR (MUT: M-MSG).
+        assert!(message.contains("on a WebSocket upgrade"), "{body}");
         // The same token still authenticates the POST lane through the
         // header it was always meant to use.
         let (status, body) = post(
