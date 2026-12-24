@@ -35,8 +35,10 @@
 //! event appended in the SAME write transaction as the row --
 //! `review.submitted` and `comment.created`, both on the subject
 //! `merge_request:<repo>:<n>` titled with the request's own title, read
-//! inside that transaction. The thread writes (slice 7k) take no
-//! `EventHook` yet; their events ride the wire slice.
+//! inside that transaction. The thread writes take one too: `thread.created`,
+//! `thread.replied` and `thread.resolved` (or `thread.reopened` for an
+//! unresolve) ride the same transaction as the thread row (`resolved` only
+//! when the state actually changes -- an idempotent resolve appends nothing).
 //!
 //! A thread write states its own refusals ([`ReviewRefusal`]: a blank or
 //! over-long post body, an anchor that cannot be located, or a cap reached --
@@ -173,7 +175,9 @@ pub struct ThreadAnchor {
     #[serde(default)]
     pub head_tree: String,
     /// The commented line's text at anchor time, so an outdated thread can
-    /// still show what it pointed at. Empty when unknown.
+    /// still show what it pointed at. Optional on the wire and display-only:
+    /// the store trims and caps it; it is never derived or verified against
+    /// the diff. Empty when unknown.
     #[serde(default)]
     pub line_text: String,
 }
@@ -554,9 +558,6 @@ impl ReviewStore {
     /// remaining posts with their `seq` gaps (`seq` orders the posts, it is
     /// not a counter). Returns how many thread rows changed: one per thread
     /// deleted whole or rewritten.
-    // The user-delete cascade wires this in the next slice; until then the
-    // unit tests are its only caller, so the library build sees no use.
-    #[allow(dead_code)]
     pub(crate) fn clear_threads_in(txn: &redb::WriteTransaction, name: &str) -> Result<u32> {
         let mut table = txn.open_table(PR_THREADS)?;
         let mut doomed: Vec<(u64, u64)> = Vec::new();
@@ -624,7 +625,8 @@ impl ReviewStore {
     /// trimmed (see [`ThreadAnchor`]). The body follows the comment rule
     /// exactly: trimmed, non-empty, at most [`MAX_COMMENT_BYTES`]. Refused
     /// once the PR holds [`MAX_THREADS_PER_PR`] threads (nothing written, no
-    /// id consumed).
+    /// id consumed). With a hook, the `thread.created` event rides the same
+    /// transaction.
     pub async fn create_thread(
         &self,
         pr: u64,
@@ -632,6 +634,7 @@ impl ReviewStore {
         anchor: Option<ThreadAnchor>,
         body: &str,
         now_us: i64,
+        hook: Option<EventHook>,
     ) -> Result<PrThread> {
         let anchor = match anchor {
             Some(anchor) => Some(canonical_anchor(anchor)?),
@@ -677,6 +680,9 @@ impl ReviewStore {
                 table.insert((pr, next), data.as_slice())?;
                 thread
             };
+            if let Some(hook) = &hook {
+                Self::append_subject_event(&txn, hook, pr, now_us)?;
+            }
             txn.commit()?;
             Ok(thread)
         })
@@ -689,7 +695,8 @@ impl ReviewStore {
     /// [`create_thread`]. `None` = no thread by that id on the PR, in which
     /// case nothing is written. A reply never auto-unresolves the thread, and
     /// is refused once the thread holds [`MAX_THREAD_POSTS`] posts (nothing
-    /// written, no seq consumed).
+    /// written, no seq consumed). With a hook, the `thread.replied` event
+    /// rides the same transaction.
     pub async fn reply(
         &self,
         pr: u64,
@@ -697,6 +704,7 @@ impl ReviewStore {
         author: &str,
         body: &str,
         now_us: i64,
+        hook: Option<EventHook>,
     ) -> Result<Option<PrThread>> {
         let body = canonical_post_body(body)?;
         let author = author.to_string();
@@ -728,6 +736,9 @@ impl ReviewStore {
                 table.insert((pr, id), data.as_slice())?;
                 thread
             };
+            if let Some(hook) = &hook {
+                Self::append_subject_event(&txn, hook, pr, now_us)?;
+            }
             txn.commit()?;
             Ok(Some(updated))
         })
@@ -738,7 +749,10 @@ impl ReviewStore {
     /// identity name `by` and `resolved_us`; unresolving clears both. The
     /// call is idempotent: a thread already in the requested state keeps its
     /// stored resolver and timestamp. `None` = no thread by that id on the
-    /// PR, nothing written.
+    /// PR, nothing written. With a hook, the `thread.resolved` (or, for
+    /// `resolved == false`, `thread.reopened`) event rides the same
+    /// transaction -- only when the state actually changed; an
+    /// idempotent resolve writes no row and appends no event.
     pub async fn resolve_thread(
         &self,
         pr: u64,
@@ -746,12 +760,13 @@ impl ReviewStore {
         resolved: bool,
         by: &str,
         now_us: i64,
+        hook: Option<EventHook>,
     ) -> Result<Option<PrThread>> {
         let by = by.to_string();
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || {
             let txn = db.begin_write()?;
-            let updated = {
+            let (updated, changed) = {
                 let mut table = txn.open_table(PR_THREADS)?;
                 let Some(guard) = table.get((pr, id))? else {
                     return Ok(None);
@@ -760,19 +775,23 @@ impl ReviewStore {
                 drop(guard);
                 let is_resolved = thread.resolved_by.is_some() || thread.resolved_us.is_some();
                 if resolved == is_resolved {
-                    return Ok(Some(thread));
-                }
-                if resolved {
-                    thread.resolved_by = Some(by);
-                    thread.resolved_us = Some(now_us);
+                    (thread, false)
                 } else {
-                    thread.resolved_by = None;
-                    thread.resolved_us = None;
+                    if resolved {
+                        thread.resolved_by = Some(by);
+                        thread.resolved_us = Some(now_us);
+                    } else {
+                        thread.resolved_by = None;
+                        thread.resolved_us = None;
+                    }
+                    let data = rmp_serde::to_vec_named(&thread)?;
+                    table.insert((pr, id), data.as_slice())?;
+                    (thread, true)
                 }
-                let data = rmp_serde::to_vec_named(&thread)?;
-                table.insert((pr, id), data.as_slice())?;
-                thread
             };
+            if let Some(hook) = hook.as_ref().filter(|_| changed) {
+                Self::append_subject_event(&txn, hook, pr, now_us)?;
+            }
             txn.commit()?;
             Ok(Some(updated))
         })
@@ -1205,7 +1224,7 @@ mod tests {
         let (_tmp, store) = store().await;
         let context = line_anchor("src/lib.rs", Some(3), Some(4));
         let t1 = store
-            .create_thread(1, "ada", Some(context.clone()), "  first look  ", 10)
+            .create_thread(1, "ada", Some(context.clone()), "  first look  ", 10, None)
             .await
             .unwrap();
         assert_eq!(t1.id, 1);
@@ -1219,7 +1238,7 @@ mod tests {
         assert_eq!((t1.resolved_by.as_deref(), t1.resolved_us), (None, None));
 
         let t2 = store
-            .create_thread(1, "bob", None, "pr-level question", 11)
+            .create_thread(1, "bob", None, "pr-level question", 11, None)
             .await
             .unwrap();
         assert_eq!(t2.id, 2);
@@ -1231,13 +1250,14 @@ mod tests {
                 Some(line_anchor("src/a.rs", None, Some(1))),
                 "other pr",
                 12,
+                None,
             )
             .await
             .unwrap();
         assert_eq!(other.id, 1, "thread ids are per PR");
 
         let r1 = store
-            .reply(1, 1, "bob", "  reply one  ", 20)
+            .reply(1, 1, "bob", "  reply one  ", 20, None)
             .await
             .unwrap()
             .unwrap();
@@ -1252,7 +1272,7 @@ mod tests {
             }
         );
         let r2 = store
-            .reply(1, 1, "ada", "reply two", 30)
+            .reply(1, 1, "ada", "reply two", 30, None)
             .await
             .unwrap()
             .unwrap();
@@ -1276,12 +1296,12 @@ mod tests {
         // An unknown thread id (on this or another PR) is None and writes
         // nothing.
         assert!(store
-            .reply(1, 999, "bob", "nowhere", 40)
+            .reply(1, 999, "bob", "nowhere", 40, None)
             .await
             .unwrap()
             .is_none());
         assert!(store
-            .reply(2, 2, "bob", "nowhere", 41)
+            .reply(2, 2, "bob", "nowhere", 41, None)
             .await
             .unwrap()
             .is_none());
@@ -1292,7 +1312,7 @@ mod tests {
     async fn test_thread_rows_without_optional_fields_still_decode_and_list() {
         let (_tmp, store) = store().await;
         let fresh = store
-            .create_thread(1, "ada", None, "fresh", 1)
+            .create_thread(1, "ada", None, "fresh", 1, None)
             .await
             .unwrap();
         assert_eq!(fresh.id, 1);
@@ -1335,7 +1355,7 @@ mod tests {
         assert_eq!(old.created_us, 5);
         // The next id allocates past the stored max, legacy row included.
         let next = store
-            .create_thread(1, "bob", None, "next", 2)
+            .create_thread(1, "bob", None, "next", 2, None)
             .await
             .unwrap();
         assert_eq!(next.id, 8);
@@ -1344,22 +1364,28 @@ mod tests {
     #[tokio::test]
     async fn test_thread_ids_and_post_seqs_allocate_inside_the_write_transaction() {
         let (_tmp, store) = store().await;
-        let a = store.create_thread(1, "ada", None, "one", 1).await.unwrap();
-        let b = store.create_thread(1, "bob", None, "two", 2).await.unwrap();
+        let a = store
+            .create_thread(1, "ada", None, "one", 1, None)
+            .await
+            .unwrap();
+        let b = store
+            .create_thread(1, "bob", None, "two", 2, None)
+            .await
+            .unwrap();
         assert_eq!((a.id, b.id), (1, 2));
 
         // Two creates racing on the same PR: redb serialises the write
         // transactions, so both ids are distinct and consecutive.
         let (c, d) = tokio::join!(
-            store.create_thread(1, "carol", None, "three", 3),
-            store.create_thread(1, "dave", None, "four", 4),
+            store.create_thread(1, "carol", None, "three", 3, None),
+            store.create_thread(1, "dave", None, "four", 4, None),
         );
         let mut ids = vec![a.id, b.id, c.unwrap().id, d.unwrap().id];
         ids.sort_unstable();
         assert_eq!(ids, vec![1, 2, 3, 4]);
 
         let replied = store
-            .reply(1, 2, "carol", "first reply", 5)
+            .reply(1, 2, "carol", "first reply", 5, None)
             .await
             .unwrap()
             .unwrap();
@@ -1368,7 +1394,7 @@ mod tests {
             vec![1, 2]
         );
         let replied = store
-            .reply(1, 2, "dave", "second reply", 6)
+            .reply(1, 2, "dave", "second reply", 6, None)
             .await
             .unwrap()
             .unwrap();
@@ -1390,6 +1416,7 @@ mod tests {
                 Some(line_anchor("src/lib.rs", Some(1), Some(1))),
                 "question",
                 1,
+                None,
             )
             .await
             .unwrap();
@@ -1399,7 +1426,7 @@ mod tests {
         );
 
         let resolved = store
-            .resolve_thread(1, thread.id, true, "bob", 5)
+            .resolve_thread(1, thread.id, true, "bob", 5, None)
             .await
             .unwrap()
             .unwrap();
@@ -1408,7 +1435,7 @@ mod tests {
 
         // Already resolved: a no-op -- the first resolver and timestamp stand.
         let again = store
-            .resolve_thread(1, thread.id, true, "carol", 6)
+            .resolve_thread(1, thread.id, true, "carol", 6, None)
             .await
             .unwrap()
             .unwrap();
@@ -1417,7 +1444,7 @@ mod tests {
 
         // A reply never auto-unresolves.
         let replied = store
-            .reply(1, thread.id, "ada", "follow-up", 7)
+            .reply(1, thread.id, "ada", "follow-up", 7, None)
             .await
             .unwrap()
             .unwrap();
@@ -1427,7 +1454,7 @@ mod tests {
 
         // Unresolve clears both; unresolving an open thread is a no-op too.
         let open = store
-            .resolve_thread(1, thread.id, false, "carol", 8)
+            .resolve_thread(1, thread.id, false, "carol", 8, None)
             .await
             .unwrap()
             .unwrap();
@@ -1436,7 +1463,7 @@ mod tests {
             (None, None)
         );
         let still_open = store
-            .resolve_thread(1, thread.id, false, "dave", 9)
+            .resolve_thread(1, thread.id, false, "dave", 9, None)
             .await
             .unwrap()
             .unwrap();
@@ -1447,12 +1474,12 @@ mod tests {
 
         // Unknown thread / unknown PR writes nothing.
         assert!(store
-            .resolve_thread(1, 99, true, "bob", 10)
+            .resolve_thread(1, 99, true, "bob", 10, None)
             .await
             .unwrap()
             .is_none());
         assert!(store
-            .resolve_thread(2, thread.id, true, "bob", 11)
+            .resolve_thread(2, thread.id, true, "bob", 11, None)
             .await
             .unwrap()
             .is_none());
@@ -1473,6 +1500,7 @@ mod tests {
                 Some(line_anchor("src/lib.rs", Some(3), Some(4))),
                 "context",
                 1,
+                None,
             )
             .await
             .unwrap();
@@ -1483,6 +1511,7 @@ mod tests {
                 Some(line_anchor("src/lib.rs", Some(5), None)),
                 "deletion",
                 2,
+                None,
             )
             .await
             .unwrap();
@@ -1493,6 +1522,7 @@ mod tests {
                 Some(line_anchor("src/lib.rs", None, Some(6))),
                 "addition",
                 3,
+                None,
             )
             .await
             .unwrap();
@@ -1511,6 +1541,7 @@ mod tests {
                 Some(line_anchor("src/lib.rs", None, None)),
                 "no line",
                 4,
+                None,
             )
             .await
             .unwrap_err();
@@ -1528,6 +1559,7 @@ mod tests {
                     Some(line_anchor(path, Some(1), None)),
                     "no path",
                     5,
+                    None,
                 )
                 .await
                 .unwrap_err();
@@ -1545,6 +1577,7 @@ mod tests {
                 Some(line_anchor("src/lib.rs", Some(0), None)),
                 "zero",
                 6,
+                None,
             )
             .await
             .unwrap_err();
@@ -1556,6 +1589,7 @@ mod tests {
                 Some(line_anchor("src/lib.rs", None, Some(0))),
                 "zero on the new side",
                 6,
+                None,
             )
             .await
             .unwrap_err();
@@ -1569,6 +1603,7 @@ mod tests {
                 Some(line_anchor("  src/trimmed.rs  ", None, Some(2))),
                 "trimmed path",
                 7,
+                None,
             )
             .await
             .unwrap();
@@ -1576,7 +1611,7 @@ mod tests {
 
         // PR-level thread (no anchor) is allowed.
         let root = store
-            .create_thread(1, "ada", None, "pr-level", 8)
+            .create_thread(1, "ada", None, "pr-level", 8, None)
             .await
             .unwrap();
         assert_eq!(root.anchor, None);
@@ -1594,18 +1629,21 @@ mod tests {
     async fn test_thread_body_follows_the_comment_rule_exactly() {
         let (_tmp, store) = store().await;
         let thread = store
-            .create_thread(1, "ada", None, "opening", 1)
+            .create_thread(1, "ada", None, "opening", 1, None)
             .await
             .unwrap();
         for text in ["", "   \n\t"] {
             let error = store
-                .create_thread(1, "ada", None, text, 2)
+                .create_thread(1, "ada", None, text, 2, None)
                 .await
                 .unwrap_err();
             assert!(refusal_message(&error)
                 .unwrap()
                 .contains("must not be empty"));
-            let error = store.reply(1, thread.id, "bob", text, 3).await.unwrap_err();
+            let error = store
+                .reply(1, thread.id, "bob", text, 3, None)
+                .await
+                .unwrap_err();
             assert!(refusal_message(&error)
                 .unwrap()
                 .contains("must not be empty"));
@@ -1613,11 +1651,11 @@ mod tests {
         let over = "x".repeat(MAX_COMMENT_BYTES + 1);
         for error in [
             store
-                .create_thread(1, "ada", None, &over, 4)
+                .create_thread(1, "ada", None, &over, 4, None)
                 .await
                 .unwrap_err(),
             store
-                .reply(1, thread.id, "bob", &over, 5)
+                .reply(1, thread.id, "bob", &over, 5, None)
                 .await
                 .unwrap_err(),
         ] {
@@ -1628,12 +1666,12 @@ mod tests {
         // Exactly at the cap is accepted whole, for both create and reply.
         let at_cap = "y".repeat(MAX_COMMENT_BYTES);
         let at_cap_thread = store
-            .create_thread(1, "ada", None, &at_cap, 6)
+            .create_thread(1, "ada", None, &at_cap, 6, None)
             .await
             .unwrap();
         assert_eq!(at_cap_thread.posts[0].body.len(), MAX_COMMENT_BYTES);
         let replied = store
-            .reply(1, thread.id, "bob", &at_cap, 7)
+            .reply(1, thread.id, "bob", &at_cap, 7, None)
             .await
             .unwrap()
             .unwrap();
@@ -1656,34 +1694,44 @@ mod tests {
                 Some(line_anchor("src/a.rs", Some(1), Some(1))),
                 "root",
                 1,
+                None,
             )
             .await
             .unwrap();
-        store.reply(1, t1.id, "bob", "bob post", 2).await.unwrap();
-        store.reply(1, t1.id, "ada", "ada again", 3).await.unwrap();
+        store
+            .reply(1, t1.id, "bob", "bob post", 2, None)
+            .await
+            .unwrap();
+        store
+            .reply(1, t1.id, "ada", "ada again", 3, None)
+            .await
+            .unwrap();
         // Thread 2: bob opens, ada replies -> keeps bob's root.
         let t2 = store
-            .create_thread(1, "bob", None, "bob root", 4)
+            .create_thread(1, "bob", None, "bob root", 4, None)
             .await
             .unwrap();
-        store.reply(1, t2.id, "ada", "ada reply", 5).await.unwrap();
+        store
+            .reply(1, t2.id, "ada", "ada reply", 5, None)
+            .await
+            .unwrap();
         // Thread 3: carol only -> untouched.
         let t3 = store
-            .create_thread(1, "carol", None, "carol root", 6)
+            .create_thread(1, "carol", None, "carol root", 6, None)
             .await
             .unwrap();
         let t3 = store
-            .reply(1, t3.id, "carol", "carol reply", 7)
+            .reply(1, t3.id, "carol", "carol reply", 7, None)
             .await
             .unwrap()
             .unwrap();
         // PR 2 thread: bob opens, ada replies -> rewritten too.
         let other = store
-            .create_thread(2, "bob", None, "other root", 8)
+            .create_thread(2, "bob", None, "other root", 8, None)
             .await
             .unwrap();
         store
-            .reply(2, other.id, "ada", "ada on pr 2", 9)
+            .reply(2, other.id, "ada", "ada on pr 2", 9, None)
             .await
             .unwrap();
 
@@ -1728,7 +1776,7 @@ mod tests {
         // allocator reads stored ids rather than a counter; a deleted HIGHEST
         // id would let the next create reuse it (a known residual).
         let fresh = store
-            .create_thread(1, "ada", None, "new after cascade", 10)
+            .create_thread(1, "ada", None, "new after cascade", 10, None)
             .await
             .unwrap();
         assert_eq!(fresh.id, 4);
@@ -1743,14 +1791,17 @@ mod tests {
     async fn test_clear_threads_in_leaves_seq_gaps_and_a_reply_does_not_reuse_the_gap() {
         let (_tmp, store) = store().await;
         let thread = store
-            .create_thread(1, "dave", None, "root", 1)
+            .create_thread(1, "dave", None, "root", 1, None)
             .await
             .unwrap();
         store
-            .reply(1, thread.id, "erin", "middle", 2)
+            .reply(1, thread.id, "erin", "middle", 2, None)
             .await
             .unwrap();
-        store.reply(1, thread.id, "dave", "last", 3).await.unwrap();
+        store
+            .reply(1, thread.id, "dave", "last", 3, None)
+            .await
+            .unwrap();
 
         let txn = store.db.begin_write().unwrap();
         assert_eq!(ReviewStore::clear_threads_in(&txn, "erin").unwrap(), 1);
@@ -1768,7 +1819,7 @@ mod tests {
             "seq orders the posts; a removed post leaves a gap, no renumber"
         );
         let replied = store
-            .reply(1, thread.id, "dave", "after", 4)
+            .reply(1, thread.id, "dave", "after", 4, None)
             .await
             .unwrap()
             .unwrap();
@@ -1787,17 +1838,17 @@ mod tests {
         let (_tmp, store) = store().await;
         assert!(store.list_threads(1).await.unwrap().is_empty());
         assert!(store
-            .reply(1, 1, "bob", "nowhere", 1)
+            .reply(1, 1, "bob", "nowhere", 1, None)
             .await
             .unwrap()
             .is_none());
         assert!(store
-            .resolve_thread(1, 1, true, "bob", 2)
+            .resolve_thread(1, 1, true, "bob", 2, None)
             .await
             .unwrap()
             .is_none());
         let thread = store
-            .create_thread(1, "ada", None, "first", 3)
+            .create_thread(1, "ada", None, "first", 3, None)
             .await
             .unwrap();
         assert_eq!(thread.id, 1);
@@ -1809,12 +1860,12 @@ mod tests {
         // One thread holds at most MAX_THREAD_POSTS posts, opening post
         // included; a refusal stores nothing and consumes no seq.
         let thread = store
-            .create_thread(1, "ada", None, "root", 1)
+            .create_thread(1, "ada", None, "root", 1, None)
             .await
             .unwrap();
         for i in 2..=(MAX_THREAD_POSTS as i64) {
             store
-                .reply(1, thread.id, "bob", "post", i)
+                .reply(1, thread.id, "bob", "post", i, None)
                 .await
                 .unwrap()
                 .unwrap();
@@ -1826,6 +1877,7 @@ mod tests {
                 "bob",
                 "one too many",
                 MAX_THREAD_POSTS as i64 + 2,
+                None,
             )
             .await
             .unwrap_err();
@@ -1838,16 +1890,16 @@ mod tests {
         // A PR holds at most MAX_THREADS_PER_PR threads.
         for i in 0..(MAX_THREADS_PER_PR - 1) {
             store
-                .create_thread(2, "ada", None, "t", i as i64)
+                .create_thread(2, "ada", None, "t", i as i64, None)
                 .await
                 .unwrap();
         }
         store
-            .create_thread(2, "ada", None, "the last allowed", 0)
+            .create_thread(2, "ada", None, "the last allowed", 0, None)
             .await
             .unwrap();
         let error = store
-            .create_thread(2, "ada", None, "one too many", 1)
+            .create_thread(2, "ada", None, "one too many", 1, None)
             .await
             .unwrap_err();
         let message = refusal_message(&error).unwrap();
@@ -1869,7 +1921,7 @@ mod tests {
         let mut anchor = line_anchor("src/a.rs", Some(1), None);
         anchor.line_text = long;
         let thread = store
-            .create_thread(1, "ada", Some(anchor), "t", 1)
+            .create_thread(1, "ada", Some(anchor), "t", 1, None)
             .await
             .unwrap();
         let text = thread.anchor.unwrap().line_text;
@@ -1883,7 +1935,7 @@ mod tests {
         let mut anchor = line_anchor("src/a.rs", Some(1), None);
         anchor.line_text = "字".repeat(MAX_LINE_TEXT_BYTES);
         let thread = store
-            .create_thread(1, "ada", Some(anchor), "cjk", 3)
+            .create_thread(1, "ada", Some(anchor), "cjk", 3, None)
             .await
             .unwrap();
         let text = thread.anchor.unwrap().line_text;
@@ -1895,7 +1947,7 @@ mod tests {
         let mut anchor = line_anchor("src/a.rs", Some(2), None);
         anchor.line_text = "  let y = 2;  ".to_string();
         let thread = store
-            .create_thread(1, "ada", Some(anchor), "t2", 2)
+            .create_thread(1, "ada", Some(anchor), "t2", 2, None)
             .await
             .unwrap();
         assert_eq!(thread.anchor.unwrap().line_text, "let y = 2;");
@@ -1906,32 +1958,35 @@ mod tests {
         let (_tmp, store) = store().await;
         // bob opens; ada resolves it without posting anywhere.
         let resolved_only = store
-            .create_thread(1, "bob", None, "root", 1)
+            .create_thread(1, "bob", None, "root", 1, None)
             .await
             .unwrap();
         store
-            .resolve_thread(1, resolved_only.id, true, "ada", 2)
+            .resolve_thread(1, resolved_only.id, true, "ada", 2, None)
             .await
             .unwrap()
             .unwrap();
         // A thread ada resolved and posted in: her post goes, it reopens.
         let posted = store
-            .create_thread(1, "bob", None, "root2", 3)
+            .create_thread(1, "bob", None, "root2", 3, None)
             .await
             .unwrap();
-        store.reply(1, posted.id, "ada", "ada's", 4).await.unwrap();
         store
-            .resolve_thread(1, posted.id, true, "ada", 5)
+            .reply(1, posted.id, "ada", "ada's", 4, None)
+            .await
+            .unwrap();
+        store
+            .resolve_thread(1, posted.id, true, "ada", 5, None)
             .await
             .unwrap()
             .unwrap();
         // carol resolved a thread: untouched.
         let carols = store
-            .create_thread(1, "bob", None, "root3", 6)
+            .create_thread(1, "bob", None, "root3", 6, None)
             .await
             .unwrap();
         store
-            .resolve_thread(1, carols.id, true, "carol", 7)
+            .resolve_thread(1, carols.id, true, "carol", 7, None)
             .await
             .unwrap()
             .unwrap();

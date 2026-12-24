@@ -315,7 +315,7 @@ describe("rpc gateway adapter", () => {
     // rotation), not its value.
     const minted = { user: { ...USER, name: "dana" }, token: "f".repeat(64), created: true, note: "store it now" };
     const rotated = { ...minted, token: "e".repeat(64), created: false, user: { ...minted.user, role: "admin" } };
-    const removed = { deleted: true, cleared: { assignee: 1, reviewers: 2, verdicts: 0, comments: 3 } };
+    const removed = { deleted: true, cleared: { assignee: 1, reviewers: 2, verdicts: 0, comments: 3, threads: 0 } };
     hub.respond = canned({ "users.create": minted, "users.delete": removed }, null);
     const rpc = createRpcGateway("http://noa.test");
     await expect(rpc.createUser({ name: "dana", role: "reader" })).resolves.toEqual(minted);

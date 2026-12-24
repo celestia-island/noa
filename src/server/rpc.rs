@@ -52,6 +52,10 @@
 //! | prs.reviews.list | -- | read |
 //! | prs.review.submit | -- | write |
 //! | prs.review.summary | -- | read |
+//! | prs.threads.list | -- | read |
+//! | prs.threads.create | -- | write |
+//! | prs.threads.reply | -- | write |
+//! | prs.threads.resolve | -- | write |
 //! | prs.mergeStatus | -- | read |
 //! | labels.list | -- | read |
 //! | labels.create | -- | write |
@@ -101,19 +105,46 @@
 //! [diff_file] names the caps), so the console reads a change where the
 //! file list already names it.
 //!
-//! The five review rows have NO REST twin either (the REST lane gates the
+//! The nine review rows have NO REST twin either (the REST lane gates the
 //! merge through the shared `merge_pr` handler; the review records are
 //! this lane's). They read and write the review store directly, and the
-//! two write rows take their author from the CONNECTION identity (`me`'s
-//! source) -- a comment or verdict is always attributed to the name the
-//! credential resolved to, never to a client-supplied one and never to a
-//! token. `prs.review.summary` resolves the same policy the merge gate
+//! write rows take their author from the CONNECTION identity (`me`'s
+//! source) -- a comment, verdict, thread post or resolution is always
+//! attributed to the name the credential resolved to, never to a
+//! client-supplied one and never to a token. `prs.review.summary` resolves
+//! the same policy the merge gate
 //! reads (the BASE workspace head's `.noa/policy.toml` -- the trunk the
 //! merge lands on, not the author's branch), so the gate the console states
 //! is the gate the merge enforces; its `blocking` list is the server's own
 //! human-readable reasons, and an unreadable base policy is reported as a
 //! closed gate (`required: null`) rather than as no gate at all. Verdicts
-//! and comments are refused on a request that is no longer open.
+//! comments and thread writes are refused on a request that is no longer
+//! open; the reads (comments, reviews, threads, summary, merge status) work
+//! for closed and merged requests too.
+//!
+//! The inline review threads (`prs.threads.*`): a thread is an optional
+//! anchor (path + 1-based base/head lines + the head tree it was opened on)
+//! plus its posts. `prs.threads.list` answers every thread of the PR beside
+//! the current head tree hash of the diff pair (the merge snapshot's tree
+//! for a merged PR whose merge snapshot is on file, otherwise the head
+//! workspace tip's tree -- the same identity `PrReview.head` stores; an
+//! empty value means the empty-snapshot sentinel); the client derives
+//! `outdated` by comparing each anchor's `head_tree` with it, exactly as the
+//! merge gate judges an approval. `prs.threads.create` validates on the wire
+//! before the store runs: a sentinel (empty) head refuses an anchored thread,
+//! the anchor's `head_tree` must equal the current head tree (a moved head is INVALID_PARAMS with nothing written), and its
+//! `path` must be one of the diff pair's changed paths; the store checks at
+//! least one 1-based line, the post body rule and the caps. An anchor's
+//! `line_text` is accepted optionally from the caller and is display-only
+//! (trimmed and capped; never derived or verified against the diff; absent
+//! = unknown). `prs.threads.reply` appends a post to an existing thread
+//! (outdated or resolved threads may still be replied to and a reply never
+//! auto-unresolves) and `prs.threads.resolve` sets or clears the resolution
+//! with the connection identity as `resolved_by`. Thread writes append
+//! `thread.created` / `thread.replied` / `thread.resolved` / `thread.reopened` on the request
+//! subject in the SAME write transaction as the thread row (an idempotent
+//! resolve changes no row and appends no event); all three are writes and
+//! the list is a read.
 //!
 //! Both the verdict write and the summary read the PR head workspace's
 //! CURRENT tip: a verdict is stamped with that head's tree hash, so an
@@ -236,8 +267,9 @@
 //! reserved name `bootstrap` (the identity that is never a registry row),
 //! is INVALID_PARAMS naming it and writes nothing. `users.delete { name }`
 //! replays the cascade above and answers `{ deleted: true, cleared: {
-//! assignee, reviewers, verdicts, comments } }` -- the four counts the REST
-//! route's bare 204 drops; an unknown name (and `bootstrap`, which is not a
+//! assignee, reviewers, verdicts, comments, threads } }` -- the five counts
+//! the REST route's bare 204 drops; an unknown name (and `bootstrap`, which
+//! is not a
 //! row) is the typed 404. Both rows are Admin: the guard refuses a reader
 //! AND an operator before any handler runs. Each write appends its event
 //! (`user.created` for a NEW row only -- a rotation appends nothing -- and
@@ -392,6 +424,7 @@
 //! the browser. The kinds are stable strings (`merge_request.created` /
 //! `.closed` / `.merged`, `review.submitted`, `comment.created` -- ONE
 //! kind, the subject says whether it is a request's or an issue's --
+//! `thread.created` / `.replied` / `.resolved` / `.reopened`,
 //! `issue.created` / `.updated` / `.closed` / `.reopened`, `label.created`
 //! / `.deleted`, `milestone.created` / `.updated` / `.deleted`,
 //! `assignee.set`, `reviewers.set`, `user.created` / `.deleted`); each
@@ -529,7 +562,10 @@ use super::{
     pr_people::{self, MAX_REVIEWERS},
     pr_store::{self, PeopleCascade, PrFilters, PrRecord},
     repo_registry::{self, RegisterRepoBody, RepoDeleteError, RepoEntry},
-    review_store::{tally, PrComment, PrReview, ReviewGate, ReviewVerdict},
+    review_store::{
+        refusal_message, tally, PrComment, PrReview, PrThread, ReviewGate, ReviewVerdict,
+        ThreadAnchor,
+    },
     run_registry::{self, ListRunsParams, RunRecord},
     snapshot_export::{self, ExportRefusal},
     user_registry::{self, Identity, UserRecord},
@@ -599,7 +635,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 67] = [
+pub const METHOD_TABLE: [(&str, Capability); 71] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -657,6 +693,14 @@ pub const METHOD_TABLE: [(&str, Capability); 67] = [
     ("prs.reviews.list", Capability::Read),
     ("prs.review.submit", Capability::Write),
     ("prs.review.summary", Capability::Read),
+    // The inline review threads (slice 7k): reading a PR's threads is part
+    // of the read surface; opening one, replying and resolving are writes,
+    // attributed to the connection identity. `threads.list` also answers
+    // for merged and closed requests; the three writes require an open one.
+    ("prs.threads.list", Capability::Read),
+    ("prs.threads.create", Capability::Write),
+    ("prs.threads.reply", Capability::Write),
+    ("prs.threads.resolve", Capability::Write),
     // The merge preview (slice 5b): the same gate `prs.merge` enforces,
     // reported check by check without the writes. A read.
     ("prs.mergeStatus", Capability::Read),
@@ -1207,6 +1251,49 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                 async move {
                     let params: PrNumberParams = parse_params(ctx.params)?;
                     review_summary_rpc(&state, params).await
+                }
+            }
+        })
+        .method_ctx("prs.threads.list", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: PrNumberParams = parse_params(ctx.params)?;
+                    threads_list(&state, params).await
+                }
+            }
+        })
+        .method_ctx("prs.threads.create", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let author = connection_name(&ctx)?;
+                    let params: PrThreadCreateParams = parse_params(ctx.params)?;
+                    thread_create(&state, params, &author).await
+                }
+            }
+        })
+        .method_ctx("prs.threads.reply", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let author = connection_name(&ctx)?;
+                    let params: PrThreadReplyParams = parse_params(ctx.params)?;
+                    thread_reply(&state, params, &author).await
+                }
+            }
+        })
+        .method_ctx("prs.threads.resolve", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let author = connection_name(&ctx)?;
+                    let params: PrThreadResolveParams = parse_params(ctx.params)?;
+                    thread_resolve(&state, params, &author).await
                 }
             }
         })
@@ -2006,6 +2093,109 @@ pub struct PrCommentsListResult {
     pub comments: Vec<PrComment>,
 }
 
+/// One inline anchor on `prs.threads.create`: a changed path, the 1-based
+/// lines on the base (`old_line`) and/or head (`new_line`) side, and the
+/// head tree the caller is viewing.
+///
+/// `head_tree` must equal the PR's current head tree hash -- the value
+/// `diff.pr` / `prs.threads.list` answer -- or the create is refused with
+/// INVALID_PARAMS and nothing is written. `line_text` is optional and
+/// display-only: the store trims and caps it (at `MAX_LINE_TEXT_BYTES`); it is never derived or checked
+/// against the diff (absent = unknown).
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/thread_anchor_input.ts"
+)]
+pub struct ThreadAnchorInput {
+    /// The changed path, repo-relative (the diff's own path spelling).
+    pub path: String,
+    /// Base-side line, 1-based; absent or `null` for an addition.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub old_line: Option<u32>,
+    /// Head-side line, 1-based; absent or `null` for a deletion.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub new_line: Option<u32>,
+    /// The head tree the console is viewing; must equal the current one.
+    pub head_tree: String,
+    /// The commented line's text at anchor time, display-only; absent = unknown.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub line_text: Option<String>,
+}
+
+/// prs.threads.list result: the current head tree hash of the diff pair and
+/// every thread of the PR, ordered by id.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_threads_list_result.ts"
+)]
+pub struct PrThreadsListResult {
+    /// The tree hash of the head side of the current diff pair (the merge
+    /// snapshot's tree for a merged PR whose merge snapshot is on file,
+    /// otherwise the head workspace tip's tree): a thread is outdated when
+    /// its anchor's `head_tree` differs from this.
+    pub head_tree: String,
+    /// Every thread of the PR, ordered by id (creation order).
+    pub threads: Vec<PrThread>,
+}
+
+/// prs.threads.create params: the ticket, the opening post and an optional
+/// inline anchor (`null` / absent = a PR-level thread).
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_thread_create_params.ts"
+)]
+pub struct PrThreadCreateParams {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// The opening post: trimmed, non-empty, at most [MAX_COMMENT_BYTES].
+    pub body: String,
+    /// Where the thread hangs; absent or `null` = a PR-level thread.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub anchor: Option<ThreadAnchorInput>,
+}
+
+/// prs.threads.reply params: the ticket, the thread and the reply body.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_thread_reply_params.ts"
+)]
+pub struct PrThreadReplyParams {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// Thread id on that PR.
+    #[ts(type = "number")]
+    pub thread: u64,
+    /// The reply: trimmed, non-empty, at most [MAX_COMMENT_BYTES].
+    pub body: String,
+}
+
+/// prs.threads.resolve params: the ticket, the thread and the target state.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_thread_resolve_params.ts"
+)]
+pub struct PrThreadResolveParams {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// Thread id on that PR.
+    #[ts(type = "number")]
+    pub thread: u64,
+    /// `true` resolves the thread; `false` clears the resolution.
+    pub resolved: bool,
+}
+
 /// prs.review.submit params: the ticket plus the verdict.
 #[derive(Debug, Deserialize, ts_rs::TS)]
 #[ts(
@@ -2744,7 +2934,7 @@ pub struct UserDeleteParams {
     pub name: String,
 }
 
-/// users.delete result: the cascade's four counts ride the answer, where
+/// users.delete result: the cascade's five counts ride the answer, where
 /// the REST route's bare 204 drops them, so the console can say what the
 /// delete cleared.
 #[derive(Debug, Serialize, ts_rs::TS)]
@@ -3000,6 +3190,11 @@ pub struct DiffPrResult {
     pub base: String,
     /// Snapshot id the diff ends at.
     pub head: String,
+    /// The head snapshot's tree hash -- the identity `PrReview.head` stores
+    /// and a thread anchor's `head_tree` is judged against; for a merged PR
+    /// whose merge snapshot is on file, the merge snapshot's tree. Empty
+    /// when the head is the empty-snapshot sentinel.
+    pub head_tree: String,
     /// Where that pair came from; see [DiffPrSource].
     pub source: DiffPrSource,
     /// Changed paths, sorted by path.
@@ -3896,6 +4091,64 @@ async fn read_blob_capped<O: ObjectStore>(store: &O, hash: &str) -> Result<Vec<u
     }
 }
 
+/// What `diff.pr` answers for one PR: the snapshot pair, where it came
+/// from, the head side's tree hash and the changed files.
+struct PrDiff {
+    base: SnapshotId,
+    head: SnapshotId,
+    source: DiffPrSource,
+    head_tree: String,
+    files: Vec<FileDiffWire>,
+}
+
+/// Compute the diff answer for a PR: the pair [diff_pr_pair] selects, the
+/// changed paths between their trees, and the head side's tree hash -- the
+/// identity `PrReview.head` stores and a thread anchor's `head_tree` is
+/// judged against (empty for the empty-snapshot sentinel).
+async fn pr_diff(state: &AppState, record: &PrRecord) -> Result<PrDiff, JsonRpcError> {
+    let number = record.number;
+    let snapshot_store = state
+        .snapshot_store()
+        .map_err(|error| internal_error("diff.pr snapshot store", error))?;
+    let object_store = state
+        .object_store()
+        .map_err(|error| internal_error("diff.pr object store", error))?;
+    let (base_id, head_id, source) = diff_pr_pair(state, &snapshot_store, record).await?;
+    let base_label = format!("base snapshot of pull request #{number}");
+    let head_label = format!("head snapshot of pull request #{number}");
+    let base_entries =
+        snapshot_tree_entries(&snapshot_store, &object_store, &base_id, &base_label).await?;
+    let head_entries =
+        snapshot_tree_entries(&snapshot_store, &object_store, &head_id, &head_label).await?;
+    let files = changed_paths(&object_store, &base_entries, &head_entries).await;
+    let head_tree = snapshot_tree_hash(&snapshot_store, &head_id, &head_label)
+        .await?
+        .unwrap_or_default();
+    Ok(PrDiff {
+        base: base_id,
+        head: head_id,
+        source,
+        head_tree,
+        files,
+    })
+}
+
+/// The head side's tree hash of the pair `diff.pr` answers for one PR: the
+/// merge snapshot's tree for a merged PR whose merge snapshot is on file
+/// (what actually landed), otherwise the head workspace tip's snapshot tree.
+/// `prs.threads.list` compares thread anchors against it; `diff.pr` answers
+/// the same value.
+async fn pr_diff_head_tree(state: &AppState, record: &PrRecord) -> Result<String, JsonRpcError> {
+    let snapshot_store = state
+        .snapshot_store()
+        .map_err(|error| internal_error("diff.pr snapshot store", error))?;
+    let (_, head_id, _) = diff_pr_pair(state, &snapshot_store, record).await?;
+    let label = format!("head snapshot of pull request #{}", record.number);
+    Ok(snapshot_tree_hash(&snapshot_store, &head_id, &label)
+        .await?
+        .unwrap_or_default())
+}
+
 /// `diff.pr`: which two snapshots the PR's changed files are measured
 /// between.
 ///
@@ -3906,7 +4159,8 @@ async fn read_blob_capped<O: ObjectStore>(store: &O, hash: &str) -> Result<Vec<u
 /// cannot drift when the head workspace advances afterwards. The result says
 /// which pair it used ([DiffPrSource]) and carries both snapshot ids, so the
 /// client can label the diff and hand the ids to `diff.snapshots` /
-/// `snapshots.get` without a second lookup.
+/// `snapshots.get` without a second lookup. `head_tree` is the tree hash of
+/// the head snapshot the pair ends at (the identity thread anchors bind to).
 async fn diff_pr(state: &AppState, params: DiffPrParams) -> Result<Value, JsonRpcError> {
     let number = params.number;
     let record = match state.pr_store.get(number).await {
@@ -3914,27 +4168,15 @@ async fn diff_pr(state: &AppState, params: DiffPrParams) -> Result<Value, JsonRp
         Ok(None) => return Err(not_found_error(format!("pull request #{number} not found"))),
         Err(error) => return Err(internal_error("diff.pr record read", error)),
     };
-    let snapshot_store = state
-        .snapshot_store()
-        .map_err(|error| internal_error("diff.pr snapshot store", error))?;
-    let object_store = state
-        .object_store()
-        .map_err(|error| internal_error("diff.pr object store", error))?;
-    let (base_id, head_id, source) = diff_pr_pair(state, &snapshot_store, &record).await?;
-    let base_label = format!("base snapshot of pull request #{number}");
-    let head_label = format!("head snapshot of pull request #{number}");
-    let base_entries =
-        snapshot_tree_entries(&snapshot_store, &object_store, &base_id, &base_label).await?;
-    let head_entries =
-        snapshot_tree_entries(&snapshot_store, &object_store, &head_id, &head_label).await?;
-    let files = changed_paths(&object_store, &base_entries, &head_entries).await;
+    let diff = pr_diff(state, &record).await?;
     wire_result(
         &DiffPrResult {
             number,
-            base: base_id.0,
-            head: head_id.0,
-            source,
-            files,
+            base: diff.base.0,
+            head: diff.head.0,
+            head_tree: diff.head_tree,
+            source: diff.source,
+            files: diff.files,
         },
         "diff.pr",
     )
@@ -4560,7 +4802,7 @@ async fn repo_delete(state: &AppState, params: RepoNameParams) -> Result<Value, 
 
 // --- review: comments and verdicts -----------------------------------------
 //
-// The five review methods have no REST handler to replay (the REST lane
+// The nine review methods have no REST handler to replay (the REST lane
 // meets the review model only as the merge gate inside `merge_pr`). They
 // read and write the review store directly, under the conventions above:
 // ONE named params object in, a [wire_result]-typed struct out, a typed 404
@@ -4590,8 +4832,8 @@ async fn review_target(state: &AppState, number: u64) -> Result<PrRecord, JsonRp
 }
 
 /// The PR a WRITE names, which must still be open: a merged or closed
-/// request is immutable history and collects no new verdicts or comments
-/// (its discussion stays readable). The refusal is a params error -- the
+/// request is immutable history and collects no new verdicts, comments or
+/// thread posts (its discussion stays readable). The refusal is a params error -- the
 /// caller asked for a write the record's state does not admit.
 async fn open_review_target(state: &AppState, number: u64) -> Result<PrRecord, JsonRpcError> {
     let record = review_target(state, number).await?;
@@ -4602,6 +4844,16 @@ async fn open_review_target(state: &AppState, number: u64) -> Result<PrRecord, J
         )));
     }
     Ok(record)
+}
+
+/// Map a review-store write failure: a `ReviewRefusal` is the caller's to
+/// fix (INVALID_PARAMS carrying the store's own message); any other fault is
+/// the constant internal error.
+fn review_write_error(context: &str, error: anyhow::Error) -> JsonRpcError {
+    match refusal_message(&error) {
+        Some(message) => JsonRpcError::invalid_params(&message),
+        None => internal_error(context, error),
+    }
 }
 
 /// `prs.comments.list`: the comments of the PR, oldest first.
@@ -4749,6 +5001,170 @@ async fn review_summary_rpc(
         },
         "prs.review.summary",
     )
+}
+
+/// `prs.threads.list`: every thread of the PR, ordered by id, plus the
+/// current head tree hash of the diff pair. Works for closed and merged PRs
+/// like `prs.comments.list`; the client derives `outdated` by comparing a
+/// thread's `anchor.head_tree` with the returned `head_tree`.
+async fn threads_list(state: &AppState, params: PrNumberParams) -> Result<Value, JsonRpcError> {
+    let record = review_target(state, params.number).await?;
+    let head_tree = pr_diff_head_tree(state, &record).await?;
+    let threads = state
+        .review_store
+        .list_threads(params.number)
+        .await
+        .map_err(|error| internal_error("prs.threads.list read", error))?;
+    wire_result(
+        &PrThreadsListResult { head_tree, threads },
+        "prs.threads.list",
+    )
+}
+
+/// `prs.threads.create`: open a thread as the connection identity. The
+/// request must be open. Without an anchor the thread is PR-level; with one,
+/// a head that is the empty-snapshot sentinel is refused outright (an anchor
+/// minted on the empty tree would never read as outdated), its `head_tree`
+/// must equal the PR's current head tree (a stale view is
+/// refused with INVALID_PARAMS and nothing is written) and its `path` must be
+/// one of the diff pair's changed paths. The store checks the anchor's line
+/// invariant, the post body rule and the caps. `line_text` is accepted
+/// optionally from the caller and is display-only (the store trims and caps
+/// it; the server never derives or verifies it against the diff). The stored
+/// anchor carries the validated `head_tree`; `thread.created` rides the same
+/// write transaction as the thread row.
+async fn thread_create(
+    state: &AppState,
+    params: PrThreadCreateParams,
+    author: &str,
+) -> Result<Value, JsonRpcError> {
+    let record = open_review_target(state, params.number).await?;
+    let anchor = match params.anchor {
+        Some(input) => {
+            let diff = pr_diff(state, &record).await?;
+            // A sentinel head ("" -- the head workspace has no snapshots yet)
+            // cannot anchor a thread: an empty head_tree is the stored
+            // "legacy / unknown" spelling, and an anchor minted with it would
+            // never read as outdated. Refuse before the equality check.
+            if diff.head_tree.is_empty() {
+                return Err(JsonRpcError::invalid_params(
+                    "head has no snapshot yet: a thread cannot be anchored to it",
+                ));
+            }
+            if input.head_tree != diff.head_tree {
+                return Err(JsonRpcError::invalid_params(
+                    "head has moved: the anchor's head_tree is not the current head tree; reload",
+                ));
+            }
+            let path = input.path.trim();
+            if !diff.files.iter().any(|file| file.path == path) {
+                return Err(JsonRpcError::invalid_params(&format!(
+                    "path '{}' is not one of this pull request's changed paths",
+                    echo_path(path)
+                )));
+            }
+            Some(ThreadAnchor {
+                path: input.path,
+                old_line: input.old_line,
+                new_line: input.new_line,
+                head_tree: diff.head_tree,
+                line_text: input.line_text.unwrap_or_default(),
+            })
+        }
+        None => None,
+    };
+    let now = jiff::Timestamp::now().as_microsecond();
+    let thread = state
+        .review_store
+        .create_thread(
+            params.number,
+            author,
+            anchor,
+            &params.body,
+            now,
+            Some(EventHook::new(EventKind::ThreadCreated, author)),
+        )
+        .await
+        .map_err(|error| review_write_error("prs.threads.create write", error))?;
+    wire_result(&thread, "prs.threads.create")
+}
+
+/// `prs.threads.reply`: append a post to a thread as the connection
+/// identity. The request must be open; an unknown thread id is the typed 404
+/// (nothing written). A reply on an outdated or resolved thread is allowed
+/// and never auto-unresolves it; the body follows the comment rule and a
+/// reply past `MAX_THREAD_POSTS` is refused. `thread.replied`
+/// rides the same write transaction as the thread row.
+async fn thread_reply(
+    state: &AppState,
+    params: PrThreadReplyParams,
+    author: &str,
+) -> Result<Value, JsonRpcError> {
+    open_review_target(state, params.number).await?;
+    let now = jiff::Timestamp::now().as_microsecond();
+    let updated = state
+        .review_store
+        .reply(
+            params.number,
+            params.thread,
+            author,
+            &params.body,
+            now,
+            Some(EventHook::new(EventKind::ThreadReplied, author)),
+        )
+        .await
+        .map_err(|error| review_write_error("prs.threads.reply write", error))?;
+    let Some(thread) = updated else {
+        return Err(not_found_error(format!(
+            "thread #{} of pull request #{} not found",
+            params.thread, params.number
+        )));
+    };
+    wire_result(&thread, "prs.threads.reply")
+}
+
+/// `prs.threads.resolve`: resolve or unresolve a thread as the connection
+/// identity (any write-capable identity). The request must be open; an
+/// unknown thread id is the typed 404. Resolving records the connection
+/// identity as `resolved_by` and the time; `resolved: false` clears both.
+/// The call is idempotent: a thread already in the requested state keeps its
+/// stored resolver and time, and a no-op appends no event. `thread.resolved`
+/// (or `thread.reopened` for `resolved: false`) rides the same write
+/// transaction as the changed thread row -- the audit feed must say what
+/// happened, not its opposite.
+async fn thread_resolve(
+    state: &AppState,
+    params: PrThreadResolveParams,
+    author: &str,
+) -> Result<Value, JsonRpcError> {
+    open_review_target(state, params.number).await?;
+    let now = jiff::Timestamp::now().as_microsecond();
+    let updated = state
+        .review_store
+        .resolve_thread(
+            params.number,
+            params.thread,
+            params.resolved,
+            author,
+            now,
+            Some(EventHook::new(
+                if params.resolved {
+                    EventKind::ThreadResolved
+                } else {
+                    EventKind::ThreadReopened
+                },
+                author,
+            )),
+        )
+        .await
+        .map_err(|error| review_write_error("prs.threads.resolve write", error))?;
+    let Some(thread) = updated else {
+        return Err(not_found_error(format!(
+            "thread #{} of pull request #{} not found",
+            params.thread, params.number
+        )));
+    };
+    wire_result(&thread, "prs.threads.resolve")
 }
 
 /// `prs.mergeStatus`: the merge gate previewed -- the SAME evaluation
@@ -5422,7 +5838,7 @@ async fn user_create(
 }
 
 /// `users.delete`: delete the account and cascade every record that named
-/// it in one write transaction; the answer carries the four counts. An
+/// it in one write transaction; the answer carries the five counts. An
 /// unknown name is the typed 404 -- and so is `bootstrap`, which is never a
 /// row. The `user.deleted` event rides the registry's transaction.
 async fn user_delete(
@@ -7539,6 +7955,17 @@ mod tests {
         assert_eq!(result["source"], "merge-snapshot");
         assert_eq!(result["base"].as_str(), Some(base_snap.0.as_str()));
         assert_eq!(result["head"].as_str(), Some(merge_snap.0.as_str()));
+        let merge = state
+            .snapshot_store()
+            .unwrap()
+            .get(&merge_snap)
+            .await
+            .unwrap();
+        assert_eq!(
+            result["head_tree"].as_str(),
+            Some(merge.tree_hash.as_str()),
+            "the merged diff answers the merge snapshot's tree"
+        );
         assert_eq!(
             result_pairs(&result),
             vec![
@@ -7588,6 +8015,17 @@ mod tests {
         assert_eq!(result["source"], "head-tip");
         assert_eq!(result["base"].as_str(), Some(base_snap.0.as_str()));
         assert_eq!(result["head"].as_str(), Some(head_snap.0.as_str()));
+        let head = state
+            .snapshot_store()
+            .unwrap()
+            .get(&head_snap)
+            .await
+            .unwrap();
+        assert_eq!(
+            result["head_tree"].as_str(),
+            Some(head.tree_hash.as_str()),
+            "the open diff answers the head tip's tree"
+        );
         assert_eq!(
             result_pairs(result),
             vec![
@@ -8549,7 +8987,7 @@ mod tests {
         assert_eq!(split_path("src/"), ("src", ""));
     }
 
-    /// All seven browse methods, the two repo-ref reads and the four review
+    /// All seven browse methods, the two repo-ref reads and the five review
     /// reads are Read: a reader token reaches the handler (the fixture ids
     /// are absent on purpose, so the answer must be the handler's typed
     /// 404/result, never the guard's AUTH_ERROR).
@@ -8574,6 +9012,7 @@ mod tests {
             ("prs.comments.list", json!({ "number": 999 })),
             ("prs.reviews.list", json!({ "number": 999 })),
             ("prs.review.summary", json!({ "number": 999 })),
+            ("prs.threads.list", json!({ "number": 999 })),
             ("prs.mergeStatus", json!({ "number": 999 })),
             ("prs.labels.list", json!({ "number": 999 })),
             ("repos.refs.list", json!({ "repo": "missing-repo" })),
@@ -8711,6 +9150,7 @@ mod tests {
             "prs.comments.list",
             "prs.reviews.list",
             "prs.review.summary",
+            "prs.threads.list",
             "prs.mergeStatus",
             "labels.list",
             "prs.labels.list",
@@ -8734,6 +9174,9 @@ mod tests {
         for method in [
             "prs.comments.create",
             "prs.review.submit",
+            "prs.threads.create",
+            "prs.threads.reply",
+            "prs.threads.resolve",
             "labels.create",
             "labels.delete",
             "prs.labels.set",
@@ -8875,6 +9318,10 @@ mod tests {
             "prs.reviews.list",
             "prs.review.submit",
             "prs.review.summary",
+            "prs.threads.list",
+            "prs.threads.create",
+            "prs.threads.reply",
+            "prs.threads.resolve",
             "prs.mergeStatus",
             "labels.list",
             "labels.create",
@@ -8986,6 +9433,18 @@ mod tests {
                 "prs.review.submit",
                 json!({ "number": number, "verdict": "approved" }),
             ),
+            (
+                "prs.threads.create",
+                json!({ "number": number, "body": "hi" }),
+            ),
+            (
+                "prs.threads.reply",
+                json!({ "number": number, "thread": 1, "body": "hi" }),
+            ),
+            (
+                "prs.threads.resolve",
+                json!({ "number": number, "thread": 1, "resolved": true }),
+            ),
         ] {
             let (status, body) = post(&app, RPC_PATH, call(method, params), Some(&reader)).await;
             assert_eq!(status, StatusCode::OK, "{method}: {body}");
@@ -9029,6 +9488,19 @@ mod tests {
         assert_eq!(summary["required"], 0);
         assert_eq!(summary["can_merge"], true);
         assert_eq!(summary["blocking"].as_array().unwrap().len(), 0);
+
+        // The thread list is a read too: a reader sees the head tree and an
+        // empty thread list (no write above reached a handler).
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.threads.list", json!({ "number": number })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["threads"], json!([]), "{body}");
+        assert!(body["result"]["head_tree"].is_string(), "{body}");
 
         // An operator comments: the record carries the identity's name, the
         // body is trimmed, and the token never rides along.
@@ -9133,6 +9605,16 @@ mod tests {
                 json!({ "number": 999, "verdict": "approved" }),
             ),
             ("prs.review.summary", json!({ "number": 999 })),
+            ("prs.threads.list", json!({ "number": 999 })),
+            ("prs.threads.create", json!({ "number": 999, "body": "x" })),
+            (
+                "prs.threads.reply",
+                json!({ "number": 999, "thread": 1, "body": "x" }),
+            ),
+            (
+                "prs.threads.resolve",
+                json!({ "number": 999, "thread": 1, "resolved": true }),
+            ),
             ("prs.mergeStatus", json!({ "number": 999 })),
         ] {
             let (status, body) = post(&app, RPC_PATH, call(method, params), Some(TOKEN)).await;
@@ -9806,6 +10288,714 @@ mod tests {
                 "{method}: {body}"
             );
         }
+    }
+
+    // --- review threads: inline discussions (slice 7k) ---
+
+    /// One open PR whose diff changes three paths: `a.txt` (modified),
+    /// `added.txt` (added) and `gone.txt` (deleted).
+    async fn seed_changed_pr(state: &AppState) -> u64 {
+        let base_tree = put_tree(
+            state,
+            vec![blob_entry("a.txt", "old-a"), blob_entry("gone.txt", "gone")],
+        )
+        .await;
+        let head_tree = put_tree(
+            state,
+            vec![
+                blob_entry("a.txt", "new-a"),
+                blob_entry("added.txt", "added-c"),
+            ],
+        )
+        .await;
+        let base_snap = put_snapshot(state, &base_tree, "master", 1000).await;
+        let head_snap = put_snapshot(state, &head_tree, "feat-x", 2000).await;
+        put_workspace(state, "master", &base_snap).await;
+        put_workspace(state, "feat-x", &head_snap).await;
+        put_pr(state, &base_snap.0, "feat-x", "open", None).await
+    }
+
+    async fn diff_head_tree(app: &Router, number: u64) -> String {
+        body_get(app, "diff.pr", json!({ "number": number })).await["result"]["head_tree"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// A PR whose head has no snapshot yet answers `diff.pr` with the empty
+    /// head_tree sentinel. An anchor cannot be minted on that: the stored
+    /// "" is the legacy / unknown spelling and would never read as outdated.
+    /// The create is refused before the equality check and writes no row.
+    #[tokio::test]
+    async fn an_anchored_thread_is_refused_on_a_head_without_a_snapshot() {
+        let (_tmp, app, _reader, operator, state) = fixture_with_operator().await;
+        // The head workspace EXISTS but has no snapshot yet: its head is the
+        // `noa_empty` sentinel, which `diff.pr` spells as the empty tree. (A
+        // head workspace that does not exist at all is a 404 before this.)
+        // The BASE carries a file, so `a.txt` IS one of the pair's changed
+        // paths: without the sentinel guard the path check would pass and an
+        // anchor would be minted on the empty tree — this is the dangerous
+        // shape, not a path refusal in disguise.
+        let base_tree = put_tree(&state, vec![blob_entry("a.txt", "base-a")]).await;
+        let base_snap = put_snapshot(&state, &base_tree, "master", 100).await;
+        put_workspace(&state, "master", &base_snap).await;
+        put_workspace(&state, "fresh-head", &SnapshotId("noa_empty".to_string())).await;
+        let number = put_pr(&state, &base_snap.0, "fresh-head", "open", None).await;
+        let head_tree = diff_head_tree(&app, number).await;
+        assert_eq!(head_tree, "", "the sentinel head spells as the empty tree");
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.threads.create",
+                json!({
+                    "number": number,
+                    "body": "look",
+                    "anchor": { "path": "a.txt", "new_line": 1, "head_tree": "" },
+                }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("no snapshot yet"),
+            "{body}"
+        );
+        let listed = body_get(&app, "prs.threads.list", json!({ "number": number })).await
+            ["result"]["threads"]
+            .as_array()
+            .map(|rows| rows.len())
+            .unwrap_or(0);
+        assert_eq!(listed, 0, "a refused create writes no row");
+
+        // A PR-level thread (no anchor) still opens on such a head.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.threads.create",
+                json!({ "number": number, "body": "unanchored", "anchor": null }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("error").is_none(), "{body}");
+        assert_eq!(body["result"]["anchor"], JsonValue::Null);
+    }
+
+    /// The thread lane round trip: a reader lists, an operator opens an
+    /// anchored thread and the admin a PR-level one, replies, resolves and
+    /// unresolves; every write appends its event on the request subject (an
+    /// idempotent resolve appends nothing); replying to a resolved thread
+    /// keeps it resolved.
+    #[tokio::test]
+    async fn thread_roundtrip_lists_anchor_posts_and_appends_events() {
+        let (_tmp, app, _reader, operator, state) = fixture_with_operator().await;
+        let number = seed_changed_pr(&state).await;
+        let head_tree = diff_head_tree(&app, number).await;
+
+        let listed = body_get(&app, "prs.threads.list", json!({ "number": number })).await;
+        assert_eq!(listed["result"]["head_tree"], head_tree, "{listed}");
+        assert_eq!(listed["result"]["threads"], json!([]), "{listed}");
+
+        let created = write(
+            &app,
+            &operator,
+            "prs.threads.create",
+            json!({
+                "number": number,
+                "body": "  first look  ",
+                "anchor": {
+                    "path": "a.txt",
+                    "old_line": 1,
+                    "new_line": 1,
+                    "head_tree": head_tree,
+                    "line_text": "  let x = 1;  ",
+                },
+            }),
+        )
+        .await;
+        assert_eq!(created["id"], 1, "{created}");
+        assert_eq!(created["anchor"]["path"], "a.txt", "{created}");
+        assert_eq!(created["anchor"]["old_line"], 1, "{created}");
+        assert_eq!(created["anchor"]["new_line"], 1, "{created}");
+        assert_eq!(created["anchor"]["head_tree"], head_tree, "{created}");
+        assert_eq!(created["anchor"]["line_text"], "let x = 1;", "{created}");
+        assert_eq!(created["posts"][0]["seq"], 1, "{created}");
+        assert_eq!(created["posts"][0]["author"], "op", "{created}");
+        assert_eq!(created["posts"][0]["body"], "first look", "{created}");
+        assert_eq!(created["resolved_by"], JsonValue::Null, "{created}");
+
+        let pr_level = write(
+            &app,
+            TOKEN,
+            "prs.threads.create",
+            json!({ "number": number, "body": "pr-level question" }),
+        )
+        .await;
+        assert_eq!(pr_level["id"], 2, "{pr_level}");
+        assert_eq!(pr_level["anchor"], JsonValue::Null, "{pr_level}");
+        assert_eq!(pr_level["posts"][0]["author"], "bootstrap", "{pr_level}");
+
+        let listed = body_get(&app, "prs.threads.list", json!({ "number": number })).await;
+        let threads = listed["result"]["threads"].as_array().unwrap();
+        let ids: Vec<u64> = threads.iter().map(|t| t["id"].as_u64().unwrap()).collect();
+        assert_eq!(ids, [1, 2], "threads are listed in id order: {listed}");
+        assert_eq!(listed["result"]["head_tree"], head_tree, "{listed}");
+
+        let replied = write(
+            &app,
+            &operator,
+            "prs.threads.reply",
+            json!({ "number": number, "thread": 1, "body": "  more detail  " }),
+        )
+        .await;
+        assert_eq!(replied["posts"].as_array().unwrap().len(), 2, "{replied}");
+        assert_eq!(replied["posts"][1]["seq"], 2, "{replied}");
+        assert_eq!(replied["posts"][1]["author"], "op", "{replied}");
+        assert_eq!(replied["posts"][1]["body"], "more detail", "{replied}");
+        assert_eq!(replied["resolved_by"], JsonValue::Null, "{replied}");
+
+        let resolved = write(
+            &app,
+            &operator,
+            "prs.threads.resolve",
+            json!({ "number": number, "thread": 1, "resolved": true }),
+        )
+        .await;
+        assert_eq!(resolved["resolved_by"], "op", "{resolved}");
+        let resolved_us = resolved["resolved_us"].as_i64().unwrap();
+        assert!(resolved_us > 0, "{resolved}");
+
+        // An idempotent resolve writes nothing and appends no event.
+        let before = activity_log(&app, TOKEN).await.len();
+        let again = write(
+            &app,
+            TOKEN,
+            "prs.threads.resolve",
+            json!({ "number": number, "thread": 1, "resolved": true }),
+        )
+        .await;
+        assert_eq!(
+            again["resolved_by"], "op",
+            "the stored resolver stands: {again}"
+        );
+        assert_eq!(again["resolved_us"].as_i64(), Some(resolved_us), "{again}");
+        assert_eq!(
+            activity_log(&app, TOKEN).await.len(),
+            before,
+            "a no-op resolve appends no event"
+        );
+
+        // A reply on a resolved thread is allowed and does not unresolve it.
+        let replied = write(
+            &app,
+            TOKEN,
+            "prs.threads.reply",
+            json!({ "number": number, "thread": 1, "body": "thanks" }),
+        )
+        .await;
+        assert_eq!(replied["posts"].as_array().unwrap().len(), 3, "{replied}");
+        assert_eq!(replied["posts"][2]["author"], "bootstrap", "{replied}");
+        assert_eq!(replied["resolved_by"], "op", "{replied}");
+
+        let unresolved = write(
+            &app,
+            TOKEN,
+            "prs.threads.resolve",
+            json!({ "number": number, "thread": 1, "resolved": false }),
+        )
+        .await;
+        assert_eq!(unresolved["resolved_by"], JsonValue::Null, "{unresolved}");
+        assert_eq!(unresolved["resolved_us"], JsonValue::Null, "{unresolved}");
+
+        let subject = format!("merge_request:default:{number}");
+        let events = activity_log(&app, TOKEN).await;
+        assert_eq!(
+            triples(&events),
+            [
+                (
+                    "thread.created".to_string(),
+                    "op".to_string(),
+                    subject.clone()
+                ),
+                (
+                    "thread.created".to_string(),
+                    "bootstrap".to_string(),
+                    subject.clone()
+                ),
+                (
+                    "thread.replied".to_string(),
+                    "op".to_string(),
+                    subject.clone()
+                ),
+                (
+                    "thread.resolved".to_string(),
+                    "op".to_string(),
+                    subject.clone()
+                ),
+                (
+                    "thread.replied".to_string(),
+                    "bootstrap".to_string(),
+                    subject.clone()
+                ),
+                (
+                    "thread.reopened".to_string(),
+                    "bootstrap".to_string(),
+                    subject.clone()
+                ),
+            ],
+            "{events:?}"
+        );
+        assert!(
+            events.iter().all(|event| event["title"] == "diff fixture"),
+            "each event is titled with the request: {events:?}"
+        );
+    }
+
+    /// Create-time validation on the wire: a stale `head_tree` or a path not
+    /// in the diff pair is refused before the store is called and writes no
+    /// row; the store's own refusals (no line, 0 line, blank body) surface as
+    /// INVALID_PARAMS; a head push updates the list's `head_tree` so the
+    /// earlier anchor is outdated by the client's comparison.
+    #[tokio::test]
+    async fn threads_create_validates_head_tree_and_path_before_writing() {
+        let (_tmp, app, _reader, operator, state) = fixture_with_operator().await;
+        let number = seed_changed_pr(&state).await;
+        let head_tree = diff_head_tree(&app, number).await;
+
+        let stale = "0".repeat(64);
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.threads.create",
+                json!({
+                    "number": number,
+                    "body": "look",
+                    "anchor": { "path": "a.txt", "new_line": 1, "head_tree": stale },
+                }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("head has moved"),
+            "{body}"
+        );
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.threads.create",
+                json!({
+                    "number": number,
+                    "body": "look",
+                    "anchor": { "path": "missing.txt", "new_line": 1, "head_tree": head_tree },
+                }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("changed paths"),
+            "{body}"
+        );
+
+        for (params, expected) in [
+            (
+                json!({
+                    "number": number,
+                    "body": "look",
+                    "anchor": {
+                        "path": "a.txt",
+                        "old_line": null,
+                        "new_line": null,
+                        "head_tree": head_tree,
+                    },
+                }),
+                "at least one line",
+            ),
+            (
+                json!({
+                    "number": number,
+                    "body": "look",
+                    "anchor": { "path": "a.txt", "old_line": 0, "new_line": 1, "head_tree": head_tree },
+                }),
+                "start at 1",
+            ),
+            (
+                json!({ "number": number, "body": "   " }),
+                "must not be empty",
+            ),
+        ] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call("prs.threads.create", params),
+                Some(&operator),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{expected}: {body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(expected),
+                "{expected}: {body}"
+            );
+        }
+
+        // Nothing was written or logged by any refusal above.
+        let listed = body_get(&app, "prs.threads.list", json!({ "number": number })).await;
+        assert_eq!(listed["result"]["threads"], json!([]), "{listed}");
+        assert!(
+            activity_log(&app, TOKEN).await.is_empty(),
+            "a refused write appends nothing"
+        );
+
+        // A deleted path in the pair is anchorable (old side only); the
+        // optional line_text is trimmed and empty when omitted.
+        let gone = write(
+            &app,
+            &operator,
+            "prs.threads.create",
+            json!({
+                "number": number,
+                "body": "why remove this?",
+                "anchor": {
+                    "path": "  gone.txt  ",
+                    "old_line": 1,
+                    "new_line": null,
+                    "head_tree": head_tree,
+                },
+            }),
+        )
+        .await;
+        assert_eq!(gone["anchor"]["path"], "gone.txt", "{gone}");
+        assert_eq!(gone["anchor"]["old_line"], 1, "{gone}");
+        assert_eq!(gone["anchor"]["new_line"], JsonValue::Null, "{gone}");
+        assert_eq!(gone["anchor"]["line_text"], "", "{gone}");
+
+        // The head moves: the list answers the new head tree, the old
+        // anchor's tree differs (outdated), and a create against the old tree
+        // is refused while the new tree is accepted.
+        let new_tree = put_tree(&state, vec![blob_entry("a.txt", "newer-a")]).await;
+        let new_snap = put_snapshot(&state, &new_tree, "feat-x", 3000).await;
+        put_workspace(&state, "feat-x", &new_snap).await;
+        let new_head_tree = diff_head_tree(&app, number).await;
+        assert_ne!(new_head_tree, head_tree);
+        let listed = body_get(&app, "prs.threads.list", json!({ "number": number })).await;
+        assert_eq!(listed["result"]["head_tree"], new_head_tree, "{listed}");
+        assert_ne!(
+            listed["result"]["threads"][0]["anchor"]["head_tree"], listed["result"]["head_tree"],
+            "outdated is derived from the two trees: {listed}"
+        );
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.threads.create",
+                json!({
+                    "number": number,
+                    "body": "stale view",
+                    "anchor": { "path": "a.txt", "old_line": 1, "new_line": 1, "head_tree": head_tree },
+                }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        let fresh = write(
+            &app,
+            &operator,
+            "prs.threads.create",
+            json!({
+                "number": number,
+                "body": "on the new head",
+                "anchor": { "path": "a.txt", "old_line": 1, "new_line": 1, "head_tree": new_head_tree },
+            }),
+        )
+        .await;
+        assert_eq!(fresh["id"], 2, "{fresh}");
+        assert_eq!(fresh["anchor"]["head_tree"], new_head_tree, "{fresh}");
+    }
+
+    /// The write guards: `prs.threads.list` answers for closed and merged
+    /// PRs (a merged PR's `head_tree` is its merge snapshot's tree, even
+    /// after the head workspace advances); create, reply and resolve refuse a
+    /// non-open PR; an unknown thread id is the typed 404; an empty reply
+    /// body is the store's refusal.
+    #[tokio::test]
+    async fn thread_writes_refuse_non_open_requests_and_unknown_threads() {
+        let (_tmp, app, _reader, operator, state) = fixture_with_operator().await;
+        let number = seed_changed_pr(&state).await;
+
+        // A closed request: the list still works, every write refuses it.
+        let open_record = state.pr_store.get(number).await.unwrap().unwrap();
+        let closed = state
+            .pr_store
+            .create(PrRecord {
+                number: 0,
+                state: "closed".to_string(),
+                ..open_record
+            })
+            .await
+            .unwrap();
+        let listed = body_get(&app, "prs.threads.list", json!({ "number": closed.number })).await;
+        assert!(listed["result"]["head_tree"].is_string(), "{listed}");
+        assert_eq!(listed["result"]["threads"], json!([]), "{listed}");
+        for (method, params) in [
+            (
+                "prs.threads.create",
+                json!({ "number": closed.number, "body": "x" }),
+            ),
+            (
+                "prs.threads.reply",
+                json!({ "number": closed.number, "thread": 1, "body": "x" }),
+            ),
+            (
+                "prs.threads.resolve",
+                json!({ "number": closed.number, "thread": 1, "resolved": true }),
+            ),
+        ] {
+            let (status, body) = post(&app, RPC_PATH, call(method, params), Some(&operator)).await;
+            assert_eq!(status, StatusCode::OK, "{method}: {body}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{method}: {body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("PR is not open (state: closed)"),
+                "{method}: {body}"
+            );
+        }
+
+        // Unknown thread ids on the open request are the typed 404.
+        for (method, params) in [
+            (
+                "prs.threads.reply",
+                json!({ "number": number, "thread": 999, "body": "nowhere" }),
+            ),
+            (
+                "prs.threads.resolve",
+                json!({ "number": number, "thread": 999, "resolved": true }),
+            ),
+        ] {
+            let (status, body) = post(&app, RPC_PATH, call(method, params), Some(&operator)).await;
+            assert_eq!(status, StatusCode::OK, "{method}: {body}");
+            assert_eq!(
+                body["error"]["code"],
+                error_codes::INVALID_PARAMS,
+                "{method}: {body}"
+            );
+            assert_eq!(
+                body["error"]["data"]["http_status"], 404,
+                "{method}: {body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("thread #999"),
+                "{method}: {body}"
+            );
+        }
+
+        // The reply body rule is the store's refusal, mapped to
+        // INVALID_PARAMS with its message.
+        let created = write(
+            &app,
+            &operator,
+            "prs.threads.create",
+            json!({ "number": number, "body": "root" }),
+        )
+        .await;
+        assert_eq!(created["id"], 1, "{created}");
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.threads.reply",
+                json!({ "number": number, "thread": 1, "body": "   " }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("must not be empty"),
+            "{body}"
+        );
+        let listed = body_get(&app, "prs.threads.list", json!({ "number": number })).await;
+        assert_eq!(
+            listed["result"]["threads"].as_array().unwrap().len(),
+            1,
+            "the refused writes wrote no rows: {listed}"
+        );
+        assert_eq!(
+            activity_log(&app, TOKEN).await.len(),
+            1,
+            "only the one successful create appended an event"
+        );
+
+        // A merged PR: the list answers the merge snapshot's tree (never the
+        // head workspace tip) and its write is refused as non-open.
+        let (merged, _base, _head, merge_snap) = diff_pr_fixture(&state).await;
+        let merge = state
+            .snapshot_store()
+            .unwrap()
+            .get(&merge_snap)
+            .await
+            .unwrap();
+        state
+            .review_store
+            .create_thread(
+                merged,
+                "op",
+                Some(ThreadAnchor {
+                    path: "a.txt".to_string(),
+                    old_line: Some(1),
+                    new_line: Some(1),
+                    head_tree: merge.tree_hash.clone(),
+                    line_text: String::new(),
+                }),
+                "landed",
+                1,
+                None,
+            )
+            .await
+            .unwrap();
+        let later_tree = put_tree(&state, vec![blob_entry("later.txt", "later")]).await;
+        let later_snap = put_snapshot(&state, &later_tree, "feat-x", 4000).await;
+        put_workspace(&state, "feat-x", &later_snap).await;
+        let listed = body_get(&app, "prs.threads.list", json!({ "number": merged })).await;
+        assert_eq!(listed["result"]["head_tree"], merge.tree_hash, "{listed}");
+        let threads = listed["result"]["threads"].as_array().unwrap();
+        assert_eq!(threads.len(), 1, "{listed}");
+        assert_eq!(
+            threads[0]["anchor"]["head_tree"], merge.tree_hash,
+            "the merged thread is not outdated: {listed}"
+        );
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.threads.create",
+                json!({ "number": merged, "body": "too late" }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("PR is not open (state: merged)"),
+            "{body}"
+        );
+    }
+
+    /// Deleting a user cascades to their review threads: a thread whose
+    /// opening post was theirs is deleted whole, and a thread they only
+    /// replied to keeps its remaining posts; both changed rows are counted in
+    /// `cascade.threads`.
+    #[tokio::test]
+    async fn a_user_delete_counted_and_cleared_review_threads() {
+        let (_tmp, app, _reader, operator, state) = fixture_with_operator().await;
+        let number = seed_changed_pr(&state).await;
+        let head_tree = diff_head_tree(&app, number).await;
+        write(
+            &app,
+            &operator,
+            "prs.threads.create",
+            json!({
+                "number": number,
+                "body": "root",
+                "anchor": { "path": "a.txt", "old_line": 1, "new_line": 1, "head_tree": head_tree },
+            }),
+        )
+        .await;
+        write(
+            &app,
+            &operator,
+            "prs.threads.reply",
+            json!({ "number": number, "thread": 1, "body": "follow-up" }),
+        )
+        .await;
+        let admin_thread = write(
+            &app,
+            TOKEN,
+            "prs.threads.create",
+            json!({ "number": number, "body": "admin root" }),
+        )
+        .await;
+        assert_eq!(admin_thread["id"], 2, "{admin_thread}");
+        write(
+            &app,
+            &operator,
+            "prs.threads.reply",
+            json!({ "number": number, "thread": 2, "body": "op reply" }),
+        )
+        .await;
+
+        let cascade = state
+            .user_registry
+            .delete("op", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cascade,
+            PeopleCascade {
+                assignee: 0,
+                reviewers: 0,
+                verdicts: 0,
+                comments: 0,
+                threads: 2,
+            },
+            "thread 1 deleted whole, thread 2 rewritten"
+        );
+        let listed = body_get(&app, "prs.threads.list", json!({ "number": number })).await;
+        let threads = listed["result"]["threads"].as_array().unwrap();
+        assert_eq!(threads.len(), 1, "{listed}");
+        assert_eq!(threads[0]["id"], 2, "{listed}");
+        assert_eq!(threads[0]["posts"].as_array().unwrap().len(), 1, "{listed}");
+        assert_eq!(threads[0]["posts"][0]["body"], "admin root", "{listed}");
     }
 
     // --- merge status: the merge gate previewed (slice 5b) ---
@@ -12499,6 +13689,7 @@ mod tests {
                 reviewers: 2,
                 verdicts: 0,
                 comments: 0,
+                threads: 0,
             }
         );
         // The REST delete cascades the same way (204, admin).
@@ -14706,7 +15897,7 @@ mod tests {
         );
     }
 
-    /// `users.delete` answers the four cascade counts the REST route's bare
+    /// `users.delete` answers the five cascade counts the REST route's bare
     /// 204 drops, leaves no dangling name, kills the token, and appends
     /// `user.deleted` attributed to the DELETER's connection; an unknown
     /// name is the typed 404 -- `bootstrap` included, since it is never a
@@ -14749,7 +15940,7 @@ mod tests {
             body["result"],
             json!({
                 "deleted": true,
-                "cleared": { "assignee": 1, "reviewers": 1, "verdicts": 0, "comments": 0 },
+                "cleared": { "assignee": 1, "reviewers": 1, "verdicts": 0, "comments": 0, "threads": 0 },
             }),
             "{body}"
         );

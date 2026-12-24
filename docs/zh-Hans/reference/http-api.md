@@ -55,8 +55,8 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 `nested .noa/policy.toml`）**同时存在即拒绝**（即使内容相同）——否则下一次只改其中一种形状，就会让
 之后每次合并都 422 且原因很难看出来。`.noa` 存在但不是树（符号链接、gitlink、普通 blob）同样拒绝，
 绝不当作“没有策略”。
-评论与裁决本身只在 RPC 车道（见下文 `prs.comments.*` / `prs.review.*`），
-且 PR 非 open（merged/closed）时拒绝写入（`-32602` "PR is not open"）。
+评论、裁决与评审讨论串只在 RPC 车道（见下文 `prs.comments.*` / `prs.review.*` / `prs.threads.*`），
+且 PR 非 open（merged/closed）时拒绝写入（`-32602` "PR is not open"）；讨论串列表照常可读。
 
 ## users — 用户与角色（admin）
 
@@ -65,7 +65,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | GET | `/users` | 列表（admin） |
 | POST | `/users` | 创建/更新（同名 = 轮换 token 或改角色；`created_us` 保留） |
 | GET | `/users/{name}` | 单个（admin） |
-| DELETE | `/users/{name}` | 删除（admin，不可逆）并**级联**：每一条把 TA 记为 `assignee` 的 PR 清掉该字段、每一份 `reviewers` 名单去掉 TA、并删掉 TA 的全部评审裁决与评论，与注册表删除在**同一个写事务**里 |
+| DELETE | `/users/{name}` | 删除（admin，不可逆）并**级联**：每一条把 TA 记为 `assignee` 的 PR 清掉该字段、每一份 `reviewers` 名单去掉 TA、删掉 TA 的全部评审裁决与评论、并清掉 TA 在评审讨论串里的帖子（根帖是 TA 的讨论串整体删除，TA 解决过的讨论串重新打开），与注册表删除在**同一个写事务**里 |
 
 角色：`admin`（全部）/ `operator`（读写）/ `reader`（只读）。字段与校验见
 [权限与用户](../guide/rbac.md)。
@@ -96,7 +96,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 见下表「对应 REST」列）；另有仓库引用的两个
 只读派生（`repos.refs.list` / `repos.commits`，无 REST 对等端点）与七个只读的浏览/比较端点
 （其中 `blob.get` / `tree.list` 有**形状不同**的 REST 对等端点，其余五个没有）直接读存储，见下文解析规则；
-随后六个是 PR 评审模型（评论、审批、合并闸摘要与合并闸只读预览），同样没有 REST 对等端点，其写方法以**连接身份**为作者；
+随后十个是 PR 评审模型（评论、审批、评审讨论串、合并闸摘要与合并闸只读预览），同样没有 REST 对等端点，其写方法以**连接身份**为作者；
 再后面六个是标签（目录、PR 归属与列表批量读），同样只在 RPC 车道；
 接着六个是里程碑（目录、PR 的唯一里程碑与列表批量读）与四个人员方法（经办人与评审者），也只在 RPC 车道；
 最后八个是 issue 追踪（issue 列表/详情、创建/更新、关闭/重开、评论与标签），同样只在 RPC 车道；
@@ -157,6 +157,10 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 | `prs.reviews.list` | — | read |
 | `prs.review.submit` | — | write |
 | `prs.review.summary` | —（合并闸的只读投影） | read |
+| `prs.threads.list` | — | read |
+| `prs.threads.create` | — | write |
+| `prs.threads.reply` | — | write |
+| `prs.threads.resolve` | — | write |
 | `prs.mergeStatus` | —（合并闸的只读预览） | read |
 | `labels.list` | — | read |
 | `labels.create` | — | write |
@@ -193,7 +197,7 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 两个账号写方法（`users.create` / `users.delete`）回放同一次注册表写入、但带着 REST 答案装不下的字段，
 `mirror.jobs.delete` 回放同一次删除、并在 REST 裸 204 之外带回 `repo_kept`，
 `repos.delete` 回放同一次守卫删除、并在 REST 裸 204 之外带回 `{ deleted: true }`，
-`admin.export` 回放同一次实时导出、并在 REST 的 manifest 之外带回解析后的 `out`；其余四十三个方法（仓库引用两个、浏览/比较七个、评审六个、标签六个、里程碑六个、人员四个、请求编辑一个、issue 八个、搜索一个、活动日志一个、交叉引用一个）的形状见下。
+`admin.export` 回放同一次实时导出、并在 REST 的 manifest 之外带回解析后的 `out`；其余四十七个方法（仓库引用两个、浏览/比较七个、评审十个、标签六个、里程碑六个、人员四个、请求编辑一个、issue 八个、搜索一个、活动日志一个、交叉引用一个）的形状见下。
 
 浏览/比较七个只读端点的 REST 关系并不整齐：`me`、`snapshots.get`、`diff.pr`、`diff.snapshots`、`diff.file`
 在 REST 车道没有对等端点；`blob.get` / `tree.list` 有对等端点（`GET /api/v1/blob/{hash}`、
@@ -221,8 +225,10 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   `source = "merge-snapshot"`——已合并 PR 的文件列表因此不会随 head 工作区继续前进而改变。
   已合并但 `merge_snapshot` 不在库（缺失 / 悬空 / 无父）时回退到 open 对，同样以
   `source = "head-tip"` 标注。两侧快照的树用 `diff_snapshots_recursive` 递归比较，
-  `files[]` 为 `{ path, kind }`，`kind` ∈ `added|modified|deleted`，按 path 排序；head
-  工作区或任一侧快照缺失 → 点名缺口的 404。返回的 `base` / `head` 是**快照 id**，同一对可
+  `files[]` 为 `{ path, kind }`，`kind` ∈ `added|modified|deleted`，按 path 排序；结果还带
+  `head_tree` = 该对快照 **head 侧**的树哈希（`merged` 且在库的合并快照时是合并快照的树，否则是
+  head 工作区顶端快照的树；`noa_empty` 哨兵为空串）——与 `PrReview.head`、讨论串锚点 `head_tree`
+  是同一个身份。head 工作区或任一侧快照缺失 → 点名缺口的 404。返回的 `base` / `head` 是**快照 id**，同一对可
   直接交给 `diff.snapshots` 复用；要读该快照的文件则先 `snapshots.get { id }` 取
   `tree_hash`，再 `tree.list { hash: tree_hash }`，其中 `entries[].id` 才是 `blob.get`
   要的 hash（快照 id 不是 tree / blob hash）。
@@ -263,7 +269,7 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
 `0` 或 `>200` → `-32602`；返回前 `limit` 条，`truncated` 表示可达提交多于本次返回。结果形状为
 `{ repo, ref, commits: CommitView[], truncated }`，`ref` 回显实际使用的分支 / 标签名。
 
-评审六个：评论与审批直接读写评审存储（两张 redb 表：`pr_comments` 键 `(pr, seq)`、`pr_reviews` 键 `(pr, author)`），合并闸摘要与只读预览读同一套评审存储加 base 策略（均不写）；
+评审十个：评论、审批与评审讨论串直接读写评审存储（三张 redb 表：`pr_comments` 键 `(pr, seq)`、`pr_reviews` 键 `(pr, author)`、`pr_threads` 键 `(pr, id)`），合并闸摘要与只读预览读同一套评审存储加 base 策略（均不写）；
 未知 PR 一律 404（`-32602` 带 `data.http_status = 404`）：
 
 - `prs.comments.list { number }`：返回 `{ comments: PrComment[] }`，按每 PR 内的 `seq` 升序（最早在前）；
@@ -278,8 +284,8 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
 - `prs.review.submit { number, verdict }`（write）：以连接身份记录裁决并**替换**其旧裁决（最新者胜）；
   服务端读取该 PR head 工作区的当前顶端快照，并把其 tree hash 盖进 `head`（head 工作区或快照缺失 → 404）；
   `verdict` 不在两个拼写内 → `-32602`。params 里带的 `author` 同样忽略。
-- `prs.comments.create` 与 `prs.review.submit` 在 PR 非 open（merged/closed）时一律拒绝：
-  `-32602`、消息 `PR is not open (state: …)`，不写入任何东西（只读的三个方法照常应答）。
+- `prs.comments.create`、`prs.review.submit` 与 `prs.threads.create` / `.reply` / `.resolve` 在 PR 非 open（merged/closed）时一律拒绝：
+  `-32602`、消息 `PR is not open (state: …)`，不写入任何东西（只读的五个方法照常应答，`prs.threads.list` 也在其中）。
 - `prs.review.summary { number }`：返回 `{ approvals, changes_requested, stale, required, can_merge, blocking }`——
   三个计数都排除 PR **创建者**（`created_by`，缺失时退回 `author`）自己的裁决；`required` 取自与合并闸
   **同一处**的策略（**base 工作区 head 快照树**的 `.noa/policy.toml`，缺省 0），所以控制台说出的闸就是
@@ -289,6 +295,35 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   "head has moved: N approval(s) are for an older head"，以及 base 策略读不出来时的 "base policy is unreadable: …"），
   空 = 该闸放行。**base 策略读不出来时 `required` 为 `null`、`can_merge` 为 `false`**（与合并的 422
   同源、fail closed）；base 或 head 工作区/快照缺失 → 404（summary 与 submit 都读当前 head）。
+- `prs.threads.list { number }`（read）：返回 `{ head_tree, threads: PrThread[] }`，`threads` 按每 PR 内的 `id`
+  升序（创建顺序）且包含 PR 级讨论串（`anchor: null`）；`head_tree` 是当前 diff 对的 head 侧树哈希
+  （同 `diff.pr.head_tree`：`merged` 且在库的合并快照 → 合并快照的树，否则 head 工作区顶端快照的树）。
+  **是否过时（outdated）由客户端推导、服务端从不存储也不在推送时改写讨论串**：`anchor.head_tree` 与返回的
+  `head_tree` 不等即过时（`anchor.head_tree` 为空同样算过时，fail closed）。merged / closed PR 照常可读。
+- `PrThread = { id, anchor: ThreadAnchor | null, posts: PrPost[], resolved_by, resolved_us, created_us }`；
+  `ThreadAnchor = { path, old_line, new_line, head_tree, line_text }`，行号 1 起且至少一个非空（删除行只有
+  `old_line`、新增行只有 `new_line`、上下文行两者都有）；`PrPost = { seq, author, body, created_us }`，
+  `seq` 每讨论串从 1 起、按回复顺序（删帖留下空档、不重编号）；`author` / `resolved_by` 恒为**连接身份**的名字。
+- `prs.threads.create { number, body, anchor?: { path, old_line, new_line, head_tree, line_text? } | null }`（write）：
+  以连接身份开一条讨论串；PR 非 open → `-32602` "PR is not open"，什么都不写。`body` 与评论同规则
+  （去首尾空白后非空、≤ 16 KiB，否则 `-32602`）。`anchor` 缺省或 `null` = PR 级讨论串。给出锚点时**在写入前于线上校验**：
+  **head 尚无快照**（head 工作区存在但_tip_ 是 `noa_empty` 哨兵，`diff.pr.head_tree` 为空串）→ 带锚点的创建直接 `-32602`
+  （`head has no snapshot yet…`）——空串是存储里「遗留 / 未知」的拼写，拿它铸出的锚点永远不会被判为过期；PR 级讨论串仍可开。
+  `head_tree` 必须等于该 PR **当前** head 树哈希（即 `diff.pr.head_tree`）——不等 → `-32602`
+  （`head has moved: …`，乐观并发：视图过期就重载，什么都不写）；`path` 必须是 `diff.pr` 文件集合里的一条变更路径
+  （含 deleted 路径）——不在 → `-32602`；行号不变量（至少一行、1 起）由存储校验并映射为 `-32602`。
+  `line_text` 可选、**仅供显示**：写入时去首尾空白并按 1024 字节（字符边界）截断，服务端**不**从 diff 推导也不校验它
+  （缺省 = 空串，表示未知）。锚点的 `head_tree` 以校验后的当前值落库；每 PR 至多 500 条讨论串（超了 `-32602`，不写）。
+  返回新存的 `PrThread`；`thread.created` 事件与讨论串行在**同一个写事务**里提交（`subject = merge_request:<repo>:<n>`，
+  `actor` = 连接身份，`title` = 请求标题）。
+- `prs.threads.reply { number, thread, body }`（write）：以连接身份向已有讨论串追加回复；PR 非 open → `-32602`；
+  未知 `thread`（该 PR 上没有此 id）→ 404（`-32602` 带 `data.http_status = 404`），什么都不写；`body` 同评论规则；
+  每串至多 200 条帖子（超了 `-32602`，不写）；`seq` 由存储在写事务内分配（最大已存 `seq` + 1，空档不复用）。
+  **过时或已解决的讨论串仍可回复**，回复**不会**自动取消解决；`thread.replied` 事件与回复行在同一个写事务里提交。
+- `prs.threads.resolve { number, thread, resolved }`（write）：以连接身份解决 / 取消解决讨论串（任何可写身份都可）；
+  `resolved: true` 记录 `resolved_by` = 连接身份名与 `resolved_us`，`false` 清空两者；**幂等**：已是目标状态时
+  原样返回、保留原 `resolved_by` / `resolved_us`、不追加事件；PR 非 open → `-32602`；未知 `thread` → 404。
+  `thread.resolved` / `thread.reopened` 事件只在状态真正改变时、与行写入在同一个写事务里提交：`resolved: true` 记「已解决」，`resolved: false` 记「重新打开」——审计流说的是实际发生的事，不是它的反面；幂等的空操作不追加事件。
 - `prs.mergeStatus { number }`：**合并闸的只读预览**——与 `prs.merge` 执行**同一套判定**
   （服务端共享同一个求值函数），但不创建合并快照、不推进工作区、不改 PR 记录，也**不写任何对象**——合并树与子树都在内存缓冲里求值，`prs.merge` 在全部门禁通过后才落盘；一个**被挡下的合并也不写对象**。返回
   `{ mergeable, checks, conflicts, blocking }`：`checks` 按求值顺序列出适用的检查，每项
@@ -376,16 +411,16 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   **已关闭（`closed`）的请求可以编辑**（在关闭的请求上修正一个错字是正当的；本控制台没有 reopen 方法，关闭即终态——编辑只改标题与描述，不改变状态）。两条写入车道（`prs.create` 与 `prs.update`）共用同一套规范化：标题 trim 后 1..=200 字符、描述 trim 后 ≤ 64 KiB。
   未知 PR → 404（存在性先于字段校验：号码不存在时即使标题也不合法，答案仍是 404）。返回存储后的 **`PrRecord`**（不是包装对象）。
 - **删除用户会级联**：`DELETE /api/v1/users/{name}`（admin；RPC 车道为下面的 `users.delete`）在删掉注册表行的**同一个写事务**里，把每一条把 TA 记为 `assignee` 的 PR 清掉该字段、
-  每一份 `reviewers` 名单去掉 TA，并且**删掉 TA 投下的全部评审裁决与评论**（`pr_reviews` / `pr_comments` 行）——全部与注册表删除在**同一个写事务**里提交（要么都成要么都不成），
+  每一份 `reviewers` 名单去掉 TA，**删掉 TA 投下的全部评审裁决与评论**（`pr_reviews` / `pr_comments` 行），并把 TA 在评审讨论串里的帖子和解决记录清掉（`pr_threads` 行：根帖是 TA 的讨论串整条删除，其余讨论串去掉 TA 的帖子并把 TA 解决过的重新打开；`seq` 空档保留）——全部与注册表删除在**同一个写事务**里提交（要么都成要么都不成），
   所以已删除评审者的批准不再计数、请求修改不再否决，RPC 这边也不再读到悬空的名字；清掉的是字段本身而不是隐藏——同名用户重建后，任何 PR 都不会重新指回 TA。
-  四个计数（作为经办人 / 作为评审者清掉多少条、删掉多少条裁决与评论）是注册表这次删除的返回值；REST 仍是裸 204（204 不带响应体）。
+  五个计数（作为经办人 / 作为评审者清掉多少条、删掉多少条裁决与评论、改动了多少条讨论串行——删除或改写各计一次）是注册表这次删除的返回值；REST 仍是裸 204（204 不带响应体）。
   同一处 `validate_name` 也让 REST 的 `POST /api/v1/users` 拒绝保留名 `bootstrap`（此前只有 RPC 车道拒绝，现在两条车道一致）。
 - `users.create { name, role }`（**admin**）：给**新**账户签发 token，返回 `{ user: UserRecord, token, created: true, note }`——`user` 是公开投影
   `{ name, role, created_us }`（从不带 token 哈希）；`token` 是原始 token，**只在这一个答案里出现一次**：注册表只存它的 sha256，之后任何车道都读不回来
   （`note` 就是 REST 路由那句「现在就存好，之后无法取回」的提醒）。**同一个名字再调一次 = 轮换**：签发新 token 并**重新应用给出的 `role`**（`created_us` 保留，`created: false`），
   旧 token 立即失效——所以轮换也顺带改角色，没有单独的「改角色」方法。正因为注册表每次都会覆盖角色，这里的 `role` 是**必填**成员
   （REST 路由缺省为 reader；在本车道缺省会在轮换时悄悄降权）。名字或角色不合法、以及保留名 `bootstrap`（引导身份从不是注册表行，保留检查在 `validate_name` 里，**两条车道共用**——`POST /api/v1/users` 同样拒绝它）→ `-32602` 点名，什么都不写。**轮换不追加事件**：经由轮换完成角色变更（例如升为 admin）目前在活动日志里不留痕，记为后续（`user.role_changed`）。
-- `users.delete { name }`（**admin**）：回放上面那次级联删除，返回 `{ deleted: true, cleared: { assignee, reviewers, verdicts, comments } }`——REST 的裸 204 丢掉的四个计数在这里；
+- `users.delete { name }`（**admin**）：回放上面那次级联删除，返回 `{ deleted: true, cleared: { assignee, reviewers, verdicts, comments, threads } }`——REST 的裸 204 丢掉的五个计数在这里；
   未知名字（以及 `bootstrap`，它不是行）→ 404（`-32602` 带 `data.http_status = 404`）。
   两个方法都**仅限 admin**：reader 与 operator 一律被守卫以 `-32005` 拒绝，进不到处理器。事件由**注册表**在它自己的写事务里追加、`actor` 为连接身份，本车道从不重复写：
   新行追加一条 `user.created`，轮换不追加，删除追加一条 `user.deleted`。`github.token` 仍**刻意不暴露**（它会签发活的 GitHub 凭据，影响半径留在 HTTP 车道）。
@@ -454,13 +489,13 @@ issue 的 `title` + `body` + `project` + `author` + `#number`；标签的 `name`
 控制台不再在浏览器里对 `repos.list` + `prs.list` + `snapshots.list` + 十个 `runs.list` 扇出再合并。
 每个**被挂钩的**写方法都恰好追加一条事件，`actor` 是处理程序已握有的身份名（RPC 车道为连接身份，REST 车道为中间件解析的身份；没有身份时记 `system`）。**尚未挂钩**（记作残余）：`prs.labels.set`、`issues.labels.set`、`prs.milestone.set`、`repos.register`、`repos.delete`、`mirror.jobs.upsert`、`mirror.jobs.delete`、`mirror.run`、`snapshots.export`（只写用户的镜像暂存克隆，不改任何存储表）。**账号事件**（`user.created` / `user.deleted`）只对能读 `users.list` 的角色（admin）可见：对其他人，存储扫描**在计数分页与探针之前**就跳过这些行——它们不占页位、不参与 `next` 的计算，指针指向被隐藏行时按**未知游标**拒绝（`-32602`），所以非 admin 请求 `kinds: ["user.created"]` 得到空页且 `next: null`，也无法借此推断隐藏行的存在或数量。（仍在文档内的残余：可见的 id 形如 `<day>:<seq>`，号码的空档本身能说明某天有事件被隐去。）
 事件的 `kind` 是稳定字符串：`merge_request.created` / `.updated` / `.closed` / `.merged`、`review.submitted`、`comment.created`
-（**只有一种**，由 `subject` 区分是合并请求的评论还是 issue 的评论）、`issue.created` / `.updated` / `.closed` / `.reopened`、
+（**只有一种**，由 `subject` 区分是合并请求的评论还是 issue 的评论）、`thread.created` / `.replied` / `.resolved` / `.reopened`、`issue.created` / `.updated` / `.closed` / `.reopened`、
 `label.created` / `.deleted`、`milestone.created` / `.updated` / `.deleted`、`assignee.set`、`reviewers.set`、`user.created` / `.deleted`。
 每条记录为 `{ id, kind, actor, subject, title, created_us }`：`id` 为 `<day>:<seq>`（翻页游标）；`subject` 是事件发生在什么上
 （`merge_request:<repo>:<n>`、`issue:<n>`、`label:<name>`、`milestone:<name>`、`user:<name>`，页面据此深链）；`title` 是当时的记录标题（名称），最多 200 字符。
-**原子性**：在存储写法自然的地方，事件与变更写入**同一个写事务**（记录插入 / 请求编辑 / 评审 / 评论 / 状态变更 / 标签 / 里程碑 / 人员 / 用户——事件写失败则一起回滚）；
+**原子性**：在存储写法自然的地方，事件与变更写入**同一个写事务**（记录插入 / 请求编辑 / 评审 / 评论 / 讨论串 / 状态变更 / 标签 / 里程碑 / 人员 / 用户——事件写失败则一起回滚）；
 `prs.merge` 与 `prs.close` 不是单事务（合并落三个存储，关闭走通用 `put`），它们在最后一次写成功**之后**记录，记录失败只写日志、绝不让用户的动作失败。
-没有改变任何东西的写（重复关闭、同值更新、同一位经办人、已有用户的 token 轮换）不追加事件。
+没有改变任何东西的写（重复关闭、同值更新、同一位经办人、已有用户的 token 轮换、幂等的讨论串解决）不追加事件。
 `limit` 缺省 60、上限 200（0 或超过 200 → `-32602`）；`before` 是上一页 `next` 给出的游标 id，只返回**严格更早**的事件；
 格式不对或指向不存在的行（例如已被保留清理删掉）→ `-32602`。
 `kinds` 可选地按**精确 kind 拼写**过滤（去重；缺省或空数组 = 全部；未知拼写 → `-32602` 点名该拼写并列出全部已知 kind），`actor` 可选地按**精确身份名**过滤（去首尾空白；空串 = 全部；上限 64 字符，超长 → `-32602`）。
