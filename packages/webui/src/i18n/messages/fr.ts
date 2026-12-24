@@ -233,6 +233,17 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "{count} approbation(s) portent sur un head plus ancien",
   "noa::mr.review.overviewChip": "Revue : {approvals} approbations sur {required}",
 
+  // ── inline review threads ──
+  "noa::mr.threads.title": "Fils de discussion",
+  "noa::mr.threads.empty": "Aucun fil pour l'instant.",
+  "noa::mr.threads.outdated": "Obsolète",
+  "noa::mr.threads.resolved": "Résolu",
+  "noa::mr.threads.resolve": "Résoudre",
+  "noa::mr.threads.unresolve": "Annuler la résolution",
+  "noa::mr.threads.reply.placeholder": "Écrire une réponse…",
+  "noa::mr.threads.reply.submit": "Répondre",
+  "noa::mr.threads.reply.posting": "Publication…",
+
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "Vérifications de fusion",
   "noa::mr.mergeStatus.mergeable": "Fusionnable",

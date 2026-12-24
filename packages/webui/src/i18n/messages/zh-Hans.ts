@@ -233,6 +233,17 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "有 {count} 条批准针对较旧的 head",
   "noa::mr.review.overviewChip": "审批：{approvals} / {required} 个批准",
 
+  // ── inline review threads ──
+  "noa::mr.threads.title": "评论线程",
+  "noa::mr.threads.empty": "还没有评论线程。",
+  "noa::mr.threads.outdated": "已过时",
+  "noa::mr.threads.resolved": "已解决",
+  "noa::mr.threads.resolve": "解决",
+  "noa::mr.threads.unresolve": "取消解决",
+  "noa::mr.threads.reply.placeholder": "写一条回复…",
+  "noa::mr.threads.reply.submit": "回复",
+  "noa::mr.threads.reply.posting": "正在发布…",
+
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "合并检查",
   "noa::mr.mergeStatus.mergeable": "可合并",

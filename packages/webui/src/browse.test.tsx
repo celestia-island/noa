@@ -16,7 +16,7 @@ import SnapshotDetailView, { mirrorRepoForWorkspace } from "./views/browse/Snaps
 import SnapshotsView from "./views/browse/SnapshotsView";
 import MergeRequestDetailView from "./views/merge/MergeRequestDetailView";
 import { MAX_TEXT_BYTES, decodeBlobText } from "./views/browse/blobText";
-import type { DiffFileResult, PrComment, PrReview, ReviewSummary } from "./bindings";
+import type { DiffFileResult, PrComment, PrPost, PrReview, PrThread, ReviewSummary, ThreadAnchor } from "./bindings";
 import {
   FakeRpcHub,
   canned,
@@ -197,6 +197,8 @@ function discussionResponder(
         return { comments };
       case "prs.reviews.list":
         return { reviews };
+      case "prs.threads.list":
+        return { head_tree: "tree-head", threads: [] };
       case "prs.review.summary":
         return summary;
       case "prs.mergeStatus":
@@ -863,6 +865,28 @@ describe("merge request discussion", () => {
     blocking: ["needs 1 more approval", "bob requested changes"],
   };
   const OPEN: ReviewSummary = { approvals: 1, changes_requested: 0, stale: 0, required: 1, can_merge: true, blocking: [] };
+  const THREAD_HEAD = "tree-head";
+  const THREAD_ANCHOR: ThreadAnchor = {
+    path: "src/lib.rs",
+    old_line: 10,
+    new_line: 12,
+    head_tree: THREAD_HEAD,
+    line_text: "let answer = 42;",
+  };
+  const OPEN_POST: PrPost = {
+    seq: 1,
+    author: "bob",
+    body: "why this?",
+    created_us: 1_700_000_000_000_000,
+  };
+  const OPEN_THREAD: PrThread = {
+    id: 1,
+    anchor: THREAD_ANCHOR,
+    posts: [OPEN_POST],
+    resolved_by: null,
+    resolved_us: null,
+    created_us: 1_700_000_000_000_000,
+  };
 
   beforeEach(() => {
     installNoaI18n();
@@ -875,6 +899,21 @@ describe("merge request discussion", () => {
   /** The record plus the discussion reads: the page's whole surface. */
   function responder(comments: PrComment[], reviews: PrReview[], summary: ReviewSummary): Responder {
     return (call) => (call.method === "prs.get" ? MR : discussionResponder(comments, reviews, summary)(call));
+  }
+
+  /** The same reads with the thread list the test owns (`head_tree` the
+   *  diff pair the console is viewing). */
+  function threadsResponder(
+    threads: () => PrThread[],
+    headTree = THREAD_HEAD,
+    comments: PrComment[] = [],
+    reviews: PrReview[] = [],
+    summary: ReviewSummary = OPEN,
+  ): Responder {
+    return (call) => {
+      if (call.method === "prs.threads.list") return { head_tree: headTree, threads: threads() };
+      return responder(comments, reviews, summary)(call);
+    };
   }
 
   /** Mount the page as a given identity (the role the server granted). */
@@ -1230,6 +1269,319 @@ describe("merge request discussion", () => {
       expect(wrapper.find(".noa-review-gate .hk-status-pill-unknown").exists()).toBe(true);
       expect(wrapper.find(".noa-review-reasons").exists()).toBe(false);
       expect(button(wrapper, "Merge (squash)")!.attributes("title")).toBeUndefined();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("renders each thread anchor, its pills and its posts", async () => {
+    const threads: PrThread[] = [
+      OPEN_THREAD,
+      {
+        id: 2,
+        anchor: { path: "old.txt", old_line: 4, new_line: null, head_tree: "tree-old", line_text: "obsolete" },
+        posts: [{ seq: 1, author: "erin", body: "gone?", created_us: 1_700_000_100_000_000 }],
+        resolved_by: null,
+        resolved_us: null,
+        created_us: 1_700_000_100_000_000,
+      },
+      {
+        id: 3,
+        anchor: { ...THREAD_ANCHOR, path: "src/done.rs", new_line: 7 },
+        posts: [{ seq: 1, author: "bob", body: "fixed", created_us: 1_700_000_200_000_000 }],
+        resolved_by: "ada",
+        resolved_us: 1_700_000_300_000_000,
+        created_us: 1_700_000_200_000_000,
+      },
+    ];
+    hub.respond = threadsResponder(() => threads);
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      // The threads card sits above the comments card in the main column.
+      expect(wrapper.findAll(".hk-card-title").map((node) => node.text())).toEqual(["Threads", "Comments", "Review"]);
+      const rows = wrapper.findAll(".noa-thread");
+      expect(rows).toHaveLength(3);
+      // `path:line`: the head line when the anchor names one, the base line
+      // for a deletion-only anchor.
+      expect(rows.map((row) => row.find(".noa-thread-anchor").text())).toEqual([
+        "src/lib.rs:12",
+        "old.txt:4",
+        "src/done.rs:7",
+      ]);
+      // Outdated is derived: only the thread anchored on another head wears it.
+      expect(rows[0]!.find(".hk-status-pill-warn").exists()).toBe(false);
+      expect(rows[1]!.find(".hk-status-pill-warn").text()).toContain("Outdated");
+      expect(rows[2]!.find(".hk-status-pill-warn").exists()).toBe(false);
+      // Resolved carries the resolver name in its title.
+      expect(rows[0]!.find(".hk-status-pill-ok").exists()).toBe(false);
+      expect(rows[2]!.find(".hk-status-pill-ok").text()).toContain("Resolved");
+      expect(rows[2]!.find(".hk-status-pill-ok").attributes("title")).toBe("ada");
+      // Each post shows its author, a relative time and the ProseBody.
+      expect(rows[0]!.findAll(".noa-thread-post .noa-comment-author").map((node) => node.text())).toEqual(["bob"]);
+      expect(rows[0]!.find(".noa-thread-post .noa-prose").text()).toBe("why this?");
+      expect(rows[0]!.find(".noa-thread-post .noa-muted").text().length).toBeGreaterThan(0);
+      expect(rows[1]!.find(".noa-thread-post .noa-prose").text()).toBe("gone?");
+      expect(rows[2]!.find(".noa-thread-post .noa-prose").text()).toBe("fixed");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("hides PR-level threads and shows the empty copy when none is anchored", async () => {
+    const prLevel: PrThread = {
+      id: 9,
+      anchor: null,
+      posts: [{ seq: 1, author: "bob", body: "pr-level note", created_us: 1_700_000_000_000_000 }],
+      resolved_by: null,
+      resolved_us: null,
+      created_us: 1_700_000_000_000_000,
+    };
+    hub.respond = threadsResponder(() => [OPEN_THREAD, prLevel]);
+    const mixed = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      // The anchored thread renders; the PR-level one is hidden, not drawn
+      // as a second shape.
+      expect(mixed.wrapper.findAll(".noa-thread")).toHaveLength(1);
+      expect(mixed.wrapper.text()).toContain("src/lib.rs:12");
+      expect(mixed.wrapper.text()).not.toContain("pr-level note");
+    } finally {
+      mixed.wrapper.unmount();
+    }
+    hub.respond = threadsResponder(() => [prLevel]);
+    const empty = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      expect(empty.wrapper.findAll(".noa-thread")).toHaveLength(0);
+      expect(empty.wrapper.text()).toContain("Threads");
+      expect(empty.wrapper.text()).toContain("No threads yet.");
+      expect(empty.wrapper.find(".noa-threads").exists()).toBe(false);
+      expect(empty.wrapper.text()).not.toContain("pr-level note");
+    } finally {
+      empty.wrapper.unmount();
+    }
+  });
+
+  it("shows the thread to a reader and a closed request without the write controls", async () => {
+    hub.respond = threadsResponder(() => [OPEN_THREAD]);
+    const reader = await mountAs({ name: "robin", role: "reader" }, "/merge-requests/7?tab=discussion");
+    try {
+      expect(reader.wrapper.findAll(".noa-thread")).toHaveLength(1);
+      expect(reader.wrapper.find(".noa-thread .noa-prose").text()).toBe("why this?");
+      expect(reader.wrapper.find(".noa-thread textarea").exists()).toBe(false);
+      expect(button(reader.wrapper, "Reply")).toBeUndefined();
+      expect(button(reader.wrapper, "Resolve")).toBeUndefined();
+      expect(reader.wrapper.text()).toContain("Discussion is read-only for your role.");
+    } finally {
+      reader.wrapper.unmount();
+    }
+    hub.respond = (call) =>
+      call.method === "prs.get" ? { ...MR, state: "closed" } : threadsResponder(() => [OPEN_THREAD])(call);
+    const closed = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      expect(closed.wrapper.findAll(".noa-thread")).toHaveLength(1);
+      expect(closed.wrapper.find(".noa-thread .noa-prose").text()).toBe("why this?");
+      expect(closed.wrapper.find(".noa-thread textarea").exists()).toBe(false);
+      expect(button(closed.wrapper, "Reply")).toBeUndefined();
+      expect(button(closed.wrapper, "Resolve")).toBeUndefined();
+      expect(closed.wrapper.text()).toContain("The request is no longer open, so the discussion is read-only.");
+    } finally {
+      closed.wrapper.unmount();
+    }
+    // The writer gets the composer and the resolve toggle.
+    hub.respond = threadsResponder(() => [OPEN_THREAD]);
+    const writer = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      expect(writer.wrapper.find(".noa-thread textarea").exists()).toBe(true);
+      expect(button(writer.wrapper, "Reply")).toBeTruthy();
+      expect(button(writer.wrapper, "Resolve")).toBeTruthy();
+    } finally {
+      writer.wrapper.unmount();
+    }
+  });
+
+  it("replies on the thread and re-reads the discussion", async () => {
+    let threads: PrThread[] = [OPEN_THREAD];
+    hub.respond = (call) => {
+      if (call.method === "prs.threads.reply") {
+        const params = call.params as { number: number; thread: number; body: string };
+        const target = threads.find((thread) => thread.id === params.thread)!;
+        const updated: PrThread = {
+          ...target,
+          posts: [...target.posts, { seq: 2, author: "ada", body: params.body, created_us: 1_700_000_400_000_000 }],
+        };
+        threads = [updated];
+        return updated;
+      }
+      return threadsResponder(() => threads)(call);
+    };
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      expect(hub.count("prs.threads.list")).toBe(1);
+      // A blank draft cannot be sent.
+      expect(button(wrapper, "Reply")!.attributes("disabled")).toBeDefined();
+      const textarea = wrapper.find(".noa-thread textarea");
+      await textarea.setValue("  agreed  ");
+      expect(button(wrapper, "Reply")!.attributes("disabled")).toBeUndefined();
+      await button(wrapper, "Reply")!.trigger("click");
+      await settle();
+      expect(hub.calls("prs.threads.reply").map((call) => call.params)).toEqual([
+        { number: 7, thread: 1, body: "agreed" },
+      ]);
+      // The whole discussion is re-read (list included) and the post renders.
+      expect(hub.count("prs.threads.list")).toBe(2);
+      expect(hub.count("prs.comments.list")).toBe(2);
+      expect(hub.count("prs.reviews.list")).toBe(2);
+      expect(wrapper.findAll(".noa-thread-post .noa-prose").map((node) => node.text())).toEqual([
+        "why this?",
+        "agreed",
+      ]);
+      expect(wrapper.findAll(".noa-thread-post .noa-comment-author").map((node) => node.text())).toEqual([
+        "bob",
+        "ada",
+      ]);
+      expect((wrapper.find(".noa-thread textarea").element as HTMLTextAreaElement).value).toBe("");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("labels the reply as posting while in flight and sends once", async () => {
+    let threads: PrThread[] = [OPEN_THREAD];
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    hub.respond = async (call) => {
+      if (call.method === "prs.threads.reply") {
+        await held;
+        const params = call.params as { body: string };
+        threads = [
+          { ...OPEN_THREAD, posts: [...OPEN_THREAD.posts, { seq: 2, author: "ada", body: params.body, created_us: 2 }] },
+        ];
+        return threads[0];
+      }
+      return threadsResponder(() => threads)(call);
+    };
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      await wrapper.find(".noa-thread textarea").setValue("once");
+      await button(wrapper, "Reply")!.trigger("click");
+      await settle();
+      expect(hub.calls("prs.threads.reply")).toHaveLength(1);
+      // In flight: the button says so and both controls are disabled.
+      const posting = button(wrapper, "Posting…")!;
+      expect(posting).toBeTruthy();
+      expect(posting.attributes("disabled")).toBeDefined();
+      expect(wrapper.find(".noa-thread textarea").attributes("disabled")).toBeDefined();
+      // A second Enter and a click while it is in flight stay one call.
+      await wrapper.find(".noa-thread textarea").trigger("keydown", { key: "Enter" });
+      await posting.trigger("click");
+      await settle();
+      expect(hub.calls("prs.threads.reply")).toHaveLength(1);
+      release();
+      await settle();
+      expect(hub.calls("prs.threads.reply")).toHaveLength(1);
+      expect(wrapper.findAll(".noa-thread-post .noa-prose").map((node) => node.text())).toEqual(["why this?", "once"]);
+      expect(button(wrapper, "Reply")).toBeTruthy();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("resolves and unresolves the thread through one toggle", async () => {
+    let threads: PrThread[] = [OPEN_THREAD];
+    hub.respond = (call) => {
+      if (call.method === "prs.threads.resolve") {
+        const params = call.params as { number: number; thread: number; resolved: boolean };
+        threads = [
+          params.resolved
+            ? { ...OPEN_THREAD, resolved_by: "ada", resolved_us: 2 }
+            : { ...OPEN_THREAD, resolved_by: null, resolved_us: null },
+        ];
+        return threads[0];
+      }
+      return threadsResponder(() => threads)(call);
+    };
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      expect(button(wrapper, "Resolve")).toBeTruthy();
+      expect(button(wrapper, "Unresolve")).toBeUndefined();
+      await button(wrapper, "Resolve")!.trigger("click");
+      await settle();
+      expect(hub.calls("prs.threads.resolve").map((call) => call.params)).toEqual([
+        { number: 7, thread: 1, resolved: true },
+      ]);
+      // The re-read thread carries the resolution; the toggle flips its label.
+      expect(hub.count("prs.threads.list")).toBe(2);
+      expect(wrapper.find(".noa-thread .hk-status-pill-ok").text()).toContain("Resolved");
+      expect(button(wrapper, "Resolve")).toBeUndefined();
+      await button(wrapper, "Unresolve")!.trigger("click");
+      await settle();
+      expect(hub.calls("prs.threads.resolve").map((call) => call.params)).toEqual([
+        { number: 7, thread: 1, resolved: true },
+        { number: 7, thread: 1, resolved: false },
+      ]);
+      expect(hub.count("prs.threads.list")).toBe(3);
+      expect(wrapper.find(".noa-thread .hk-status-pill-ok").exists()).toBe(false);
+      expect(button(wrapper, "Resolve")).toBeTruthy();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("surfaces the server refusal in the banner when a reply is refused", async () => {
+    const refusal = "this thread already has 200 posts; at most 200 are stored";
+    hub.respond = (call) => {
+      if (call.method === "prs.threads.reply") throw statusRefusal(400, refusal)("prs.threads.reply");
+      return threadsResponder(() => [OPEN_THREAD])(call);
+    };
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      await wrapper.find(".noa-thread textarea").setValue("one more");
+      await button(wrapper, "Reply")!.trigger("click");
+      await settle();
+      // The server message is the diagnostic; the draft stays to fix.
+      const banner = wrapper.find(".hk-alert-error");
+      expect(banner.exists()).toBe(true);
+      expect(banner.text()).toContain(refusal);
+      expect((wrapper.find(".noa-thread textarea").element as HTMLTextAreaElement).value).toBe("one more");
+      expect(hub.count("prs.threads.list")).toBe(1);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("loads the threads in the same read as the comments and reviews", async () => {
+    hub.respond = threadsResponder(() => []);
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      expect(hub.calls("prs.threads.list").map((call) => call.params)).toEqual([{ number: 7 }]);
+      expect(hub.count("prs.threads.list")).toBe(1);
+      expect(hub.count("prs.comments.list")).toBe(1);
+      expect(hub.count("prs.reviews.list")).toBe(1);
+      // No thread: the card stands with its empty copy.
+      expect(wrapper.find(".hk-card-title").text()).toContain("Threads");
+      expect(wrapper.text()).toContain("No threads yet.");
+      expect(wrapper.find(".noa-thread").exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("takes a thread-list failure down the discussion error path", async () => {
+    hub.respond = (call) => {
+      if (call.method === "prs.threads.list") {
+        throw statusRefusal(400, "thread list unreadable")("prs.threads.list");
+      }
+      return responder([COMMENT], [], OPEN)(call);
+    };
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      // One read failed: the whole discussion is the page state, not a
+      // partial card beside a silent failure.
+      expect(wrapper.text()).toContain("thread list unreadable");
+      expect(button(wrapper, "Retry")).toBeTruthy();
+      expect(wrapper.find(".noa-split").exists()).toBe(false);
+      expect(wrapper.text()).not.toContain("first!");
     } finally {
       wrapper.unmount();
     }

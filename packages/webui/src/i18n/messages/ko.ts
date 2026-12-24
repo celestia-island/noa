@@ -233,6 +233,17 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "{count}개의 승인이 이전 head에 대한 것입니다",
   "noa::mr.review.overviewChip": "리뷰: 승인 {approvals} / {required}",
 
+  // ── inline review threads ──
+  "noa::mr.threads.title": "스레드",
+  "noa::mr.threads.empty": "아직 스레드가 없습니다.",
+  "noa::mr.threads.outdated": "오래된 스레드",
+  "noa::mr.threads.resolved": "해결됨",
+  "noa::mr.threads.resolve": "해결",
+  "noa::mr.threads.unresolve": "해결 취소",
+  "noa::mr.threads.reply.placeholder": "답글을 작성하세요…",
+  "noa::mr.threads.reply.submit": "답글",
+  "noa::mr.threads.reply.posting": "게시 중…",
+
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "병합 검사",
   "noa::mr.mergeStatus.mergeable": "병합 가능",

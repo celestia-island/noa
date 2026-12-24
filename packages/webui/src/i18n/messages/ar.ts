@@ -233,6 +233,17 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "{count} موافقة تخص head أقدم",
   "noa::mr.review.overviewChip": "المراجعة: {approvals} من {required} موافقات",
 
+  // ── inline review threads ──
+  "noa::mr.threads.title": "سلاسل المراجعة",
+  "noa::mr.threads.empty": "لا توجد سلاسل مراجعة بعد.",
+  "noa::mr.threads.outdated": "قديم",
+  "noa::mr.threads.resolved": "تم الحل",
+  "noa::mr.threads.resolve": "حل",
+  "noa::mr.threads.unresolve": "إلغاء الحل",
+  "noa::mr.threads.reply.placeholder": "اكتب ردًا…",
+  "noa::mr.threads.reply.submit": "رد",
+  "noa::mr.threads.reply.posting": "جارٍ النشر…",
+
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "فحوصات الدمج",
   "noa::mr.mergeStatus.mergeable": "قابل للدمج",

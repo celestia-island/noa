@@ -233,6 +233,17 @@ const messages: Record<string, string> = {
   "noa::mr.review.summary.stale": "有 {count} 個批准針對較舊的 head",
   "noa::mr.review.overviewChip": "審批：{approvals} / {required} 個批准",
 
+  // ── inline review threads ──
+  "noa::mr.threads.title": "留言串",
+  "noa::mr.threads.empty": "還沒有留言串。",
+  "noa::mr.threads.outdated": "已過時",
+  "noa::mr.threads.resolved": "已解決",
+  "noa::mr.threads.resolve": "解決",
+  "noa::mr.threads.unresolve": "取消解決",
+  "noa::mr.threads.reply.placeholder": "撰寫回覆…",
+  "noa::mr.threads.reply.submit": "回覆",
+  "noa::mr.threads.reply.posting": "發佈中…",
+
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "合併檢查",
   "noa::mr.mergeStatus.mergeable": "可合併",

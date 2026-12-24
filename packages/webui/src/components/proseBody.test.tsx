@@ -118,6 +118,7 @@ const requestReads = (comments: PrComment[]): Record<string, unknown> => ({
   "snapshots.list": [],
   "prs.comments.list": { comments },
   "prs.reviews.list": { reviews: [] },
+  "prs.threads.list": { head_tree: "tree-head", threads: [] },
   "milestones.list": { milestones: [] },
   "users.list": { users: [] },
 });
