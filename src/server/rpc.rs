@@ -4566,8 +4566,10 @@ async fn repo_delete(state: &AppState, params: RepoNameParams) -> Result<Value, 
 // ONE named params object in, a [wire_result]-typed struct out, a typed 404
 // for an unknown ticket, and the author taken from the connection.
 
-/// The largest comment body this lane stores (UTF-8 bytes, after trimming).
-pub const MAX_COMMENT_BYTES: usize = 16 * 1024;
+/// The largest comment or thread-post body this lane stores (UTF-8 bytes,
+/// after trimming), defined with the review model so comments and thread
+/// posts share ONE cap.
+pub use super::review_store::MAX_COMMENT_BYTES;
 
 /// The identity name a write attributes its record to: the CONNECTION,
 /// never a client-supplied one. The guard already refused an identity that
