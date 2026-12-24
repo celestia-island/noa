@@ -24,6 +24,8 @@ minimumReleaseAgeExclude:
   - '@celestia-island/hikari@0.55.241'
   # 0.55.585 same-day pickup: HkBoard3D zoom/minimap + 2029 flyToNode/3D tube fixes.
   - "@celestia-island/hikari@0.55.585"
+  # 0.55.608 same-day pickup: HkDiffViewer annotations / line-click for the console review threads.
+  - "@celestia-island/hikari@0.55.608"
   # hikari 0.55.186+ rides the unified tairitsu-transport ^0.2 (2026-10-17).
   - '@celestia-island/tairitsu-transport'
   # The console's one transport (2026-12-22): the PLANA RPC client on
