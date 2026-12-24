@@ -33,6 +33,8 @@ new_line: number | null,
 head_tree: string, 
 /**
  * The commented line's text at anchor time, so an outdated thread can
- * still show what it pointed at. Empty when unknown.
+ * still show what it pointed at. Optional on the wire and display-only:
+ * the store trims and caps it; it is never derived or verified against
+ * the diff. Empty when unknown.
  */
 line_text: string, };

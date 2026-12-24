@@ -352,6 +352,11 @@ impl UserRegistry {
                     crate::server::review_store::ReviewStore::clear_person_in(&txn, &name)?;
                 cascade.comments =
                     crate::server::review_store::ReviewStore::clear_comments_in(&txn, &name)?;
+                // The identity's thread posts go too (a thread whose opening
+                // post was theirs is deleted whole, and any thread they
+                // resolved is reopened) in the same transaction.
+                cascade.threads =
+                    crate::server::review_store::ReviewStore::clear_threads_in(&txn, &name)?;
                 if let Some(hook) = &hook {
                     EventStore::append_in(
                         &txn,

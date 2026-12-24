@@ -20,4 +20,10 @@ verdicts: number,
 /**
  * Comments the user posted, removed with them.
  */
-comments: number, };
+comments: number, 
+/**
+ * Thread rows changed when the user was deleted (deleted whole or
+ * rewritten): their posts were removed and any thread they resolved was
+ * reopened; a thread whose opening post was theirs is deleted whole.
+ */
+threads: number, };

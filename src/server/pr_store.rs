@@ -580,6 +580,10 @@ pub struct PeopleCascade {
     pub verdicts: u32,
     /// Comments the user posted, removed with them.
     pub comments: u32,
+    /// Thread rows changed when the user was deleted (deleted whole or
+    /// rewritten): their posts were removed and any thread they resolved was
+    /// reopened; a thread whose opening post was theirs is deleted whole.
+    pub threads: u32,
 }
 
 #[cfg(test)]
@@ -919,7 +923,8 @@ mod tests {
                 assignee: 1,
                 reviewers: 0,
                 verdicts: 0,
-                comments: 0
+                comments: 0,
+                threads: 0
             }
         );
         let cascade = PrStore::clear_person_in(&txn, "carol").unwrap();
@@ -929,7 +934,8 @@ mod tests {
                 assignee: 0,
                 reviewers: 2,
                 verdicts: 0,
-                comments: 0
+                comments: 0,
+                threads: 0
             }
         );
         txn.commit().unwrap();
@@ -952,7 +958,8 @@ mod tests {
                 assignee: 1,
                 reviewers: 1,
                 verdicts: 0,
-                comments: 0
+                comments: 0,
+                threads: 0
             }
         );
         assert_eq!(

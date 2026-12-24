@@ -509,6 +509,7 @@ mod tests {
                 reviewers: 1,
                 verdicts: 0,
                 comments: 0,
+                threads: 0,
             },
             "both fields on one request"
         );
@@ -531,7 +532,8 @@ mod tests {
                 assignee: 0,
                 reviewers: 2,
                 verdicts: 0,
-                comments: 0
+                comments: 0,
+                threads: 0
             }
         );
         assert!(get(&state, first.number).await.reviewers.is_empty());
@@ -550,7 +552,8 @@ mod tests {
                 assignee: 0,
                 reviewers: 1,
                 verdicts: 0,
-                comments: 0
+                comments: 0,
+                threads: 0
             }
         );
         assert!(state

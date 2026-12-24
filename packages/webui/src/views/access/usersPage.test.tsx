@@ -67,7 +67,7 @@ function responder(shelf: Shelf): Responder {
         shelf.users = shelf.users.filter((user) => user.name !== params.name);
         return {
           deleted: true,
-          cleared: shelf.cleared ?? { assignee: 0, reviewers: 0, verdicts: 0, comments: 0 },
+          cleared: shelf.cleared ?? { assignee: 0, reviewers: 0, verdicts: 0, comments: 0, threads: 0 },
         };
       }
       default:
@@ -317,7 +317,7 @@ describe("users page", () => {
   it("deletes only on confirm, names the user, reloads the list and reports the cascade", async () => {
     const shelf: Shelf = {
       users: [DANA, EVE],
-      cleared: { assignee: 1, reviewers: 2, verdicts: 3, comments: 4 },
+      cleared: { assignee: 1, reviewers: 2, verdicts: 3, comments: 4, threads: 0 },
     };
     hub.respond = responder(shelf);
     const { wrapper } = await mountPage("admin");
