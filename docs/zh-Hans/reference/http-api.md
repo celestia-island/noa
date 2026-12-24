@@ -487,7 +487,7 @@ issue 的 `title` + `body` + `project` + `author` + `#number`；标签的 `name`
 控制台不再在浏览器里对 `repos.list` + `prs.list` + `snapshots.list` + 十个 `runs.list` 扇出再合并。
 每个**被挂钩的**写方法都恰好追加一条事件，`actor` 是处理程序已握有的身份名（RPC 车道为连接身份，REST 车道为中间件解析的身份；没有身份时记 `system`）。**尚未挂钩**（记作残余）：`prs.labels.set`、`issues.labels.set`、`prs.milestone.set`、`repos.register`、`repos.delete`、`mirror.jobs.upsert`、`mirror.jobs.delete`、`mirror.run`、`snapshots.export`（只写用户的镜像暂存克隆，不改任何存储表）。**账号事件**（`user.created` / `user.deleted`）只对能读 `users.list` 的角色（admin）可见：对其他人，存储扫描**在计数分页与探针之前**就跳过这些行——它们不占页位、不参与 `next` 的计算，指针指向被隐藏行时按**未知游标**拒绝（`-32602`），所以非 admin 请求 `kinds: ["user.created"]` 得到空页且 `next: null`，也无法借此推断隐藏行的存在或数量。（仍在文档内的残余：可见的 id 形如 `<day>:<seq>`，号码的空档本身能说明某天有事件被隐去。）
 事件的 `kind` 是稳定字符串：`merge_request.created` / `.updated` / `.closed` / `.merged`、`review.submitted`、`comment.created`
-（**只有一种**，由 `subject` 区分是合并请求的评论还是 issue 的评论）、`thread.created` / `.replied` / `.resolved`、`issue.created` / `.updated` / `.closed` / `.reopened`、
+（**只有一种**，由 `subject` 区分是合并请求的评论还是 issue 的评论）、`thread.created` / `.replied` / `.resolved` / `.reopened`、`issue.created` / `.updated` / `.closed` / `.reopened`、
 `label.created` / `.deleted`、`milestone.created` / `.updated` / `.deleted`、`assignee.set`、`reviewers.set`、`user.created` / `.deleted`。
 每条记录为 `{ id, kind, actor, subject, title, created_us }`：`id` 为 `<day>:<seq>`（翻页游标）；`subject` 是事件发生在什么上
 （`merge_request:<repo>:<n>`、`issue:<n>`、`label:<name>`、`milestone:<name>`、`user:<name>`，页面据此深链）；`title` 是当时的记录标题（名称），最多 200 字符。

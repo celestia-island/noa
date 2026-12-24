@@ -36,9 +36,9 @@
 //! `review.submitted` and `comment.created`, both on the subject
 //! `merge_request:<repo>:<n>` titled with the request's own title, read
 //! inside that transaction. The thread writes take one too: `thread.created`,
-//! `thread.replied` and `thread.resolved` ride the same transaction as the
-//! thread row (`resolved` only when the state actually changes -- an
-//! idempotent resolve appends nothing).
+//! `thread.replied` and `thread.resolved` (or `thread.reopened` for an
+//! unresolve) ride the same transaction as the thread row (`resolved` only
+//! when the state actually changes -- an idempotent resolve appends nothing).
 //!
 //! A thread write states its own refusals ([`ReviewRefusal`]: a blank or
 //! over-long post body, an anchor that cannot be located, or a cap reached --
@@ -749,8 +749,9 @@ impl ReviewStore {
     /// identity name `by` and `resolved_us`; unresolving clears both. The
     /// call is idempotent: a thread already in the requested state keeps its
     /// stored resolver and timestamp. `None` = no thread by that id on the
-    /// PR, nothing written. With a hook, the `thread.resolved` event rides
-    /// the same transaction -- only when the state actually changed; an
+    /// PR, nothing written. With a hook, the `thread.resolved` (or, for
+    /// `resolved == false`, `thread.reopened`) event rides the same
+    /// transaction -- only when the state actually changed; an
     /// idempotent resolve writes no row and appends no event.
     pub async fn resolve_thread(
         &self,

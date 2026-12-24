@@ -141,7 +141,7 @@
 //! (outdated or resolved threads may still be replied to and a reply never
 //! auto-unresolves) and `prs.threads.resolve` sets or clears the resolution
 //! with the connection identity as `resolved_by`. Thread writes append
-//! `thread.created` / `thread.replied` / `thread.resolved` on the request
+//! `thread.created` / `thread.replied` / `thread.resolved` / `thread.reopened` on the request
 //! subject in the SAME write transaction as the thread row (an idempotent
 //! resolve changes no row and appends no event); all three are writes and
 //! the list is a read.
@@ -424,7 +424,7 @@
 //! the browser. The kinds are stable strings (`merge_request.created` /
 //! `.closed` / `.merged`, `review.submitted`, `comment.created` -- ONE
 //! kind, the subject says whether it is a request's or an issue's --
-//! `thread.created` / `.replied` / `.resolved`,
+//! `thread.created` / `.replied` / `.resolved` / `.reopened`,
 //! `issue.created` / `.updated` / `.closed` / `.reopened`, `label.created`
 //! / `.deleted`, `milestone.created` / `.updated` / `.deleted`,
 //! `assignee.set`, `reviewers.set`, `user.created` / `.deleted`); each
@@ -5040,6 +5040,15 @@ async fn thread_create(
     let anchor = match params.anchor {
         Some(input) => {
             let diff = pr_diff(state, &record).await?;
+            // A sentinel head ("" -- the head workspace has no snapshots yet)
+            // cannot anchor a thread: an empty head_tree is the stored
+            // "legacy / unknown" spelling, and an anchor minted with it would
+            // never read as outdated. Refuse before the equality check.
+            if diff.head_tree.is_empty() {
+                return Err(JsonRpcError::invalid_params(
+                    "head has no snapshot yet: a thread cannot be anchored to it",
+                ));
+            }
             if input.head_tree != diff.head_tree {
                 return Err(JsonRpcError::invalid_params(
                     "head has moved: the anchor's head_tree is not the current head tree; reload",
@@ -10309,6 +10318,67 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string()
+    }
+
+    /// A PR whose head has no snapshot yet answers `diff.pr` with the empty
+    /// head_tree sentinel. An anchor cannot be minted on that: the stored
+    /// "" is the legacy / unknown spelling and would never read as outdated.
+    /// The create is refused before the equality check and writes no row.
+    #[tokio::test]
+    async fn an_anchored_thread_is_refused_on_a_head_without_a_snapshot() {
+        let (_tmp, app, _reader, operator, state) = fixture_with_operator().await;
+        // The head workspace EXISTS but has no snapshot yet: its head is the
+        // `noa_empty` sentinel, which `diff.pr` spells as the empty tree. (A
+        // head workspace that does not exist at all is a 404 before this.)
+        put_workspace(&state, "fresh-head", &SnapshotId("noa_empty".to_string())).await;
+        let number = put_pr(&state, "noa_empty", "fresh-head", "open", None).await;
+        let head_tree = diff_head_tree(&app, number).await;
+        assert_eq!(head_tree, "", "the sentinel head spells as the empty tree");
+
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.threads.create",
+                json!({
+                    "number": number,
+                    "body": "look",
+                    "anchor": { "path": "a.txt", "new_line": 1, "head_tree": "" },
+                }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("no snapshot yet"),
+            "{body}"
+        );
+        let listed = body_get(&app, "prs.threads.list", json!({ "number": number })).await
+            ["result"]["threads"]
+            .as_array()
+            .map(|rows| rows.len())
+            .unwrap_or(0);
+        assert_eq!(listed, 0, "a refused create writes no row");
+
+        // A PR-level thread (no anchor) still opens on such a head.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.threads.create",
+                json!({ "number": number, "body": "unanchored", "anchor": null }),
+            ),
+            Some(&operator),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("error").is_none(), "{body}");
+        assert_eq!(body["result"]["anchor"], JsonValue::Null);
     }
 
     /// The thread lane round trip: a reader lists, an operator opens an
