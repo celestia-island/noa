@@ -109,8 +109,8 @@ base 本身没有 `[merge]` 时不存在“变弱”，PR 新增一条策略可�
 以及把快照序列化进镜像暂存克隆的 `snapshots.export`（write：回放 `POST /api/v1/repos/{name}/snapshots/{id}/export` 的同一次导出，让快照详情页不必走 REST 车道），
 以及解析正文交叉引用的 `refs.resolve`（read：合并请求与 issue 的编号空间彼此独立，服务端解析、控制台只链接解析得出的引用，见下）。
 
-**鉴权**：两种承载等价——`Authorization: Bearer <token>`（CLI / POST）或 `?token=<token>`
-（浏览器 WebSocket 唯一可用的承载）。bootstrap token 与用户 token 走同一条判定（常量时间），
+**鉴权**：同一凭据、两种承载——`Authorization: Bearer <token>`（CLI / 浏览器 HTTP POST），或 `?token=<token>`
+（**仅** WebSocket 升级请求；浏览器 WebSocket 无法设头，这是它唯一可用的承载）。**普通 POST 带 `?token=` 一律按缺凭据拒绝**（`-32005`）：HTTP 车道从来用头，URL 里的 token 只会白白落进反代访问日志。bootstrap token 与用户 token 走同一条判定（常量时间），
 失败按 `-32005` 返回；限流与 REST 共用同一把尺子——键 = 服务端观测到的对端地址（有
 `ConnectInfo` 时），否则才信代理头，所以换 `X-Forwarded-For` 换不来新额度。⚠️ `?token=` 会
 出现在反代的 `$request` 日志里：边缘 vhost 对 `/api/rpc` 须改用不含 query 的日志格式。

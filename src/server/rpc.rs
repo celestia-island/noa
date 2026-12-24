@@ -477,10 +477,14 @@
 //! fault is the constant internal error; nothing is written, so no event is
 //! appended.
 //!
-//! Auth: the same two credentials the REST lane accepts, carried either as
-//! Authorization: Bearer <token> or as the token query parameter -- a browser
-//! WebSocket cannot set a header, and the fleet client appends the token to
-//! the dial URL. The resolved identity rides the connection as [NoaIdentity];
+//! Auth: the same credential the REST lane accepts, carried as
+//! Authorization: Bearer <token>, or as the token query parameter ON A
+//! WEBSOCKET UPGRADE ONLY -- a browser WebSocket cannot set a header, and the
+//! fleet client appends the token to the dial URL. A plain POST carrying
+//! `?token=` is refused like a credential-less one: the HTTP lane has always
+//! used the header, and a token in a POST URL would sit in the reverse
+//! proxy's access log for no benefit. The resolved identity rides the
+//! connection as [NoaIdentity];
 //! [required_capability] decides per method, and it is deliberately total: an
 //! unknown name falls back to the most restricted capability instead of
 //! inheriting whatever a neighbour had.
@@ -770,8 +774,13 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
         .config(config)
         .auth(move |headers: &HeaderMap, uri: &Uri| {
             let state = auth_state.clone();
-            // Both carriages are the same credential: the header a CLI client
-            // can set, and the query parameter a browser WebSocket must use.
+            // Both carriages are the same credential, carried differently: the
+            // header a CLI client (and the browser's HTTP POST lane) sets, and
+            // the query parameter ONLY a browser WebSocket upgrade must use --
+            // a browser cannot set headers on a WebSocket dial. A plain POST
+            // never needs the query form, and a token in a POST URL would sit
+            // in the reverse proxy's access log, so on a POST the query is NOT
+            // read: a credential there is refused like a missing one.
             // Extract owned data BEFORE the await -- this hook's future is
             // 'static.
             let presented = headers
@@ -779,7 +788,7 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.strip_prefix("Bearer "))
                 .map(|value| value.trim().to_owned())
-                .or_else(|| query_token(uri));
+                .or_else(|| upgrade_token(headers, uri));
             // The rate limit is NOT applied here: this hook sees neither the
             // peer address nor a trustworthy client identity, so a key
             // derived from headers alone would let a caller mint a fresh
@@ -801,7 +810,7 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
                 let Some(token) = presented.filter(|token| !token.is_empty()) else {
                     return Err(JsonRpcError::new(
                         error_codes::AUTH_ERROR,
-                        "missing credential: send Authorization: Bearer <token> or ?token=<token>",
+                        "missing credential: send Authorization: Bearer <token>, or ?token=<token> on a WebSocket upgrade",
                     ));
                 };
                 // The bootstrap token is noa's machine credential; every other
@@ -3354,8 +3363,22 @@ struct ExportManifest {
     files: Vec<AdminExportFile>,
 }
 
-/// The token query parameter, when present and non-empty.
-fn query_token(uri: &Uri) -> Option<String> {
+/// True when the request is a WebSocket handshake: the upgrade header names
+/// websocket (RFC 6455 `Upgrade`; the server's own upgrade extractor looks
+/// for the same thing). A plain JSON-RPC POST carries no such header.
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+}
+
+/// The token query parameter, read ONLY on a WebSocket upgrade (see
+/// [`is_websocket_upgrade`]); on any other request the query is ignored.
+fn upgrade_token(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    if !is_websocket_upgrade(headers) {
+        return None;
+    }
     uri.query()?.split('&').find_map(|pair| {
         let (key, value) = pair.split_once('=')?;
         (key == "token" && !value.is_empty()).then(|| value.to_owned())
@@ -6674,13 +6697,62 @@ mod tests {
         assert_eq!(body["error"]["code"], error_codes::AUTH_ERROR);
     }
 
+    /// The query token is a WEBSOCKET-ONLY carriage: a browser cannot set
+    /// headers on a WebSocket dial, so that is the one place the server reads
+    /// `?token=`. A plain POST carrying the token in its URL is refused like a
+    /// credential-less one -- a token in a POST URL would otherwise sit in the
+    /// reverse proxy's access log for no benefit (the HTTP lane uses the
+    /// Bearer header).
     #[tokio::test]
-    async fn the_query_token_is_equivalent_to_the_bearer_on_post() {
+    async fn the_query_token_is_refused_on_the_post_lane() {
         let (_tmp, app, _reader) = service().await;
         let uri = format!("{RPC_PATH}?token={TOKEN}");
         let (status, body) = post(&app, &uri, call("system.health", json!({})), None).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::AUTH_ERROR, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("missing credential"),
+            "{body}"
+        );
+        // The same token still authenticates the POST lane through the
+        // header it was always meant to use.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("system.health", json!({})),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["result"]["status"], "ok");
+    }
+
+    /// The two halves of the rule, on the wire shape they read: the upgrade
+    /// detection (case-insensitive `Upgrade: websocket`, absent on a POST)
+    /// and the query read it gates (first `token=` pair, empty ignored).
+    #[test]
+    fn the_query_token_is_read_only_on_a_websocket_upgrade() {
+        let mut upgrade = HeaderMap::new();
+        upgrade.insert(
+            axum::http::header::UPGRADE,
+            axum::http::HeaderValue::from_static("WebSocket"),
+        );
+        let post = HeaderMap::new();
+        let uri: Uri = "/api/rpc?token=abc&x=1".parse().unwrap();
+
+        assert!(is_websocket_upgrade(&upgrade));
+        assert!(!is_websocket_upgrade(&post));
+        assert_eq!(upgrade_token(&upgrade, &uri).as_deref(), Some("abc"));
+        // On a POST the same URI yields nothing: the token is not read.
+        assert_eq!(upgrade_token(&post, &uri), None);
+
+        let empty: Uri = "/api/rpc?token=&token=".parse().unwrap();
+        assert_eq!(upgrade_token(&upgrade, &empty), None);
+        let other: Uri = "/api/rpc?tokens=abc".parse().unwrap();
+        assert_eq!(upgrade_token(&upgrade, &other), None);
     }
 
     #[tokio::test]
