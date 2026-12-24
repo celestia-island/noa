@@ -478,7 +478,7 @@ const messages: Record<string, string> = {
   "noa::activity.kind.thread.created": "تم فتح خيط نقاش",
   "noa::activity.kind.thread.replied": "تم نشر رد في الخيط",
   "noa::activity.kind.thread.resolved": "تم حل الخيط",
-  "noa::activity.kind.thread.reopened": "تمت إعادة فتح المناقشة",
+  "noa::activity.kind.thread.reopened": "تمت إعادة فتح الخيط",
   "noa::activity.kind.issue.created": "تم فتح مشكلة",
   "noa::activity.kind.issue.updated": "تم تعديل مشكلة",
   "noa::activity.kind.issue.closed": "تم إغلاق مشكلة",

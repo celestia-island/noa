@@ -478,7 +478,7 @@ const messages: Record<string, string> = {
   "noa::activity.kind.thread.created": "Тред создан",
   "noa::activity.kind.thread.replied": "Ответ в треде опубликован",
   "noa::activity.kind.thread.resolved": "Тред решён",
-  "noa::activity.kind.thread.reopened": "Обсуждение открыто заново",
+  "noa::activity.kind.thread.reopened": "Тред открыт заново",
   "noa::activity.kind.issue.created": "Задача открыта",
   "noa::activity.kind.issue.updated": "Задача изменена",
   "noa::activity.kind.issue.closed": "Задача закрыта",

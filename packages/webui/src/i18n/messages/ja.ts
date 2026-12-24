@@ -478,7 +478,7 @@ const messages: Record<string, string> = {
   "noa::activity.kind.thread.created": "スレッド作成",
   "noa::activity.kind.thread.replied": "スレッド返信",
   "noa::activity.kind.thread.resolved": "スレッド解決",
-  "noa::activity.kind.thread.reopened": "討論が再開されました",
+  "noa::activity.kind.thread.reopened": "スレッド再開",
   "noa::activity.kind.issue.created": "課題作成",
   "noa::activity.kind.issue.updated": "課題編集",
   "noa::activity.kind.issue.closed": "課題クローズ",
