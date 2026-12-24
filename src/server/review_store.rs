@@ -330,10 +330,11 @@ impl ReviewGate {
     }
 }
 
-/// A refusal a thread write states itself: a blank or over-long post body, or
-/// an anchor that cannot be located (empty path, no line, a 0 line). The
-/// message is the caller-facing reason; the RPC lane turns it into
-/// INVALID_PARAMS with this text.
+/// A refusal a thread write states itself: a blank or over-long post body, an
+/// anchor that cannot be located (empty path, no line, a 0 line), or a cap
+/// reached (a thread at [`MAX_THREAD_POSTS`] posts, a PR at
+/// [`MAX_THREADS_PER_PR`] threads). The message is the caller-facing reason;
+/// the RPC lane turns it into INVALID_PARAMS with this text.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct ReviewRefusal(pub String);
@@ -619,7 +620,9 @@ impl ReviewStore {
     /// transaction so concurrent creates cannot collide. `anchor` is `None`
     /// for a PR-level thread; a given anchor is validated and its path
     /// trimmed (see [`ThreadAnchor`]). The body follows the comment rule
-    /// exactly: trimmed, non-empty, at most [`MAX_COMMENT_BYTES`].
+    /// exactly: trimmed, non-empty, at most [`MAX_COMMENT_BYTES`]. Refused
+    /// once the PR holds [`MAX_THREADS_PER_PR`] threads (nothing written, no
+    /// id consumed).
     pub async fn create_thread(
         &self,
         pr: u64,
@@ -682,7 +685,9 @@ impl ReviewStore {
     /// INSIDE the write transaction (the highest stored `seq` + 1, so a gap
     /// left by a removal is never reused). The body follows the same rule as
     /// [`create_thread`]. `None` = no thread by that id on the PR, in which
-    /// case nothing is written. A reply never auto-unresolves the thread.
+    /// case nothing is written. A reply never auto-unresolves the thread, and
+    /// is refused once the thread holds [`MAX_THREAD_POSTS`] posts (nothing
+    /// written, no seq consumed).
     pub async fn reply(
         &self,
         pr: u64,
@@ -1869,6 +1874,20 @@ mod tests {
         assert_eq!(text.len() % 2, 0, "cut on a char boundary");
         assert!(text.chars().all(|c| c == 'é'));
         assert!(!text.is_empty());
+        // A 3-byte char: 1024 is NOT a boundary (1024 % 3 == 1), so the cut
+        // must back off to 1023. A naive `text[..1024]` would panic here --
+        // the case the back-off loop exists for (CJK sources).
+        let mut anchor = line_anchor("src/a.rs", Some(1), None);
+        anchor.line_text = "字".repeat(MAX_LINE_TEXT_BYTES);
+        let thread = store
+            .create_thread(1, "ada", Some(anchor), "cjk", 3)
+            .await
+            .unwrap();
+        let text = thread.anchor.unwrap().line_text;
+        assert_eq!(text.len(), MAX_LINE_TEXT_BYTES - 1, "backed off to 1023");
+        assert!(text.chars().all(|c| c == '字'));
+        // A non-refusal error carries no wire message.
+        assert!(refusal_message(&anyhow::anyhow!("storage fault")).is_none());
         // A short line text is trimmed, not lost.
         let mut anchor = line_anchor("src/a.rs", Some(2), None);
         anchor.line_text = "  let y = 2;  ".to_string();
@@ -1927,12 +1946,20 @@ mod tests {
             (listed[0].resolved_by.as_deref(), listed[0].resolved_us),
             (None, None)
         );
-        assert_eq!(listed[0].posts.len(), 1, "only bob's opening post remains");
+        assert_eq!(
+            listed[0].posts.len(),
+            1,
+            "the resolved-only thread keeps its one opening post"
+        );
         assert_eq!(
             (listed[1].resolved_by.as_deref(), listed[1].resolved_us),
             (None, None)
         );
-        assert_eq!(listed[1].posts.len(), 1);
+        assert_eq!(
+            listed[1].posts.len(),
+            1,
+            "only bob's opening post remains after ada's reply went"
+        );
         assert_eq!(
             (listed[2].resolved_by.as_deref(), listed[2].resolved_us),
             (Some("carol"), Some(7))
