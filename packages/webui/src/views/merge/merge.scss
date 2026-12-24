@@ -214,6 +214,23 @@
   gap: var(--space-8, 0.5rem);
 }
 
+// The thread composer the gutter opens under the viewer: the comment
+// composer's anatomy with the anchor line above it and the Post / Cancel
+// pair in one row. Tokens only.
+.noa-thread-composer {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-8, 0.5rem);
+  margin-top: var(--space-8, 0.5rem);
+}
+
+.noa-thread-composer-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8, 0.5rem);
+}
+
 // ── commits: one commit expanded into its own diff (slice 5c) ──────
 // The commits table keeps the span-row panel contract above: the expanded
 // commit's body (its file list, the inline diff) rides one cell under its

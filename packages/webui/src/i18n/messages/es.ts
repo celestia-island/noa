@@ -243,6 +243,12 @@ const messages: Record<string, string> = {
   "noa::mr.threads.reply.placeholder": "Escribe una respuesta…",
   "noa::mr.threads.reply.submit": "Responder",
   "noa::mr.threads.reply.posting": "Publicando…",
+  "noa::mr.threads.count.one": "{count} hilo",
+  "noa::mr.threads.count.other": "{count} hilos",
+  "noa::mr.threads.composer.placeholder": "Comentar esta línea…",
+  "noa::mr.threads.composer.submit": "Publicar",
+  "noa::mr.threads.composer.posting": "Publicando…",
+  "noa::mr.threads.composer.cancel": "Cancelar",
 
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "Comprobaciones de fusión",

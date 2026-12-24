@@ -245,6 +245,12 @@ const messages: Record<string, string> = {
   "noa::mr.threads.reply.placeholder": "Write a reply…",
   "noa::mr.threads.reply.submit": "Reply",
   "noa::mr.threads.reply.posting": "Posting…",
+  "noa::mr.threads.count.one": "{count} thread",
+  "noa::mr.threads.count.other": "{count} threads",
+  "noa::mr.threads.composer.placeholder": "Comment on this line…",
+  "noa::mr.threads.composer.submit": "Post",
+  "noa::mr.threads.composer.posting": "Posting…",
+  "noa::mr.threads.composer.cancel": "Cancel",
 
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "Merge checks",
