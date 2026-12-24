@@ -487,4 +487,118 @@ describe("inline thread gutter", () => {
       wrapper.unmount();
     }
   });
+
+  it("keeps the composer you switch to while an earlier create is still in flight", async () => {
+    const shelf: Shelf = {
+      headTree: HEAD_TREE,
+      threads: [thread(1, anchored({ new_line: 5 })), thread(2, anchored({ new_line: 4 }))],
+    };
+    const base = responder(shelf);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let created = 0;
+    const custom: Responder = async (call) => {
+      if (call.method === "prs.threads.create") {
+        created += 1;
+        await held;
+        return thread(3, anchored({ new_line: 5 }));
+      }
+      return base(call);
+    };
+    const { wrapper } = await mountChanges(shelf, { respond: custom });
+    try {
+      // Post from the addition's badge (new 5): the create is held.
+      await rowOf(wrapper, "add").find(".hk-diff-viewer__anno").trigger("click");
+      await settle();
+      await wrapper.find(".noa-thread-composer textarea").setValue("first line");
+      await button(wrapper, "Post")!.trigger("click");
+      await settle(2);
+      expect(created).toBe(1);
+      // While it is in flight the reader moves the composer to another line
+      // (the context's new side, line 4).
+      const firstContext = rows(wrapper)[0]!;
+      const newSide = firstContext.findAll(".hk-diff-viewer__no")[1]!;
+      await newSide.find(".hk-diff-viewer__anno").trigger("click");
+      await settle();
+      expect(wrapper.find(".noa-thread-composer .noa-thread-anchor").text()).toBe("src/a.ts:4");
+      // The earlier create settles: the composer now open is untouched.
+      release();
+      await settle(6);
+      expect(wrapper.find(".noa-thread-composer").exists()).toBe(true);
+      expect(wrapper.find(".noa-thread-composer .noa-thread-anchor").text()).toBe("src/a.ts:4");
+      expect(
+        (wrapper.find(".noa-thread-composer textarea").element as HTMLTextAreaElement).value,
+      ).toBe("");
+      // ...and the created thread still asked the owner to re-read the list.
+      expect(hub.count("prs.threads.list")).toBe(2);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("never lands an earlier create's refusal under the anchor now open", async () => {
+    const shelf: Shelf = {
+      headTree: HEAD_TREE,
+      threads: [thread(1, anchored({ new_line: 5 })), thread(2, anchored({ new_line: 4 }))],
+    };
+    const base = responder(shelf);
+    let fail!: () => void;
+    const held = new Promise<void>((resolve) => {
+      fail = resolve;
+    });
+    const custom: Responder = async (call) => {
+      if (call.method === "prs.threads.create") {
+        await held;
+        throw statusRefusal(400, "anchor names no line in this change")("prs.threads.create");
+      }
+      return base(call);
+    };
+    const { wrapper } = await mountChanges(shelf, { respond: custom });
+    try {
+      await rowOf(wrapper, "add").find(".hk-diff-viewer__anno").trigger("click");
+      await settle();
+      await wrapper.find(".noa-thread-composer textarea").setValue("first line");
+      await button(wrapper, "Post")!.trigger("click");
+      await settle(2);
+      const firstContext = rows(wrapper)[0]!;
+      await firstContext.findAll(".hk-diff-viewer__no")[1]!.find(".hk-diff-viewer__anno").trigger("click");
+      await settle();
+      expect(wrapper.find(".noa-thread-composer .noa-thread-anchor").text()).toBe("src/a.ts:4");
+      fail();
+      await settle(6);
+      const composer = wrapper.find(".noa-thread-composer");
+      expect(composer.exists()).toBe(true);
+      expect(composer.find(".noa-thread-anchor").text()).toBe("src/a.ts:4");
+      // The refusal belongs to the line that was posted, not this one.
+      expect(composer.find(".hk-alert-error").exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("a re-click on the same anchor keeps the draft, and a closed request hides the composer", async () => {
+    const shelf: Shelf = { headTree: HEAD_TREE, threads: [thread(1, anchored({ new_line: 5 }))] };
+    const { wrapper } = await mountChanges(shelf);
+    try {
+      const badge = rowOf(wrapper, "add").find(".hk-diff-viewer__anno");
+      await badge.trigger("click");
+      await settle();
+      await wrapper.find(".noa-thread-composer textarea").setValue("keep me");
+      await badge.trigger("click");
+      await settle();
+      expect(
+        (wrapper.find(".noa-thread-composer textarea").element as HTMLTextAreaElement).value,
+      ).toBe("keep me");
+      // The request closes while the composer sits open: it disappears and
+      // nothing can be posted from it any more.
+      await wrapper.setProps({ state: "merged" });
+      await settle(4);
+      expect(wrapper.find(".noa-thread-composer").exists()).toBe(false);
+      expect(hub.calls("prs.threads.create")).toHaveLength(0);
+    } finally {
+      wrapper.unmount();
+    }
+  });
 });

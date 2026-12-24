@@ -143,7 +143,9 @@ export const DiffPanelBody = defineComponent({
     async function post(): Promise<void> {
       const anchor = pending.value;
       const body = draft.value.trim();
-      if (anchor === null || body === "" || posting.value || props.number === null) return;
+      // `canPost()` again: the request may have closed (or the caller may have
+      // dropped the writer role) while the composer sat open.
+      if (anchor === null || body === "" || posting.value || !canPost() || props.number === null) return;
       posting.value = true;
       postError.value = null;
       try {
@@ -157,11 +159,16 @@ export const DiffPanelBody = defineComponent({
             head_tree: props.headTree,
           },
         });
-        draft.value = "";
-        pending.value = null;
+        // The composer may have moved to another anchor while the create was
+        // in flight: close only the one this request was posted from, and
+        // never land its refusal under someone else's anchor.
+        if (pending.value === anchor) {
+          draft.value = "";
+          pending.value = null;
+        }
         emit("threadsChanged");
       } catch (error) {
-        postError.value = toGatewayError(error);
+        if (pending.value === anchor) postError.value = toGatewayError(error);
       } finally {
         posting.value = false;
       }
@@ -245,7 +252,7 @@ export const DiffPanelBody = defineComponent({
                 annotations={annotations.value}
                 onLine-click={openComposer}
               />
-              {pending.value !== null ? renderComposer(pending.value) : null}
+              {pending.value !== null && canPost() ? renderComposer(pending.value) : null}
             </div>
           );
         }
