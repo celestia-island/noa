@@ -321,7 +321,7 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
 - `prs.threads.resolve { number, thread, resolved }`（write）：以连接身份解决 / 取消解决讨论串（任何可写身份都可）；
   `resolved: true` 记录 `resolved_by` = 连接身份名与 `resolved_us`，`false` 清空两者；**幂等**：已是目标状态时
   原样返回、保留原 `resolved_by` / `resolved_us`、不追加事件；PR 非 open → `-32602`；未知 `thread` → 404。
-  `thread.resolved` 事件只在状态真正改变时、与行写入在同一个写事务里提交。
+  `thread.resolved` / `thread.reopened` 事件只在状态真正改变时、与行写入在同一个写事务里提交：`resolved: true` 记「已解决」，`resolved: false` 记「重新打开」——审计流说的是实际发生的事，不是它的反面；幂等的空操作不追加事件。
 - `prs.mergeStatus { number }`：**合并闸的只读预览**——与 `prs.merge` 执行**同一套判定**
   （服务端共享同一个求值函数），但不创建合并快照、不推进工作区、不改 PR 记录，也**不写任何对象**——合并树与子树都在内存缓冲里求值，`prs.merge` 在全部门禁通过后才落盘；一个**被挡下的合并也不写对象**。返回
   `{ mergeable, checks, conflicts, blocking }`：`checks` 按求值顺序列出适用的检查，每项

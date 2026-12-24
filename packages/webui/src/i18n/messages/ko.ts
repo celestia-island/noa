@@ -478,6 +478,7 @@ const messages: Record<string, string> = {
   "noa::activity.kind.thread.created": "스레드 생성됨",
   "noa::activity.kind.thread.replied": "스레드 답글 작성됨",
   "noa::activity.kind.thread.resolved": "스레드 해결됨",
+  "noa::activity.kind.thread.reopened": "토론이 다시 열림",
   "noa::activity.kind.issue.created": "이슈 열림",
   "noa::activity.kind.issue.updated": "이슈 편집됨",
   "noa::activity.kind.issue.closed": "이슈 닫힘",

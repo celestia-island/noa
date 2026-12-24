@@ -480,6 +480,7 @@ const messages: Record<string, string> = {
   "noa::activity.kind.thread.created": "Thread opened",
   "noa::activity.kind.thread.replied": "Thread reply posted",
   "noa::activity.kind.thread.resolved": "Thread resolved",
+  "noa::activity.kind.thread.reopened": "Thread reopened",
   "noa::activity.kind.issue.created": "Issue opened",
   "noa::activity.kind.issue.updated": "Issue edited",
   "noa::activity.kind.issue.closed": "Issue closed",

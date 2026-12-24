@@ -2934,7 +2934,7 @@ pub struct UserDeleteParams {
     pub name: String,
 }
 
-/// users.delete result: the cascade's four counts ride the answer, where
+/// users.delete result: the cascade's five counts ride the answer, where
 /// the REST route's bare 204 drops them, so the console can say what the
 /// delete cleared.
 #[derive(Debug, Serialize, ts_rs::TS)]
@@ -4802,7 +4802,7 @@ async fn repo_delete(state: &AppState, params: RepoNameParams) -> Result<Value, 
 
 // --- review: comments and verdicts -----------------------------------------
 //
-// The five review methods have no REST handler to replay (the REST lane
+// The nine review methods have no REST handler to replay (the REST lane
 // meets the review model only as the merge gate inside `merge_pr`). They
 // read and write the review store directly, under the conventions above:
 // ONE named params object in, a [wire_result]-typed struct out, a typed 404
@@ -5118,7 +5118,9 @@ async fn thread_reply(
 /// identity as `resolved_by` and the time; `resolved: false` clears both.
 /// The call is idempotent: a thread already in the requested state keeps its
 /// stored resolver and time, and a no-op appends no event. `thread.resolved`
-/// rides the same write transaction as the changed thread row.
+/// (or `thread.reopened` for `resolved: false`) rides the same write
+/// transaction as the changed thread row -- the audit feed must say what
+/// happened, not its opposite.
 async fn thread_resolve(
     state: &AppState,
     params: PrThreadResolveParams,
@@ -5134,7 +5136,14 @@ async fn thread_resolve(
             params.resolved,
             author,
             now,
-            Some(EventHook::new(EventKind::ThreadResolved, author)),
+            Some(EventHook::new(
+                if params.resolved {
+                    EventKind::ThreadResolved
+                } else {
+                    EventKind::ThreadReopened
+                },
+                author,
+            )),
         )
         .await
         .map_err(|error| review_write_error("prs.threads.resolve write", error))?;
@@ -5818,7 +5827,7 @@ async fn user_create(
 }
 
 /// `users.delete`: delete the account and cascade every record that named
-/// it in one write transaction; the answer carries the four counts. An
+/// it in one write transaction; the answer carries the five counts. An
 /// unknown name is the typed 404 -- and so is `bootstrap`, which is never a
 /// row. The `user.deleted` event rides the registry's transaction.
 async fn user_delete(
@@ -10459,7 +10468,7 @@ mod tests {
                     subject.clone()
                 ),
                 (
-                    "thread.resolved".to_string(),
+                    "thread.reopened".to_string(),
                     "bootstrap".to_string(),
                     subject.clone()
                 ),
@@ -15809,7 +15818,7 @@ mod tests {
         );
     }
 
-    /// `users.delete` answers the four cascade counts the REST route's bare
+    /// `users.delete` answers the five cascade counts the REST route's bare
     /// 204 drops, leaves no dangling name, kills the token, and appends
     /// `user.deleted` attributed to the DELETER's connection; an unknown
     /// name is the typed 404 -- `bootstrap` included, since it is never a

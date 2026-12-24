@@ -478,6 +478,7 @@ const messages: Record<string, string> = {
   "noa::activity.kind.thread.created": "Fil ouvert",
   "noa::activity.kind.thread.replied": "Réponse ajoutée au fil",
   "noa::activity.kind.thread.resolved": "Fil résolu",
+  "noa::activity.kind.thread.reopened": "Fil de discussion rouvert",
   "noa::activity.kind.issue.created": "Ticket ouvert",
   "noa::activity.kind.issue.updated": "Ticket modifié",
   "noa::activity.kind.issue.closed": "Ticket fermé",

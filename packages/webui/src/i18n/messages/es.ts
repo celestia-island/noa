@@ -478,6 +478,7 @@ const messages: Record<string, string> = {
   "noa::activity.kind.thread.created": "Hilo abierto",
   "noa::activity.kind.thread.replied": "Respuesta publicada en el hilo",
   "noa::activity.kind.thread.resolved": "Hilo resuelto",
+  "noa::activity.kind.thread.reopened": "Hilo reabierto",
   "noa::activity.kind.issue.created": "Incidencia abierta",
   "noa::activity.kind.issue.updated": "Incidencia editada",
   "noa::activity.kind.issue.closed": "Incidencia cerrada",

@@ -22,7 +22,7 @@
 //! write transaction ([`UserRegistry::delete`] opens it;
 //! [`UserRegistry::remove_in`] and `PrStore::clear_person_in` write inside
 //! it), so no record can name a user the registry no longer holds for
-//! longer than that write. The answer reports all four counts (assignee, reviewers, verdicts, comments).
+//! longer than that write. The answer reports all five counts (assignee, reviewers, verdicts, comments, threads).
 //!
 //! Both registry writes are also activity events (slice 6a): with an
 //! `EventHook`, `create` appends `user.created` for a NEW row (a token

@@ -97,6 +97,7 @@ const KIND_GROUPS: ActivityKindGroup[] = [
       "thread.created",
       "thread.replied",
       "thread.resolved",
+      "thread.reopened",
     ],
   },
   {

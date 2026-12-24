@@ -478,6 +478,7 @@ const messages: Record<string, string> = {
   "noa::activity.kind.thread.created": "討論串已建立",
   "noa::activity.kind.thread.replied": "討論串已回覆",
   "noa::activity.kind.thread.resolved": "討論串已解決",
+  "noa::activity.kind.thread.reopened": "討論串已重新開啟",
   "noa::activity.kind.issue.created": "議題已新增",
   "noa::activity.kind.issue.updated": "議題已編輯",
   "noa::activity.kind.issue.closed": "議題已關閉",

@@ -556,6 +556,7 @@ describe("activity page", () => {
           "thread.created",
           "thread.replied",
           "thread.resolved",
+          "thread.reopened",
         ],
         actor: "carol",
       });
@@ -785,6 +786,7 @@ describe("activity page", () => {
           "thread.created",
           "thread.replied",
           "thread.resolved",
+          "thread.reopened",
         ],
       ],
       ["Issues", "issues", ["issue.created", "issue.updated", "issue.closed", "issue.reopened"]],
@@ -826,6 +828,7 @@ describe("activity page", () => {
           "thread.created",
           "thread.replied",
           "thread.resolved",
+          "thread.reopened",
         ],
         actor: "bob",
       };
