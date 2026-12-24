@@ -130,6 +130,12 @@ export const DiffPanelBody = defineComponent({
       postError.value = null;
     }
 
+    /** Same anchor by VALUE: the viewer hands a fresh object per click, so an
+     *  A -> B -> back-to-A switch is the same anchor again. */
+    function isSameAnchor(anchor: DiffLineClick, payload: DiffLineClick): boolean {
+      return anchor.side === payload.side && anchor.line === payload.line;
+    }
+
     function cancelComposer(): void {
       pending.value = null;
       draft.value = "";
@@ -162,13 +168,15 @@ export const DiffPanelBody = defineComponent({
         // The composer may have moved to another anchor while the create was
         // in flight: close only the one this request was posted from, and
         // never land its refusal under someone else's anchor.
-        if (pending.value === anchor) {
+        if (pending.value !== null && isSameAnchor(pending.value, anchor)) {
           draft.value = "";
           pending.value = null;
         }
         emit("threadsChanged");
       } catch (error) {
-        if (pending.value === anchor) postError.value = toGatewayError(error);
+        if (pending.value !== null && isSameAnchor(pending.value, anchor)) {
+          postError.value = toGatewayError(error);
+        }
       } finally {
         posting.value = false;
       }

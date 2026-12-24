@@ -578,6 +578,32 @@ describe("inline thread gutter", () => {
     }
   });
 
+  it("ignores a PR-level thread and a foreign path at the same line, and marks a mixed line attention", async () => {
+    const shelf: Shelf = {
+      headTree: HEAD_TREE,
+      threads: [
+        // A PR-level thread (no anchor) must not crash the annotations.
+        thread(1, null),
+        // Another path anchoring at the SAME line number the addition renders:
+        // if the path guard were dropped this would badge this file.
+        thread(2, anchored({ path: "README.md", new_line: 5 })),
+        // Mixed line: unresolved first, resolved last -- the unresolved thread
+        // must keep the line in the attention tone (OR-merge, not last-wins).
+        thread(3, anchored({ new_line: 5 })),
+        thread(4, anchored({ new_line: 5 }), "ada"),
+      ],
+    };
+    const { wrapper } = await mountChanges(shelf);
+    try {
+      const badge = rowOf(wrapper, "add").find(".hk-diff-viewer__anno");
+      expect(badge.exists()).toBe(true);
+      expect(badge.text()).toBe("2");
+      expect(badge.attributes("data-tone")).toBe("attention");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it("a re-click on the same anchor keeps the draft, and a closed request hides the composer", async () => {
     const shelf: Shelf = { headTree: HEAD_TREE, threads: [thread(1, anchored({ new_line: 5 }))] };
     const { wrapper } = await mountChanges(shelf);
