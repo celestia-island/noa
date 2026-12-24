@@ -307,6 +307,8 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
 - `prs.threads.create { number, body, anchor?: { path, old_line, new_line, head_tree, line_text? } | null }`（write）：
   以连接身份开一条讨论串；PR 非 open → `-32602` "PR is not open"，什么都不写。`body` 与评论同规则
   （去首尾空白后非空、≤ 16 KiB，否则 `-32602`）。`anchor` 缺省或 `null` = PR 级讨论串。给出锚点时**在写入前于线上校验**：
+  **head 尚无快照**（head 工作区存在但_tip_ 是 `noa_empty` 哨兵，`diff.pr.head_tree` 为空串）→ 带锚点的创建直接 `-32602`
+  （`head has no snapshot yet…`）——空串是存储里「遗留 / 未知」的拼写，拿它铸出的锚点永远不会被判为过期；PR 级讨论串仍可开。
   `head_tree` 必须等于该 PR **当前** head 树哈希（即 `diff.pr.head_tree`）——不等 → `-32602`
   （`head has moved: …`，乐观并发：视图过期就重载，什么都不写）；`path` 必须是 `diff.pr` 文件集合里的一条变更路径
   （含 deleted 路径）——不在 → `-32602`；行号不变量（至少一行、1 起）由存储校验并映射为 `-32602`。

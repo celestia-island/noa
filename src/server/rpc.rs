@@ -131,8 +131,8 @@
 //! empty value means the empty-snapshot sentinel); the client derives
 //! `outdated` by comparing each anchor's `head_tree` with it, exactly as the
 //! merge gate judges an approval. `prs.threads.create` validates on the wire
-//! before the store runs: the anchor's `head_tree` must equal the current
-//! head tree (a moved head is INVALID_PARAMS with nothing written), and its
+//! before the store runs: a sentinel (empty) head refuses an anchored thread,
+//! the anchor's `head_tree` must equal the current head tree (a moved head is INVALID_PARAMS with nothing written), and its
 //! `path` must be one of the diff pair's changed paths; the store checks at
 //! least one 1-based line, the post body rule and the caps. An anchor's
 //! `line_text` is accepted optionally from the caller and is display-only
@@ -5023,7 +5023,9 @@ async fn threads_list(state: &AppState, params: PrNumberParams) -> Result<Value,
 
 /// `prs.threads.create`: open a thread as the connection identity. The
 /// request must be open. Without an anchor the thread is PR-level; with one,
-/// its `head_tree` must equal the PR's current head tree (a stale view is
+/// a head that is the empty-snapshot sentinel is refused outright (an anchor
+/// minted on the empty tree would never read as outdated), its `head_tree`
+/// must equal the PR's current head tree (a stale view is
 /// refused with INVALID_PARAMS and nothing is written) and its `path` must be
 /// one of the diff pair's changed paths. The store checks the anchor's line
 /// invariant, the post body rule and the caps. `line_text` is accepted
@@ -10330,8 +10332,15 @@ mod tests {
         // The head workspace EXISTS but has no snapshot yet: its head is the
         // `noa_empty` sentinel, which `diff.pr` spells as the empty tree. (A
         // head workspace that does not exist at all is a 404 before this.)
+        // The BASE carries a file, so `a.txt` IS one of the pair's changed
+        // paths: without the sentinel guard the path check would pass and an
+        // anchor would be minted on the empty tree — this is the dangerous
+        // shape, not a path refusal in disguise.
+        let base_tree = put_tree(&state, vec![blob_entry("a.txt", "base-a")]).await;
+        let base_snap = put_snapshot(&state, &base_tree, "master", 100).await;
+        put_workspace(&state, "master", &base_snap).await;
         put_workspace(&state, "fresh-head", &SnapshotId("noa_empty".to_string())).await;
-        let number = put_pr(&state, "noa_empty", "fresh-head", "open", None).await;
+        let number = put_pr(&state, &base_snap.0, "fresh-head", "open", None).await;
         let head_tree = diff_head_tree(&app, number).await;
         assert_eq!(head_tree, "", "the sentinel head spells as the empty tree");
 
