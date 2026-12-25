@@ -28,7 +28,9 @@
 // Inline review threads are the third read (`prs.threads.list`, walked
 // page by page to the whole list): the current head tree beside every
 // thread, so an anchor from another head reads outdated (derive it, never
-// store it). The list carries each thread's NEWEST posts only; one the
+// store it); an outdated thread also shows the line text the server derived
+// when it was created, since the diff no longer has that line. The list
+// carries each thread's NEWEST posts only; one the
 // server cut offers a Show-all button that reads the whole thread through
 // `prs.threads.get` and replaces it in place. A reply or the resolve toggle
 // writes and re-reads the whole discussion, and the server stays the gate
@@ -397,9 +399,17 @@ export const MrDiscussion = defineComponent({
       return <p class="noa-muted">{t("common.loading")}</p>;
     }
 
+    // An outdated thread's line is no longer in the diff the console shows, so
+    // the text the server derived at create time rides under the label; a
+    // current thread needs nothing extra (the diff itself shows the line).
+    function anchorLine(anchor: ThreadAnchor, outdated: boolean): string | null {
+      return outdated && anchor.line_text !== "" ? anchor.line_text : null;
+    }
+
     function renderThread(thread: PrThreadSummary, anchor: ThreadAnchor, headTree: string) {
       const resolved = thread.resolved_by !== null;
       const outdated = anchor.head_tree !== headTree;
+      const line = anchorLine(anchor, outdated);
       return (
         <li key={thread.id} class="noa-thread">
           <div class="noa-thread-head">
@@ -428,6 +438,7 @@ export const MrDiscussion = defineComponent({
               </span>
             ) : null}
           </div>
+          {line === null ? null : <span class="noa-thread-line noa-mono">{line}</span>}
           <ul class="noa-thread-posts">
             {thread.posts.map((post) => (
               <li key={post.seq} class="noa-thread-post">

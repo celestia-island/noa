@@ -1452,6 +1452,60 @@ describe("merge request discussion", () => {
     }
   });
 
+  it("shows an outdated thread's line text under its label and nothing extra for a current one", async () => {
+    const post = (author: string, body: string): PrPost => ({ seq: 1, author, body, created_us: 1_700_000_100_000_000 });
+    const current: PrThread = {
+      id: 1,
+      // Current (THREAD_HEAD) WITH a text: the diff shows the line, so the
+      // text must not repeat under the label.
+      anchor: { path: "src/lib.rs", old_line: 10, new_line: 12, head_tree: THREAD_HEAD, line_text: "let answer = 42;" },
+      posts: [post("bob", "why this?")],
+      resolved_by: null,
+      resolved_us: null,
+      created_us: 1_700_000_000_000_000,
+    };
+    const outdated: PrThread = {
+      id: 2,
+      anchor: { path: "src/old.rs", old_line: 4, new_line: null, head_tree: "tree-old", line_text: "fn take<T>(&self) -> Option<T>" },
+      posts: [post("erin", "gone?")],
+      resolved_by: null,
+      resolved_us: null,
+      created_us: 1_700_000_100_000_000,
+    };
+    const outdatedWithoutText: PrThread = {
+      id: 3,
+      // Outdated but the server could not read the line: nothing extra.
+      anchor: { path: "src/old.rs", old_line: 5, new_line: null, head_tree: "tree-old", line_text: "" },
+      posts: [post("erin", "and this?")],
+      resolved_by: null,
+      resolved_us: null,
+      created_us: 1_700_000_200_000_000,
+    };
+    hub.respond = threadsResponder(() => [current, outdated, outdatedWithoutText]);
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      const rows = wrapper.findAll(".noa-thread");
+      expect(rows).toHaveLength(3);
+      // Exactly one line text, under the outdated thread's anchor label, as
+      // TEXT: the generics render escaped, never as markup.
+      const lines = wrapper.findAll(".noa-thread-line");
+      expect(lines).toHaveLength(1);
+      expect(rows[0]!.find(".noa-thread-line").exists()).toBe(false);
+      expect(rows[1]!.find(".noa-thread-line").exists()).toBe(true);
+      expect(rows[2]!.find(".noa-thread-line").exists()).toBe(false);
+      expect(lines[0]!.text()).toBe("fn take<T>(&self) -> Option<T>");
+      expect(lines[0]!.html()).toContain("&lt;T&gt;");
+      expect(lines[0]!.find("T").exists()).toBe(false);
+      expect(lines[0]!.classes()).toContain("noa-mono");
+      // It sits between the head row (label and pills) and the posts.
+      expect(rows[1]!.find(".noa-thread-head").text()).toContain("src/old.rs:4");
+      expect(rows[1]!.element.firstElementChild?.className).toBe("noa-thread-head");
+      expect(rows[1]!.element.children[1]?.className).toBe("noa-thread-line noa-mono");
+      expect(rows[1]!.element.children[2]?.className).toBe("noa-thread-posts");
+    } finally {
+      wrapper.unmount();
+    }
+  });
   it("hides PR-level threads and shows the empty copy when none is anchored", async () => {
     const prLevel: PrThread = {
       id: 9,

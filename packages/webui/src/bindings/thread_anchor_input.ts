@@ -8,8 +8,10 @@
  * `head_tree` must equal the PR's current head tree hash -- the value
  * `diff.pr` / `prs.threads.list` answer -- or the create is refused with
  * INVALID_PARAMS and nothing is written. `line_text` is optional and
- * display-only: the store trims and caps it (at `MAX_LINE_TEXT_BYTES`); it is never derived or checked
- * against the diff (absent = unknown).
+ * IGNORED: the server derives the text from the anchor's own side of the
+ * pair at create time, trims and caps it (at
+ * `MAX_LINE_TEXT_BYTES`) and stores empty for a line it cannot read. An
+ * older client may still send it.
  */
 export type ThreadAnchorInput = { 
 /**
@@ -29,6 +31,7 @@ new_line?: number | null,
  */
 head_tree: string, 
 /**
- * The commented line's text at anchor time, display-only; absent = unknown.
+ * Accepted but IGNORED: the server derives the commented line's text
+ * from the diff pair itself; an older client may still send it.
  */
 line_text?: string | null, };
