@@ -249,6 +249,9 @@ const messages: Record<string, string> = {
   "noa::mr.threads.composer.submit": "發佈",
   "noa::mr.threads.composer.posting": "發佈中…",
   "noa::mr.threads.composer.cancel": "取消",
+  "noa::mr.threads.showAll": "顯示全部貼文",
+  "noa::mr.threads.showingAll": "載入中…",
+  "noa::mr.threads.truncated": "僅顯示前 {count} 個留言串，其餘未能載入。",
 
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "合併檢查",

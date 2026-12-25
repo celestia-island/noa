@@ -249,6 +249,9 @@ const messages: Record<string, string> = {
   "noa::mr.threads.composer.submit": "نشر",
   "noa::mr.threads.composer.posting": "جارٍ النشر…",
   "noa::mr.threads.composer.cancel": "إلغاء",
+  "noa::mr.threads.showAll": "عرض كل المنشورات",
+  "noa::mr.threads.showingAll": "جارٍ التحميل…",
+  "noa::mr.threads.truncated": "يتم عرض أول {count} من سلاسل المراجعة؛ تعذّر تحميل الباقي.",
 
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "فحوصات الدمج",

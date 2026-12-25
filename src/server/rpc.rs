@@ -53,6 +53,7 @@
 //! | prs.review.submit | -- | write |
 //! | prs.review.summary | -- | read |
 //! | prs.threads.list | -- | read |
+//! | prs.threads.get | -- | read |
 //! | prs.threads.create | -- | write |
 //! | prs.threads.reply | -- | write |
 //! | prs.threads.resolve | -- | write |
@@ -105,7 +106,7 @@
 //! [diff_file] names the caps), so the console reads a change where the
 //! file list already names it.
 //!
-//! The nine review rows have NO REST twin either (the REST lane gates the
+//! The ten review rows have NO REST twin either (the REST lane gates the
 //! merge through the shared `merge_pr` handler; the review records are
 //! this lane's). They read and write the review store directly, and the
 //! write rows take their author from the CONNECTION identity (`me`'s
@@ -119,18 +120,35 @@
 //! human-readable reasons, and an unreadable base policy is reported as a
 //! closed gate (`required: null`) rather than as no gate at all. Verdicts
 //! comments and thread writes are refused on a request that is no longer
-//! open; the reads (comments, reviews, threads, summary, merge status) work
-//! for closed and merged requests too.
+//! open; the reads (comments, reviews, the thread list and the one-thread
+//! read, summary, merge status) work for closed and merged requests too.
 //!
 //! The inline review threads (`prs.threads.*`): a thread is an optional
 //! anchor (path + 1-based base/head lines + the head tree it was opened on)
-//! plus its posts. `prs.threads.list` answers every thread of the PR beside
-//! the current head tree hash of the diff pair (the merge snapshot's tree
-//! for a merged PR whose merge snapshot is on file, otherwise the head
-//! workspace tip's tree -- the same identity `PrReview.head` stores; an
-//! empty value means the empty-snapshot sentinel); the client derives
-//! `outdated` by comparing each anchor's `head_tree` with it, exactly as the
-//! merge gate judges an approval. `prs.threads.create` validates on the wire
+//! plus its posts. `prs.threads.list { number, limit?, after? }` answers ONE
+//! PAGE of the PR's threads, ordered by id, beside the current head tree
+//! hash of the diff pair (the merge snapshot's tree for a merged PR whose
+//! merge snapshot is on file, otherwise the head workspace tip's tree --
+//! the same identity `PrReview.head` stores; an empty value means the
+//! empty-snapshot sentinel); the client derives `outdated` by comparing each
+//! anchor's `head_tree` with it, exactly as the merge gate judges an
+//! approval. Both the Discussion and the Changes tab poll this list, so the
+//! answer is BOUNDED twice over: `limit` defaults to
+//! [review_store::DEFAULT_THREADS_LIMIT] and caps at
+//! [review_store::MAX_THREADS_LIMIT] (0 or above it is INVALID_PARAMS naming
+//! the range), `after` is a thread id opening the page on the first id past
+//! it, and `next` is the page's last id while more threads follow (`null` at
+//! the end, always on the wire) -- the house `activity.events` cursor shape.
+//! Each thread in the page is a `PrThreadSummary`: the stored thread with
+//! its posts cut to the newest [review_store::THREAD_RECENT_POSTS] (oldest
+//! first within the window) and `posts_truncated` saying whether anything
+//! was cut, so a 500-thread PR never serialises every post it holds. The
+//! store reads at most `limit + 1` rows for a page (the row past the page
+//! only proves the cursor) -- never the whole PR. `prs.threads.get {
+//! number, thread }` answers the FULL stored thread, every post included
+//! (bounded by [review_store::MAX_THREAD_POSTS]; an unknown id is the typed
+//! 404), and reads for closed and merged requests like the list.
+//! `prs.threads.create` validates on the wire
 //! before the store runs: a sentinel (empty) head refuses an anchored thread,
 //! the anchor's `head_tree` must equal the current head tree (a moved head is INVALID_PARAMS with nothing written), and its
 //! `path` must be one of the diff pair's changed paths; the store checks at
@@ -144,7 +162,7 @@
 //! `thread.created` / `thread.replied` / `thread.resolved` / `thread.reopened` on the request
 //! subject in the SAME write transaction as the thread row (an idempotent
 //! resolve changes no row and appends no event); all three are writes and
-//! the list is a read.
+//! the list and the one-thread read are reads.
 //!
 //! Both the verdict write and the summary read the PR head workspace's
 //! CURRENT tip: a verdict is stamped with that head's tree hash, so an
@@ -563,8 +581,8 @@ use super::{
     pr_store::{self, PeopleCascade, PrFilters, PrRecord},
     repo_registry::{self, RegisterRepoBody, RepoDeleteError, RepoEntry},
     review_store::{
-        refusal_message, tally, PrComment, PrReview, PrThread, ReviewGate, ReviewVerdict,
-        ThreadAnchor,
+        refusal_message, tally, PrComment, PrReview, PrThreadSummary, ReviewGate, ReviewVerdict,
+        ThreadAnchor, DEFAULT_THREADS_LIMIT, MAX_THREADS_LIMIT,
     },
     run_registry::{self, ListRunsParams, RunRecord},
     snapshot_export::{self, ExportRefusal},
@@ -635,7 +653,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 71] = [
+pub const METHOD_TABLE: [(&str, Capability); 72] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -695,9 +713,11 @@ pub const METHOD_TABLE: [(&str, Capability); 71] = [
     ("prs.review.summary", Capability::Read),
     // The inline review threads (slice 7k): reading a PR's threads is part
     // of the read surface; opening one, replying and resolving are writes,
-    // attributed to the connection identity. `threads.list` also answers
+    // attributed to the connection identity. `threads.list` (paged, its
+    // posts windowed) and `threads.get` (one thread, every post) also answer
     // for merged and closed requests; the three writes require an open one.
     ("prs.threads.list", Capability::Read),
+    ("prs.threads.get", Capability::Read),
     ("prs.threads.create", Capability::Write),
     ("prs.threads.reply", Capability::Write),
     ("prs.threads.resolve", Capability::Write),
@@ -1259,8 +1279,18 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
             move |ctx: RpcRequestCtx| {
                 let state = state.clone();
                 async move {
-                    let params: PrNumberParams = parse_params(ctx.params)?;
+                    let params: PrThreadsListParams = parse_params(ctx.params)?;
                     threads_list(&state, params).await
+                }
+            }
+        })
+        .method_ctx("prs.threads.get", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: PrThreadGetParams = parse_params(ctx.params)?;
+                    thread_get(&state, params).await
                 }
             }
         })
@@ -2126,8 +2156,9 @@ pub struct ThreadAnchorInput {
     pub line_text: Option<String>,
 }
 
-/// prs.threads.list result: the current head tree hash of the diff pair and
-/// every thread of the PR, ordered by id.
+/// prs.threads.list result: the current head tree hash of the diff pair, one
+/// page of the PR's threads (ordered by id, posts windowed) and the cursor
+/// the next page starts at.
 #[derive(Debug, Serialize, ts_rs::TS)]
 #[ts(
     export,
@@ -2139,8 +2170,54 @@ pub struct PrThreadsListResult {
     /// otherwise the head workspace tip's tree): a thread is outdated when
     /// its anchor's `head_tree` differs from this.
     pub head_tree: String,
-    /// Every thread of the PR, ordered by id (creation order).
-    pub threads: Vec<PrThread>,
+    /// One page of the PR's threads, ordered by id (creation order), each
+    ///   with its posts cut to the newest [review_store::THREAD_RECENT_POSTS]
+    ///   (`posts_truncated` says whether anything was cut).
+    pub threads: Vec<PrThreadSummary>,
+    /// The cursor the next page starts at (the page's last thread id);
+    /// `null` once the page reached the PR's last thread. Always on the wire
+    /// (never omitted), so the contract spells the null.
+    #[ts(type = "number | null")]
+    pub next: Option<u64>,
+}
+
+/// prs.threads.list params: the ticket plus pagination (`limit` defaults to
+/// [DEFAULT_THREADS_LIMIT], `after` is a thread id opening the page past it).
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_threads_list_params.ts"
+)]
+pub struct PrThreadsListParams {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// Page size (default 50, ceiling 200; 0 and anything above 200 are
+    /// refused as INVALID_PARAMS naming the range).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub limit: Option<usize>,
+    /// A thread id: only threads with a greater id come back, so the cursor
+    /// the previous page's `next` named resumes exactly behind it. Absent =
+    /// the PR's first thread.
+    #[serde(default)]
+    #[ts(type = "number", optional = nullable)]
+    pub after: Option<u64>,
+}
+
+/// prs.threads.get params: the ticket and the thread.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_thread_get_params.ts"
+)]
+pub struct PrThreadGetParams {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// Thread id on that PR.
+    #[ts(type = "number")]
+    pub thread: u64,
 }
 
 /// prs.threads.create params: the ticket, the opening post and an optional
@@ -5003,22 +5080,63 @@ async fn review_summary_rpc(
     )
 }
 
-/// `prs.threads.list`: every thread of the PR, ordered by id, plus the
-/// current head tree hash of the diff pair. Works for closed and merged PRs
-/// like `prs.comments.list`; the client derives `outdated` by comparing a
-/// thread's `anchor.head_tree` with the returned `head_tree`.
-async fn threads_list(state: &AppState, params: PrNumberParams) -> Result<Value, JsonRpcError> {
+/// `prs.threads.list`: one page of the PR's threads, ordered by id, plus the
+/// current head tree hash of the diff pair and the cursor the next page
+/// starts at. `limit` defaults to [DEFAULT_THREADS_LIMIT] and must be
+/// 1..=[MAX_THREADS_LIMIT] (0 or above it is INVALID_PARAMS naming the
+/// range, the `activity.events` rule); `after` is a thread id opening the
+/// page on the first id past it. Both the Discussion and the Changes tab
+/// poll this list, so the answer is bounded twice over: the page holds at
+/// most `limit` threads and each is a [PrThreadSummary] -- its posts cut to
+/// the newest [review_store::THREAD_RECENT_POSTS] -- and the store reads at
+/// most `limit + 1` rows for it, never the whole PR. Works for closed and
+/// merged PRs like `prs.comments.list`; the client derives `outdated` by
+/// comparing a thread's `anchor.head_tree` with the returned `head_tree`.
+async fn threads_list(
+    state: &AppState,
+    params: PrThreadsListParams,
+) -> Result<Value, JsonRpcError> {
+    let limit = params.limit.unwrap_or(DEFAULT_THREADS_LIMIT);
+    if limit == 0 || limit > MAX_THREADS_LIMIT {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "limit must be 1..={MAX_THREADS_LIMIT}"
+        )));
+    }
     let record = review_target(state, params.number).await?;
     let head_tree = pr_diff_head_tree(state, &record).await?;
-    let threads = state
+    let (threads, next) = state
         .review_store
-        .list_threads(params.number)
+        .list_threads_page(params.number, params.after, limit)
         .await
         .map_err(|error| internal_error("prs.threads.list read", error))?;
     wire_result(
-        &PrThreadsListResult { head_tree, threads },
+        &PrThreadsListResult {
+            head_tree,
+            threads: threads.iter().map(PrThreadSummary::from).collect(),
+            next,
+        },
         "prs.threads.list",
     )
+}
+
+/// `prs.threads.get`: ONE thread of the PR with every post it holds -- the
+/// whole row the list windows to its newest posts. Works for closed and
+/// merged PRs like the list; an unknown thread id is the typed 404 the
+/// reply / resolve methods answer (nothing to read, nothing written).
+async fn thread_get(state: &AppState, params: PrThreadGetParams) -> Result<Value, JsonRpcError> {
+    review_target(state, params.number).await?;
+    let thread = state
+        .review_store
+        .get_thread(params.number, params.thread)
+        .await
+        .map_err(|error| internal_error("prs.threads.get read", error))?;
+    let Some(thread) = thread else {
+        return Err(not_found_error(format!(
+            "thread #{} of pull request #{} not found",
+            params.thread, params.number
+        )));
+    };
+    wire_result(&thread, "prs.threads.get")
 }
 
 /// `prs.threads.create`: open a thread as the connection identity. The
@@ -9151,6 +9269,7 @@ mod tests {
             "prs.reviews.list",
             "prs.review.summary",
             "prs.threads.list",
+            "prs.threads.get",
             "prs.mergeStatus",
             "labels.list",
             "prs.labels.list",
@@ -9319,6 +9438,7 @@ mod tests {
             "prs.review.submit",
             "prs.review.summary",
             "prs.threads.list",
+            "prs.threads.get",
             "prs.threads.create",
             "prs.threads.reply",
             "prs.threads.resolve",
@@ -9606,6 +9726,7 @@ mod tests {
             ),
             ("prs.review.summary", json!({ "number": 999 })),
             ("prs.threads.list", json!({ "number": 999 })),
+            ("prs.threads.get", json!({ "number": 999, "thread": 1 })),
             ("prs.threads.create", json!({ "number": 999, "body": "x" })),
             (
                 "prs.threads.reply",
@@ -10996,6 +11117,241 @@ mod tests {
         assert_eq!(threads[0]["id"], 2, "{listed}");
         assert_eq!(threads[0]["posts"].as_array().unwrap().len(), 1, "{listed}");
         assert_eq!(threads[0]["posts"][0]["body"], "admin root", "{listed}");
+    }
+
+    /// The list is PAGED and WINDOWED: `limit` out of range is INVALID_PARAMS
+    /// naming the range; three threads at `limit: 2` answer two with `next`
+    /// on the second's id, and `after` that id answers the third with
+    /// `next: null`, every page carrying the head tree. A thread's posts come
+    /// cut to the newest 20 with `posts_truncated` saying so (a thread at
+    /// exactly 20 is not), the write answers stay the whole thread, and
+    /// `prs.threads.get` answers every post -- a read for a reader and for a
+    /// closed request, the typed 404 for an unknown id.
+    #[tokio::test]
+    async fn threads_list_pages_and_windows_and_get_answers_the_whole_thread() {
+        let (_tmp, app, reader, operator, state) = fixture_with_operator().await;
+        let number = seed_changed_pr(&state).await;
+        let head_tree = diff_head_tree(&app, number).await;
+        let ids = |page: &JsonValue| -> Vec<u64> {
+            page["result"]["threads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|thread| thread["id"].as_u64().unwrap())
+                .collect()
+        };
+
+        // The limit is validated before anything is read: 0 and the ceiling
+        // plus one are refused naming the range; the ceiling itself is a page.
+        for limit in [0, 201] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call(
+                    "prs.threads.list",
+                    json!({ "number": number, "limit": limit }),
+                ),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("limit must be 1..=200"),
+                "{body}"
+            );
+        }
+        let page = body_get(
+            &app,
+            "prs.threads.list",
+            json!({ "number": number, "limit": 200 }),
+        )
+        .await;
+        assert_eq!(
+            page["result"],
+            json!({ "head_tree": head_tree, "threads": [], "next": null }),
+            "an empty PR is one empty page with no cursor: {page}"
+        );
+
+        // Three threads; the first grows to 25 posts through reply, whose
+        // own answer stays the WHOLE thread (the window is the list's only).
+        for id in 1..=3u64 {
+            let created = write(
+                &app,
+                &operator,
+                "prs.threads.create",
+                json!({ "number": number, "body": format!("thread {id}") }),
+            )
+            .await;
+            assert_eq!(created["id"], id, "{created}");
+        }
+        let mut whole = JsonValue::Null;
+        for seq in 2..=25u64 {
+            whole = write(
+                &app,
+                &operator,
+                "prs.threads.reply",
+                json!({ "number": number, "thread": 1, "body": format!("post {seq}") }),
+            )
+            .await;
+        }
+        assert_eq!(whole["posts"].as_array().unwrap().len(), 25, "{whole}");
+        assert!(
+            whole.get("posts_truncated").is_none(),
+            "a write answer is the stored thread, never a summary: {whole}"
+        );
+
+        // Page one at limit 2: threads 1 and 2, the cursor on the second.
+        let page = body_get(
+            &app,
+            "prs.threads.list",
+            json!({ "number": number, "limit": 2 }),
+        )
+        .await;
+        assert_eq!(ids(&page), [1, 2], "{page}");
+        assert_eq!(page["result"]["next"], 2, "{page}");
+        assert_eq!(page["result"]["head_tree"], head_tree, "{page}");
+        let listed = page["result"]["threads"].as_array().unwrap();
+        // The 25-post thread comes as the NEWEST 20, oldest first, flagged...
+        assert_eq!(listed[0]["posts_truncated"], true, "{page}");
+        let seqs: Vec<u64> = listed[0]["posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|post| post["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs, (6..=25).collect::<Vec<_>>(), "{page}");
+        // ...and a one-post thread whole, unflagged.
+        assert_eq!(listed[1]["posts"].as_array().unwrap().len(), 1, "{page}");
+        assert_eq!(listed[1]["posts_truncated"], false, "{page}");
+
+        // The page behind the cursor holds the rest and ends the walk.
+        let page = body_get(
+            &app,
+            "prs.threads.list",
+            json!({ "number": number, "limit": 2, "after": 2 }),
+        )
+        .await;
+        assert_eq!(ids(&page), [3], "{page}");
+        assert_eq!(page["result"]["next"], JsonValue::Null, "{page}");
+        assert_eq!(page["result"]["head_tree"], head_tree, "{page}");
+        // A cursor past the end is an empty page, and the default page
+        // (50) holds all three.
+        let page = body_get(
+            &app,
+            "prs.threads.list",
+            json!({ "number": number, "limit": 2, "after": 3 }),
+        )
+        .await;
+        assert_eq!(page["result"]["threads"], json!([]), "{page}");
+        assert_eq!(page["result"]["next"], JsonValue::Null, "{page}");
+        let page = body_get(&app, "prs.threads.list", json!({ "number": number })).await;
+        assert_eq!(ids(&page), [1, 2, 3], "{page}");
+        assert_eq!(page["result"]["next"], JsonValue::Null, "{page}");
+
+        // Exactly the window is not truncated: the third thread at 20 posts.
+        for seq in 2..=20u64 {
+            write(
+                &app,
+                &operator,
+                "prs.threads.reply",
+                json!({ "number": number, "thread": 3, "body": format!("post {seq}") }),
+            )
+            .await;
+        }
+        let page = body_get(&app, "prs.threads.list", json!({ "number": number })).await;
+        let listed = page["result"]["threads"].as_array().unwrap();
+        assert_eq!(listed[2]["posts"].as_array().unwrap().len(), 20, "{page}");
+        assert_eq!(listed[2]["posts_truncated"], false, "{page}");
+        assert_eq!(listed[0]["posts_truncated"], true, "{page}");
+
+        // The one-thread read answers every post: the stored thread, whole.
+        let got = body_get(
+            &app,
+            "prs.threads.get",
+            json!({ "number": number, "thread": 1 }),
+        )
+        .await;
+        assert_eq!(
+            got["result"], whole,
+            "every post, the write answer's thread: {got}"
+        );
+        assert_eq!(
+            got["result"]["posts"].as_array().unwrap().len(),
+            25,
+            "{got}"
+        );
+        // A reader reaches it (a read capability).
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.threads.get", json!({ "number": number, "thread": 1 })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("error").is_none(), "{body}");
+        assert_eq!(body["result"]["id"], 1, "{body}");
+        // An unknown id is the typed 404 with the reply / resolve message.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.threads.get",
+                json!({ "number": number, "thread": 999 }),
+            ),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 404, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("thread #999 of pull request #{number} not found")),
+            "the typed 404's own message: {body}"
+        );
+
+        // A closed request reads like an open one: its list pages and its
+        // thread reads whole (the thread is seeded through the store, as
+        // the writes refuse a closed request).
+        let open_record = state.pr_store.get(number).await.unwrap().unwrap();
+        let closed = state
+            .pr_store
+            .create(PrRecord {
+                number: 0,
+                state: "closed".to_string(),
+                ..open_record
+            })
+            .await
+            .unwrap();
+        state
+            .review_store
+            .create_thread(closed.number, "op", None, "landed", 1, None)
+            .await
+            .unwrap();
+        let listed = body_get(&app, "prs.threads.list", json!({ "number": closed.number })).await;
+        assert_eq!(ids(&listed), [1], "{listed}");
+        assert_eq!(
+            listed["result"]["threads"][0]["posts_truncated"], false,
+            "{listed}"
+        );
+        let got = body_get(
+            &app,
+            "prs.threads.get",
+            json!({ "number": closed.number, "thread": 1 }),
+        )
+        .await;
+        assert_eq!(got["result"]["posts"][0]["body"], "landed", "{got}");
+        assert!(
+            got["result"].get("posts_truncated").is_none(),
+            "a single-thread answer is the stored thread: {got}"
+        );
     }
 
     // --- merge status: the merge gate previewed (slice 5b) ---

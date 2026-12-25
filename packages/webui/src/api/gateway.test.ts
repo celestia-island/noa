@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { RpcError } from "@celestia-island/plana-rpc-client";
 
-import type { PrThread } from "@/bindings";
+import type { PrThread, PrThreadSummary } from "@/bindings";
 
 import {
   createRpcGateway,
@@ -124,6 +124,8 @@ describe("rpc gateway adapter", () => {
     await rpc.submitReview(7, "changes_requested");
     await rpc.reviewSummary(7);
     await rpc.listThreads({ number: 7 });
+    await rpc.listThreads({ number: 7, limit: 20, after: 2 });
+    await rpc.getThread({ number: 7, thread: 1 });
     await rpc.createThread({ number: 7, body: "nit: name this", anchor: ANCHOR });
     await rpc.createThread({ number: 7, body: "PR-level note", anchor: null });
     await rpc.replyThread({ number: 7, thread: 1, body: "agreed" });
@@ -220,6 +222,10 @@ describe("rpc gateway adapter", () => {
       // The thread calls ride exactly as the wire takes them, and a
       // PR-level thread states its absent anchor as null, never omitted.
       { method: "prs.threads.list", params: { number: 7 } },
+      // An absent limit is the server's default page and an absent cursor
+      // the first thread: neither rides; both ride when given.
+      { method: "prs.threads.list", params: { number: 7, limit: 20, after: 2 } },
+      { method: "prs.threads.get", params: { number: 7, thread: 1 } },
       { method: "prs.threads.create", params: { number: 7, body: "nit: name this", anchor: ANCHOR } },
       { method: "prs.threads.create", params: { number: 7, body: "PR-level note", anchor: null } },
       { method: "prs.threads.reply", params: { number: 7, thread: 1, body: "agreed" } },
@@ -481,17 +487,30 @@ describe("rpc gateway adapter", () => {
       posts: [...anchored.posts, { seq: 2, author: "bob", body: "agreed", created_us: 12 }],
     };
     const resolved: PrThread = { ...replied, resolved_by: "bob", resolved_us: 13 };
-    const listed = { head_tree: HEAD_TREE, threads: [anchored, prLevel] };
+    // The list answers SUMMARIES -- the thread beside a flag saying whether
+    // the server cut its posts to the recent window -- plus the cursor.
+    const anchoredSummary: PrThreadSummary = { ...anchored, posts_truncated: false };
+    const prLevelSummary: PrThreadSummary = { ...prLevel, posts_truncated: true };
+    const firstPage = { head_tree: HEAD_TREE, threads: [anchoredSummary], next: 2 };
+    const lastPage = { head_tree: HEAD_TREE, threads: [prLevelSummary], next: null };
     const rpc = createRpcGateway("http://noa.test");
-    hub.respond = canned({
-      "prs.threads.list": listed,
+    const table = canned({
+      "prs.threads.get": prLevel,
       "prs.threads.create": anchored,
       "prs.threads.reply": replied,
       "prs.threads.resolve": resolved,
     });
+    // The server pages on the cursor: the page behind `after: 2` is the last one.
+    hub.respond = (call) => {
+      if (call.method !== "prs.threads.list") return table(call);
+      return (call.params as { after?: number }).after === 2 ? lastPage : firstPage;
+    };
     // The typed result passes through verbatim: the list keeps its head tree
-    // beside the threads, and each write answers the stored thread.
-    await expect(rpc.listThreads({ number: 7 })).resolves.toEqual(listed);
+    // beside the threads and their cursor, the one-thread read answers the
+    // whole stored thread, and each write answers the stored thread.
+    await expect(rpc.listThreads({ number: 7 })).resolves.toEqual(firstPage);
+    await expect(rpc.listThreads({ number: 7, limit: 20, after: 2 })).resolves.toEqual(lastPage);
+    await expect(rpc.getThread({ number: 7, thread: 2 })).resolves.toEqual(prLevel);
     await expect(rpc.createThread({ number: 7, body: "nit: name this", anchor: ANCHOR })).resolves.toEqual(anchored);
     await expect(rpc.replyThread({ number: 7, thread: 1, body: "agreed" })).resolves.toEqual(replied);
     await expect(rpc.resolveThread({ number: 7, thread: 1, resolved: true })).resolves.toEqual(resolved);
@@ -501,6 +520,8 @@ describe("rpc gateway adapter", () => {
     await expect(rpc.createThread({ number: 7, body: "PR-level note", anchor: null })).resolves.toEqual(prLevel);
     expect(hub.latest.calls).toEqual([
       { method: "prs.threads.list", params: { number: 7 } },
+      { method: "prs.threads.list", params: { number: 7, limit: 20, after: 2 } },
+      { method: "prs.threads.get", params: { number: 7, thread: 2 } },
       { method: "prs.threads.create", params: { number: 7, body: "nit: name this", anchor: ANCHOR } },
       { method: "prs.threads.reply", params: { number: 7, thread: 1, body: "agreed" } },
       { method: "prs.threads.resolve", params: { number: 7, thread: 1, resolved: true } },
@@ -508,12 +529,13 @@ describe("rpc gateway adapter", () => {
     ]);
   });
 
-  it("keeps the typed 404 for an unknown thread on reply and resolve", async () => {
+  it("keeps the typed 404 for an unknown thread on get, reply and resolve", async () => {
     const rpc = createRpcGateway("http://noa.test");
     // The server's own message rides along as evidence -- an unknown thread
     // id on that PR is the typed 404 and nothing is written -- through the
     // same mapping every method's 404 takes (snapshots.export above).
     for (const [method, call] of [
+      ["prs.threads.get", () => rpc.getThread({ number: 7, thread: 9 })],
       ["prs.threads.reply", () => rpc.replyThread({ number: 7, thread: 9, body: "agreed" })],
       ["prs.threads.resolve", () => rpc.resolveThread({ number: 7, thread: 9, resolved: true })],
     ] as const) {
@@ -526,7 +548,7 @@ describe("rpc gateway adapter", () => {
         message: "thread #9 of pull request #7 not found",
       });
     }
-    expect(hub.calls().map((call) => call.method)).toEqual(["prs.threads.reply", "prs.threads.resolve"]);
+    expect(hub.calls().map((call) => call.method)).toEqual(["prs.threads.get", "prs.threads.reply", "prs.threads.resolve"]);
   });
 
   it("passes the merge status preview through verbatim", async () => {

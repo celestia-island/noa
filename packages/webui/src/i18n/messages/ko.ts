@@ -249,6 +249,9 @@ const messages: Record<string, string> = {
   "noa::mr.threads.composer.submit": "게시",
   "noa::mr.threads.composer.posting": "게시 중…",
   "noa::mr.threads.composer.cancel": "취소",
+  "noa::mr.threads.showAll": "모든 게시물 보기",
+  "noa::mr.threads.showingAll": "불러오는 중…",
+  "noa::mr.threads.truncated": "처음 {count}개 스레드만 표시됩니다. 나머지는 불러올 수 없습니다.",
 
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "병합 검사",
