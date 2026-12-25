@@ -49,6 +49,7 @@
 //! thread whose opening post is gone is deleted whole.
 
 use serde::{Deserialize, Serialize};
+use std::ops::Bound;
 use std::sync::Arc;
 
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
@@ -81,6 +82,23 @@ pub const MAX_THREAD_POSTS: usize = 200;
 
 /// The largest number of threads one PR holds; a create past it is refused.
 pub const MAX_THREADS_PER_PR: usize = 500;
+
+/// The page size `prs.threads.list` answers when the caller names none.
+/// One page is a bounded read: the store decodes at most `limit + 1` rows
+/// (the probe row that proves a next page), never the whole PR.
+pub const DEFAULT_THREADS_LIMIT: usize = 50;
+
+/// The largest page `prs.threads.list` answers; a bigger (or a zero) limit
+/// is refused before the store is read. A page of threads carries its posts
+/// inline, so the ceiling bounds the answer: 200 threads x the recent-posts
+/// window ([`THREAD_RECENT_POSTS`]) x [`MAX_COMMENT_BYTES`].
+pub const MAX_THREADS_LIMIT: usize = 200;
+
+/// How many posts a thread carries in a `prs.threads.list` answer: the
+/// NEWEST posts by `seq`, oldest first within the window. A thread holds
+/// at most [`MAX_THREAD_POSTS`] posts, so the list's worst case per thread
+/// is this window, not the whole row; `prs.threads.get` answers the rest.
+pub const THREAD_RECENT_POSTS: usize = 20;
 
 /// One comment on a pull request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
@@ -207,6 +225,60 @@ pub struct PrThread {
     /// Unix microseconds at creation.
     #[ts(type = "number")]
     pub created_us: i64,
+}
+
+/// One thread as a `prs.threads.list` answer carries it: every field of
+/// the stored [`PrThread`] with the posts cut to the newest
+/// [`THREAD_RECENT_POSTS`] (oldest first within the window), and
+/// `posts_truncated` saying whether anything was cut. The stored row is
+/// unchanged and the single-thread reads (`prs.threads.get`, reply,
+/// resolve) still answer the FULL [`PrThread`]; this is the list's shape
+/// only, so a 500-thread PR never serialises every post it holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_thread_summary.ts"
+)]
+pub struct PrThreadSummary {
+    /// Per-PR id, from 1, in creation order.
+    #[ts(type = "number")]
+    pub id: u64,
+    /// Where the thread hangs; `None` = a PR-level thread.
+    #[serde(default)]
+    pub anchor: Option<ThreadAnchor>,
+    /// The newest [`THREAD_RECENT_POSTS`] posts at most, oldest first.
+    #[serde(default)]
+    pub posts: Vec<PrPost>,
+    /// The identity name that resolved the thread; `None` = open.
+    #[serde(default)]
+    pub resolved_by: Option<String>,
+    /// Unix microseconds of the resolve; `None` = open.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub resolved_us: Option<i64>,
+    /// Unix microseconds at creation.
+    #[ts(type = "number")]
+    pub created_us: i64,
+    /// `true` when the thread holds more posts than the window shows:
+    /// `prs.threads.get` answers all of them.
+    pub posts_truncated: bool,
+}
+
+impl From<&PrThread> for PrThreadSummary {
+    /// The recent-posts window: the newest [`THREAD_RECENT_POSTS`] posts
+    /// by position, oldest first, and whether the row held more.
+    fn from(thread: &PrThread) -> Self {
+        let skip = thread.posts.len().saturating_sub(THREAD_RECENT_POSTS);
+        PrThreadSummary {
+            id: thread.id,
+            anchor: thread.anchor.clone(),
+            posts: thread.posts[skip..].to_vec(),
+            resolved_by: thread.resolved_by.clone(),
+            resolved_us: thread.resolved_us,
+            created_us: thread.created_us,
+            posts_truncated: skip > 0,
+        }
+    }
 }
 
 /// The latest-verdict counts of one PR, the PR author excluded.
@@ -602,7 +674,9 @@ impl ReviewStore {
     }
 
     /// Every thread of one PR, ordered by id (creation order): one range read
-    /// over the PR's key prefix.
+    /// over the PR's key prefix. The store's whole-list read (its tests and
+    /// the cascade); the RPC lane reads through [`Self::list_threads_page`]
+    /// so a 500-thread PR is never decoded for one answer.
     pub async fn list_threads(&self, pr: u64) -> Result<Vec<PrThread>> {
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || {
@@ -614,6 +688,68 @@ impl ReviewStore {
                 threads.push(rmp_serde::from_slice(value.value())?);
             }
             Ok(threads)
+        })
+        .await?
+    }
+
+    /// One page of a PR's threads, ordered by id: at most `limit` rows
+    /// with `id > after` (`None` = from the first), plus the cursor the next
+    /// page starts at -- the page's last id when more rows follow, `None`
+    /// at the end. ONE range read that touches at most `limit + 1` rows and
+    /// decodes at most `limit`: the row past the page only proves the next
+    /// cursor; its value is never decoded. `limit` must be at least 1 (the
+    /// RPC lane validates it).
+    pub async fn list_threads_page(
+        &self,
+        pr: u64,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<(Vec<PrThread>, Option<u64>)> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let txn = db.begin_read()?;
+            let table = txn.open_table(PR_THREADS)?;
+            // Exclusive start: the cursor names the last row the previous
+            // page returned, so the scan opens on the first id past it
+            // (ids start at 1, so an absent cursor opens on the first row).
+            let mut threads: Vec<PrThread> = Vec::with_capacity(limit);
+            let mut more = false;
+            let range = (
+                Bound::Excluded((pr, after.unwrap_or(0))),
+                Bound::Included((pr, u64::MAX)),
+            );
+            for entry in table.range(range)? {
+                let (_, value) = entry?;
+                if threads.len() == limit {
+                    // The probe row: one past the page proves more exist.
+                    // Its guard is held, its value is never decoded.
+                    more = true;
+                    break;
+                }
+                threads.push(rmp_serde::from_slice(value.value())?);
+            }
+            let next = if more {
+                threads.last().map(|thread| thread.id)
+            } else {
+                None
+            };
+            Ok((threads, next))
+        })
+        .await?
+    }
+
+    /// One thread of a PR by id, with ALL its posts; `None` = no such
+    /// thread. One key read, so the single-thread lane answers the whole
+    /// row (bounded by [`MAX_THREAD_POSTS`]) whatever the list windowed.
+    pub async fn get_thread(&self, pr: u64, id: u64) -> Result<Option<PrThread>> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let txn = db.begin_read()?;
+            let table = txn.open_table(PR_THREADS)?;
+            match table.get((pr, id))? {
+                Some(guard) => Ok(Some(rmp_serde::from_slice(guard.value())?)),
+                None => Ok(None),
+            }
         })
         .await?
     }
@@ -1909,6 +2045,226 @@ mod tests {
             store.list_threads(2).await.unwrap().len(),
             MAX_THREADS_PER_PR
         );
+    }
+
+    /// A page is at most `limit` threads in id order, the cursor skips
+    /// everything up to and including itself, and `next` is the page's last
+    /// id only while more rows follow: three threads, two per page, walk to
+    /// the end in two pages. The scan reads the PR's rows only, and a
+    /// cursor past the last row (or a deleted id) is an empty final page,
+    /// never an error.
+    #[tokio::test]
+    async fn test_list_threads_page_walks_in_id_order_behind_its_cursor() {
+        let (_tmp, store) = store().await;
+        for id in 1..=3u64 {
+            store
+                .create_thread(1, "ada", None, &format!("thread {id}"), id as i64, None)
+                .await
+                .unwrap();
+        }
+        let other = store
+            .create_thread(2, "ada", None, "other pr", 9, None)
+            .await
+            .unwrap();
+        assert_eq!(other.id, 1, "thread ids are per PR");
+        let ids = |threads: &[PrThread]| threads.iter().map(|thread| thread.id).collect::<Vec<_>>();
+
+        // Page one of two: [1, 2] with the cursor on its last row...
+        let (page, next) = store.list_threads_page(1, None, 2).await.unwrap();
+        assert_eq!(ids(&page), [1, 2]);
+        assert_eq!(next, Some(2));
+        // ...and the page behind the cursor holds the rest and ends the walk.
+        let (page, next) = store.list_threads_page(1, Some(2), 2).await.unwrap();
+        assert_eq!(ids(&page), [3]);
+        assert_eq!(next, None);
+
+        // The cursor is exclusive: one naming thread 1 opens on thread 2.
+        let (page, next) = store.list_threads_page(1, Some(1), 5).await.unwrap();
+        assert_eq!(ids(&page), [2, 3]);
+        assert_eq!(next, None, "a page that reached the end has no cursor");
+        // A limit past the row count is one page; a cursor past the last row
+        // (or a PR with no threads) is an empty page with no cursor.
+        let (page, next) = store
+            .list_threads_page(1, None, MAX_THREADS_LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(ids(&page), [1, 2, 3]);
+        assert_eq!(next, None);
+        // A page that is exactly as long as the remaining rows is the LAST:
+        // the probe row does not exist, so no cursor comes back (a next bound
+        // to the page's fullness alone would loop forever here).
+        let (page, next) = store.list_threads_page(1, None, 3).await.unwrap();
+        assert_eq!(ids(&page), [1, 2, 3]);
+        assert_eq!(next, None, "a full page that reached the end has no cursor");
+        assert_eq!(
+            store.list_threads_page(1, Some(3), 2).await.unwrap(),
+            (Vec::new(), None)
+        );
+        assert_eq!(
+            store.list_threads_page(1, Some(999), 2).await.unwrap(),
+            (Vec::new(), None)
+        );
+        assert_eq!(
+            store.list_threads_page(2, None, 2).await.unwrap(),
+            (vec![other], None),
+            "the scan reads one PR's rows only"
+        );
+        assert_eq!(
+            store.list_threads_page(999, None, 2).await.unwrap(),
+            (Vec::new(), None)
+        );
+
+        // A full walk agrees with the whole-list read.
+        let mut walked = Vec::new();
+        let mut after = None;
+        loop {
+            let (page, next) = store.list_threads_page(1, after, 2).await.unwrap();
+            walked.extend(page);
+            match next {
+                Some(cursor) => after = Some(cursor),
+                None => break,
+            }
+        }
+        assert_eq!(walked, store.list_threads(1).await.unwrap());
+    }
+
+    /// The row past the page is never decoded: a page of two over three
+    /// rows answers and names its cursor even when the third row is not a
+    /// thread at all; only the page that reaches the corrupt row fails.
+    #[tokio::test]
+    async fn test_list_threads_page_never_decodes_the_row_past_the_page() {
+        let (_tmp, store) = store().await;
+        for id in 1..=2u64 {
+            store
+                .create_thread(1, "ada", None, &format!("thread {id}"), id as i64, None)
+                .await
+                .unwrap();
+        }
+        // A row no thread decodes from, at the id a page of two would only
+        // probe (directly in the table: the store never writes one).
+        let txn = store.db.begin_write().unwrap();
+        let mut table = txn.open_table(PR_THREADS).unwrap();
+        table.insert((1, 3), b"not-a-thread".as_slice()).unwrap();
+        drop(table);
+        txn.commit().unwrap();
+
+        let (page, next) = store.list_threads_page(1, None, 2).await.unwrap();
+        assert_eq!(
+            page.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(next, Some(2), "the probe row still proves the cursor");
+        // The page behind the cursor is the one that must decode it.
+        assert!(store.list_threads_page(1, Some(2), 2).await.is_err());
+        // The probe row is not decoded even when it is the ONLY row past a
+        // page of one.
+        let (page, next) = store.list_threads_page(1, None, 1).await.unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(next, Some(1));
+    }
+
+    /// A list answer carries at most the NEWEST [`THREAD_RECENT_POSTS`]
+    /// posts, oldest first within the window, and says so; a thread at or
+    /// under the window is carried whole. Every other field rides unchanged,
+    /// and `get_thread` answers the full row whatever the window cut.
+    #[tokio::test]
+    async fn test_thread_summary_windows_the_newest_posts_and_get_reads_them_all() {
+        let (_tmp, store) = store().await;
+        let anchor = line_anchor("src/lib.rs", Some(3), Some(4));
+        let long = store
+            .create_thread(1, "ada", Some(anchor.clone()), "root", 1, None)
+            .await
+            .unwrap();
+        for seq in 2..=25i64 {
+            store
+                .reply(1, long.id, "bob", &format!("post {seq}"), seq, None)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let resolved = store
+            .resolve_thread(1, long.id, true, "carol", 30, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.posts.len(), 25);
+
+        let summary = PrThreadSummary::from(&resolved);
+        assert!(summary.posts_truncated, "25 posts do not fit the window");
+        assert_eq!(summary.posts.len(), THREAD_RECENT_POSTS);
+        assert_eq!(
+            summary.posts.first().map(|post| post.seq),
+            Some(25 - THREAD_RECENT_POSTS as u64 + 1),
+            "the window is the NEWEST posts"
+        );
+        assert_eq!(summary.posts.last().map(|post| post.seq), Some(25));
+        assert_eq!(
+            summary
+                .posts
+                .iter()
+                .map(|post| post.seq)
+                .collect::<Vec<_>>(),
+            (25 - THREAD_RECENT_POSTS as u64 + 1..=25).collect::<Vec<_>>(),
+            "oldest first within the window"
+        );
+        assert_eq!(summary.id, resolved.id);
+        assert_eq!(summary.anchor, resolved.anchor);
+        assert_eq!(summary.resolved_by.as_deref(), Some("carol"));
+        assert_eq!(summary.resolved_us, Some(30));
+        assert_eq!(summary.created_us, resolved.created_us);
+
+        // A thread at exactly the window is not truncated, and a short one
+        // is carried whole.
+        let at_window = store
+            .create_thread(1, "ada", None, "root", 2, None)
+            .await
+            .unwrap();
+        for seq in 2..=(THREAD_RECENT_POSTS as i64) {
+            store
+                .reply(1, at_window.id, "bob", "post", seq, None)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let at_window = store.get_thread(1, at_window.id).await.unwrap().unwrap();
+        assert_eq!(at_window.posts.len(), THREAD_RECENT_POSTS);
+        let summary = PrThreadSummary::from(&at_window);
+        assert!(!summary.posts_truncated, "exactly the window is the window");
+        assert_eq!(summary.posts, at_window.posts);
+        let short = store
+            .create_thread(1, "ada", None, "root", 3, None)
+            .await
+            .unwrap();
+        let short = store
+            .reply(1, short.id, "bob", "post", 4, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let other = store
+            .create_thread(2, "ada", None, "other pr", 5, None)
+            .await
+            .unwrap();
+        let summary = PrThreadSummary::from(&short);
+        assert!(!summary.posts_truncated);
+        assert_eq!(summary.posts.len(), 2);
+        assert_eq!(summary.posts[0].seq, 1);
+
+        // The single-thread read answers every post of the long thread, and
+        // only the PR's own ids: PR 2 has a thread 1 and no thread 3.
+        let full = store.get_thread(1, long.id).await.unwrap().unwrap();
+        assert_eq!(full, resolved, "all 25 posts, the stored row whole");
+        assert_eq!(
+            store.get_thread(2, other.id).await.unwrap(),
+            Some(other),
+            "PR 2's own thread 1 is found on PR 2"
+        );
+        assert_eq!(
+            store.get_thread(2, short.id).await.unwrap(),
+            None,
+            "thread ids are per PR: PR 2 holds no thread 3"
+        );
+        assert_eq!(store.get_thread(1, 999).await.unwrap(), None);
+        assert_eq!(store.get_thread(999, 1).await.unwrap(), None);
     }
 
     #[tokio::test]

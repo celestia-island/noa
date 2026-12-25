@@ -23,7 +23,7 @@ import {
   type HkTableSection,
 } from "@celestia-island/hikari";
 
-import type { FileDiffKindWire, FileDiffWire, PrThread } from "@/bindings";
+import type { FileDiffKindWire, FileDiffWire, PrThreadSummary } from "@/bindings";
 import { useT } from "@/i18n";
 
 import { DiffPanelBody } from "./DiffPanelBody";
@@ -54,9 +54,10 @@ export const MrDiffFileList = defineComponent({
     /** The head tree the thread list reported: an anchor from another
      *  head is outdated and badges nothing. */
     headTree: { type: String, default: "" },
-    /** The request's threads: the open file's current-head anchors become
-     *  its gutter annotations. */
-    threads: { type: Array as PropType<PrThread[]>, default: () => [] },
+    /** The request's threads as the list answers them (summaries: the
+     *  gutter reads only each anchor and resolution): the open file's
+     *  current-head anchors become its gutter annotations. */
+    threads: { type: Array as PropType<PrThreadSummary[]>, default: () => [] },
     /** Whether the viewer may open a thread from the gutter (write role on
      *  an open request); the badges still show without it. */
     canWrite: { type: Boolean, default: false },

@@ -38,7 +38,7 @@ import {
 
 import { gateway } from "@/api/gateway";
 import type { GatewayError } from "@/api/types";
-import type { PrThread } from "@/bindings";
+import type { PrThreadSummary } from "@/bindings";
 import { PageState } from "@/components/PageState";
 import { toGatewayError, useErrorCopy } from "@/composables/useAsyncData";
 import { useT } from "@/i18n";
@@ -58,9 +58,10 @@ export const DiffPanelBody = defineComponent({
     /** The head tree the thread list reported: an anchor whose own
      *  `head_tree` differs is outdated and carries no badge. */
     headTree: { type: String, default: "" },
-    /** The request's threads; this path's current-head anchors become the
-     *  gutter annotations. */
-    threads: { type: Array as PropType<PrThread[]>, default: () => [] },
+    /** The request's threads as the list answers them (summaries: only each
+     *  anchor and resolution are read); this path's current-head anchors
+     *  become the gutter annotations. */
+    threads: { type: Array as PropType<PrThreadSummary[]>, default: () => [] },
     /** Whether the viewer may open a thread here: a write role on a request
      *  still open. Without it the badges stay and a badge click does nothing. */
     canWrite: { type: Boolean, default: false },

@@ -16,7 +16,16 @@ import SnapshotDetailView, { mirrorRepoForWorkspace } from "./views/browse/Snaps
 import SnapshotsView from "./views/browse/SnapshotsView";
 import MergeRequestDetailView from "./views/merge/MergeRequestDetailView";
 import { MAX_TEXT_BYTES, decodeBlobText } from "./views/browse/blobText";
-import type { DiffFileResult, PrComment, PrPost, PrReview, PrThread, ReviewSummary, ThreadAnchor } from "./bindings";
+import type {
+  DiffFileResult,
+  PrComment,
+  PrPost,
+  PrReview,
+  PrThread,
+  PrThreadSummary,
+  ReviewSummary,
+  ThreadAnchor,
+} from "./bindings";
 import {
   FakeRpcHub,
   canned,
@@ -1698,6 +1707,186 @@ describe("merge request discussion", () => {
       expect(button(wrapper, "Retry")).toBeTruthy();
       expect(wrapper.find(".noa-split").exists()).toBe(false);
       expect(wrapper.text()).not.toContain("first!");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  /** `count` posts, seq 1..count, bodies `post N`. */
+  const posts = (count: number): PrPost[] =>
+    Array.from({ length: count }, (_, index) => ({
+      seq: index + 1,
+      author: "bob",
+      body: `post ${index + 1}`,
+      created_us: 1_700_000_000_000_000 + index,
+    }));
+
+  // A 25-post thread: what the list answers (the newest 20, flagged) and
+  // what `prs.threads.get` answers (every post).
+  const LONG_THREAD: PrThread = { ...OPEN_THREAD, posts: posts(25) };
+  const LONG_SUMMARY: PrThreadSummary = { ...LONG_THREAD, posts: posts(25).slice(5), posts_truncated: true };
+
+  const pageOf =
+    (threads: unknown, next: number | null): Responder =>
+    (call) => {
+      if (call.method === "prs.threads.list") return { head_tree: THREAD_HEAD, threads, next };
+      return responder([], [], OPEN)(call);
+    };
+
+  it("does not let a whole-thread read that lands after a reload overwrite the newer list", async () => {
+    let threads: PrThreadSummary[] = [LONG_SUMMARY];
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const base = responder([], [], OPEN);
+    hub.respond = async (call) => {
+      if (call.method === "prs.threads.get") {
+        await held;
+        return LONG_THREAD;
+      }
+      if (call.method === "prs.threads.list") return { head_tree: THREAD_HEAD, threads, next: null };
+      if (call.method === "prs.threads.reply") {
+        // The reply lands; the reload reads the thread with its new post.
+        threads = [{ ...LONG_SUMMARY, posts: posts(26).slice(6) }];
+        return { ...LONG_THREAD, posts: posts(26) };
+      }
+      return base(call);
+    };
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      await button(wrapper, "Show all posts")!.trigger("click");
+      await settle(2);
+      // While that whole-thread read is in flight the reader replies; the
+      // reload lands first.
+      await wrapper.find(".noa-thread textarea").setValue("later note");
+      await button(wrapper, "Reply")!.trigger("click");
+      await settle(6);
+      expect(hub.count("prs.threads.list")).toBe(2);
+      // The earlier read settles now: the reloaded list stands (the window,
+      // with its button), not the pre-reply full thread.
+      release();
+      await settle(6);
+      const bodies = wrapper.findAll(".noa-thread-post .noa-prose").map((node) => node.text());
+      expect(bodies).toHaveLength(20);
+      expect(bodies[0]).toBe("post 7");
+      expect(button(wrapper, "Show all posts")).toBeTruthy();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("shows a truncated thread's window and loads the whole thread on Show all", async () => {
+    const base = pageOf([LONG_SUMMARY], null);
+    hub.respond = (call) => (call.method === "prs.threads.get" ? LONG_THREAD : base(call));
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      // The window is the NEWEST 20 posts, oldest first, under the same
+      // head and controls, with the button beneath it.
+      const bodies = () => wrapper.findAll(".noa-thread-post .noa-prose").map((node) => node.text());
+      expect(bodies()).toHaveLength(20);
+      expect(bodies()[0]).toBe("post 6");
+      expect(bodies()[19]).toBe("post 25");
+      expect(button(wrapper, "Show all posts")).toBeTruthy();
+      expect(button(wrapper, "Reply")).toBeTruthy();
+      await button(wrapper, "Show all posts")!.trigger("click");
+      await settle();
+      expect(hub.calls("prs.threads.get").map((call) => call.params)).toEqual([{ number: 7, thread: 1 }]);
+      // The thread is replaced in place: every post, the button gone, and
+      // the list itself was not re-read for it.
+      expect(bodies()).toHaveLength(25);
+      expect(bodies()[0]).toBe("post 1");
+      expect(button(wrapper, "Show all posts")).toBeUndefined();
+      expect(hub.count("prs.threads.list")).toBe(1);
+      // The resolve toggle still reads the replaced thread.
+      expect(button(wrapper, "Resolve")).toBeTruthy();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("keeps the window and surfaces the refusal when the whole thread cannot be read", async () => {
+    const refusal = "thread #1 of pull request #7 not found";
+    const base = pageOf([LONG_SUMMARY], null);
+    hub.respond = (call) => {
+      if (call.method === "prs.threads.get") throw statusRefusal(404, refusal)("prs.threads.get");
+      return base(call);
+    };
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      await button(wrapper, "Show all posts")!.trigger("click");
+      await settle();
+      // The refusal is the card's own banner (the typed 404 reads as the
+      // not-found copy); the window stays and the button is offered again.
+      const banner = wrapper.find(".hk-alert-error");
+      expect(banner.exists()).toBe(true);
+      expect(banner.text()).toContain("Not found");
+      expect(wrapper.findAll(".noa-thread-post")).toHaveLength(20);
+      expect(button(wrapper, "Show all posts")).toBeTruthy();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("walks the thread list across its pages and shows every thread", async () => {
+    const second: PrThread = { ...OPEN_THREAD, id: 2, posts: [{ ...OPEN_POST, body: "second thread" }] };
+    hub.respond = (call) => {
+      if (call.method !== "prs.threads.list") return responder([], [], OPEN)(call);
+      // Page one names its cursor; the page behind it ends the walk.
+      return (call.params as { after?: number }).after === undefined
+        ? { head_tree: THREAD_HEAD, threads: [OPEN_THREAD], next: 1 }
+        : { head_tree: THREAD_HEAD, threads: [second], next: null };
+    };
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      expect(hub.calls("prs.threads.list").map((call) => call.params)).toEqual([{ number: 7 }, { number: 7, after: 1 }]);
+      expect(wrapper.findAll(".noa-thread")).toHaveLength(2);
+      expect(wrapper.findAll(".noa-thread .noa-prose").map((node) => node.text())).toEqual(["why this?", "second thread"]);
+      // Nothing was cut: no note, no Show-all button.
+      expect(wrapper.text()).not.toContain("could not be loaded");
+      expect(button(wrapper, "Show all posts")).toBeUndefined();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("takes a second-page refusal down the discussion error path like one refused call", async () => {
+    hub.respond = (call) => {
+      if (call.method === "prs.threads.list") {
+        if ((call.params as { after?: number }).after !== undefined) {
+          throw statusRefusal(400, "thread list unreadable")("prs.threads.list");
+        }
+        return { head_tree: THREAD_HEAD, threads: [OPEN_THREAD], next: 1 };
+      }
+      return responder([COMMENT], [], OPEN)(call);
+    };
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      // The first page landed and is not shown half-way: the whole
+      // discussion is the page state, exactly as a refused single call.
+      expect(hub.calls("prs.threads.list").map((call) => call.params)).toEqual([{ number: 7 }, { number: 7, after: 1 }]);
+      expect(wrapper.text()).toContain("thread list unreadable");
+      expect(button(wrapper, "Retry")).toBeTruthy();
+      expect(wrapper.find(".noa-split").exists()).toBe(false);
+      expect(wrapper.text()).not.toContain("why this?");
+      expect(wrapper.text()).not.toContain("first!");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("says so when the walk stops at its hard cap with a cursor still named", async () => {
+    hub.respond = (call) => {
+      if (call.method !== "prs.threads.list") return responder([], [], OPEN)(call);
+      // A server that keeps naming a cursor: one thread per page, forever.
+      const after = (call.params as { after?: number }).after ?? 0;
+      return { head_tree: THREAD_HEAD, threads: [{ ...OPEN_THREAD, id: after + 1 }], next: after + 1 };
+    };
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      expect(hub.count("prs.threads.list")).toBe(16);
+      expect(wrapper.findAll(".noa-thread")).toHaveLength(16);
+      expect(wrapper.text()).toContain("Showing the first 16 threads; the rest could not be loaded.");
     } finally {
       wrapper.unmount();
     }

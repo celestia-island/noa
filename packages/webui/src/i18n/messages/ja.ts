@@ -249,6 +249,9 @@ const messages: Record<string, string> = {
   "noa::mr.threads.composer.submit": "投稿",
   "noa::mr.threads.composer.posting": "投稿中…",
   "noa::mr.threads.composer.cancel": "キャンセル",
+  "noa::mr.threads.showAll": "すべての投稿を表示",
+  "noa::mr.threads.showingAll": "読み込み中…",
+  "noa::mr.threads.truncated": "最初の {count} 件のスレッドのみ表示しています。残りは読み込めませんでした。",
 
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "マージチェック",

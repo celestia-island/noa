@@ -249,6 +249,9 @@ const messages: Record<string, string> = {
   "noa::mr.threads.composer.submit": "Publicar",
   "noa::mr.threads.composer.posting": "Publicando…",
   "noa::mr.threads.composer.cancel": "Cancelar",
+  "noa::mr.threads.showAll": "Mostrar todas las publicaciones",
+  "noa::mr.threads.showingAll": "Cargando…",
+  "noa::mr.threads.truncated": "Se muestran los primeros {count} hilos; el resto no se pudo cargar.",
 
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "Comprobaciones de fusión",

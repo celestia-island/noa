@@ -25,11 +25,14 @@
 // translator is a plain lookup, so "1 change request" and "2 change
 // requests" are two keys, not one template.
 //
-// Inline review threads are the third read (`prs.threads.list`): the
-// current head tree beside every thread, so an anchor from another head
-// reads outdated (derive it, never store it); a reply or the resolve
-// toggle writes and re-reads the whole discussion, and the server stays
-// the gate on what a role or a closed request may write.
+// Inline review threads are the third read (`prs.threads.list`, walked
+// page by page to the whole list): the current head tree beside every
+// thread, so an anchor from another head reads outdated (derive it, never
+// store it). The list carries each thread's NEWEST posts only; one the
+// server cut offers a Show-all button that reads the whole thread through
+// `prs.threads.get` and replaces it in place. A reply or the resolve toggle
+// writes and re-reads the whole discussion, and the server stays the gate
+// on what a role or a closed request may write.
 
 import { computed, defineComponent, ref, watch, type PropType } from "vue";
 
@@ -47,7 +50,7 @@ import type { GatewayError } from "@/api/types";
 import type {
   PrComment,
   PrReview,
-  PrThread,
+  PrThreadSummary,
   ReviewSummary,
   ReviewVerdict,
   ThreadAnchor,
@@ -57,6 +60,8 @@ import { ProseBody } from "@/components/ProseBody";
 import { toGatewayError, useAsyncData, useErrorCopy } from "@/composables/useAsyncData";
 import { useRelativeTime, useT } from "@/i18n";
 import { useSessionStore } from "@/stores/session";
+
+import { loadAllThreads } from "./threads";
 
 import "./merge.scss";
 
@@ -123,7 +128,12 @@ interface Discussion {
   /** The head tree of the request's current diff pair: a thread anchored
    *  on another head reads outdated. */
   headTree: string;
-  threads: PrThread[];
+  /** Every thread in id order across every page, each carrying its NEWEST
+   *  posts only (`posts_truncated` says whether the server cut any). */
+  threads: PrThreadSummary[];
+  /** Whether the walk reached the list's end; `false` only when the server
+   *  kept naming a cursor past the hard stop, and the card says so. */
+  threadsComplete: boolean;
 }
 
 /** The anchor's label: `path:line`, the head line when the anchor names
@@ -198,16 +208,17 @@ export const MrDiscussion = defineComponent({
 
     // Comments, verdicts and threads in one read: they are one discussion.
     const discussion = useAsyncData<Discussion>(async () => {
-      const [comments, reviews, threadList] = await Promise.all([
+      const [comments, reviews, allThreads] = await Promise.all([
         gateway.listComments(props.number),
         gateway.listReviews(props.number),
-        gateway.listThreads({ number: props.number }),
+        loadAllThreads(props.number),
       ]);
       return {
         comments,
         reviews,
-        headTree: threadList.head_tree,
-        threads: threadList.threads,
+        headTree: allThreads.headTree,
+        threads: allThreads.threads,
+        threadsComplete: allThreads.complete,
       };
     }, { poll: false });
 
@@ -218,6 +229,8 @@ export const MrDiscussion = defineComponent({
     const replyDrafts = ref<Record<number, string>>({});
     const replying = ref<number | null>(null);
     const resolving = ref<number | null>(null);
+    // One Show-all read in flight at a time (the busy label names its thread).
+    const expanding = ref<number | null>(null);
     const submitting = ref<ReviewVerdict | null>(null);
     const writeError = ref<GatewayError | null>(null);
     const writeErrorCopy = useErrorCopy(writeError, t);
@@ -287,7 +300,7 @@ export const MrDiscussion = defineComponent({
       }
     }
 
-    async function toggleResolve(thread: PrThread): Promise<void> {
+    async function toggleResolve(thread: PrThreadSummary): Promise<void> {
       if (resolving.value !== null) return;
       resolving.value = thread.id;
       writeError.value = null;
@@ -302,6 +315,36 @@ export const MrDiscussion = defineComponent({
         writeError.value = toGatewayError(error);
       } finally {
         resolving.value = null;
+      }
+    }
+
+    /** Read the whole thread behind a truncated summary and swap it in
+     *  place: the card keeps every other thread and its scroll position,
+     *  and the full thread is a summary that is no longer truncated. */
+    async function showAll(thread: PrThreadSummary): Promise<void> {
+      if (expanding.value !== null) return;
+      expanding.value = thread.id;
+      writeError.value = null;
+      // The snapshot the full thread is allowed to patch: a reload that
+      // lands while `getThread` is in flight replaces the data object, and
+      // patching the new one would overwrite a fresher read (a reply just
+      // posted, a verdict just cast) with the state captured before it.
+      const before = discussion.data.value;
+      try {
+        const full = await gateway.getThread({ number: props.number, thread: thread.id });
+        const data = discussion.data.value;
+        if (data && data === before) {
+          discussion.data.value = {
+            ...data,
+            threads: data.threads.map((candidate) =>
+              candidate.id === thread.id ? { ...full, posts_truncated: false } : candidate,
+            ),
+          };
+        }
+      } catch (error) {
+        writeError.value = toGatewayError(error);
+      } finally {
+        expanding.value = null;
       }
     }
 
@@ -354,7 +397,7 @@ export const MrDiscussion = defineComponent({
       return <p class="noa-muted">{t("common.loading")}</p>;
     }
 
-    function renderThread(thread: PrThread, anchor: ThreadAnchor, headTree: string) {
+    function renderThread(thread: PrThreadSummary, anchor: ThreadAnchor, headTree: string) {
       const resolved = thread.resolved_by !== null;
       const outdated = anchor.head_tree !== headTree;
       return (
@@ -396,6 +439,20 @@ export const MrDiscussion = defineComponent({
               </li>
             ))}
           </ul>
+          {thread.posts_truncated ? (
+            <HkButton
+              variant="ghost"
+              size="sm"
+              class="noa-thread-show-all"
+              loading={expanding.value === thread.id}
+              disabled={expanding.value !== null}
+              onClick={() => {
+                void showAll(thread);
+              }}
+            >
+              {expanding.value === thread.id ? t("mr.threads.showingAll") : t("mr.threads.showAll")}
+            </HkButton>
+          ) : null}
           {canWrite.value ? (
             <div class="noa-comment-composer noa-thread-reply">
               <HkInput
@@ -443,6 +500,9 @@ export const MrDiscussion = defineComponent({
       );
       return (
         <HkCard title={t("mr.threads.title")}>
+          {!data.threadsComplete ? (
+            <p class="noa-muted">{t("mr.threads.truncated", { count: threads.length })}</p>
+          ) : null}
           {threads.length === 0 ? (
             <p class="noa-muted">{t("mr.threads.empty")}</p>
           ) : (

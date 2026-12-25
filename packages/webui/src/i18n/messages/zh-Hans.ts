@@ -249,6 +249,9 @@ const messages: Record<string, string> = {
   "noa::mr.threads.composer.submit": "发布",
   "noa::mr.threads.composer.posting": "正在发布…",
   "noa::mr.threads.composer.cancel": "取消",
+  "noa::mr.threads.showAll": "显示全部帖子",
+  "noa::mr.threads.showingAll": "加载中…",
+  "noa::mr.threads.truncated": "仅显示前 {count} 个线程，其余未能加载。",
 
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "合并检查",

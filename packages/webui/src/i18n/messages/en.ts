@@ -251,6 +251,9 @@ const messages: Record<string, string> = {
   "noa::mr.threads.composer.submit": "Post",
   "noa::mr.threads.composer.posting": "Posting…",
   "noa::mr.threads.composer.cancel": "Cancel",
+  "noa::mr.threads.showAll": "Show all posts",
+  "noa::mr.threads.showingAll": "Loading…",
+  "noa::mr.threads.truncated": "Showing the first {count} threads; the rest could not be loaded.",
 
   // ── merge checks (slice 5b) ──
   "noa::mr.mergeStatus.title": "Merge checks",
