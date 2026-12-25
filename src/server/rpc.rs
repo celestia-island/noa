@@ -11839,6 +11839,28 @@ mod tests {
             .tree_hash
     }
 
+    /// A bootstrap PR -- the base workspace head is the `noa_empty` sentinel
+    /// a brand-new manual repo carries -- previews MERGEABLE: the gate reads
+    /// the default policy off the empty trunk instead of answering the typed
+    /// 404 the missing snapshot behind the sentinel used to produce.
+    #[tokio::test]
+    async fn a_bootstrap_pr_previews_mergeable_on_the_empty_sentinel_trunk() {
+        let (_tmp, app, _reader, operator, state) = fixture_with_operator().await;
+        put_workspace(&state, "master", &SnapshotId("noa_empty".to_string())).await;
+        let head_tree = put_tree(&state, vec![blob_entry("scene.json", "aaa")]).await;
+        let head_snap = put_snapshot(&state, &head_tree, "import", 2).await;
+        put_workspace(&state, "import", &head_snap).await;
+        let number = put_pr(&state, "noa_empty", "import", "open", None).await;
+
+        let result = read_merge_status(&app, &operator, number).await;
+        assert_eq!(result["mergeable"], true, "{result}");
+        assert_eq!(
+            check_entry(&result, "snapshots")["detail"],
+            "empty baseline: the trunk head is the noa_empty sentinel",
+            "{result}"
+        );
+    }
+
     /// One open PR over a BASE tree carrying `base_policy` and a HEAD tree
     /// carrying `head_policy` (None = the same policy blob, Some("") =
     /// deleted on the head, Some(text) = replaced).

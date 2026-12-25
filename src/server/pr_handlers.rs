@@ -10,10 +10,12 @@ use crate::{
     error::{is_snapshot_not_found, Result},
     forge::PrMetadata,
     merge::{extract_conflicts, merge_trees_recursive, ConflictResolution},
-    object::{BufferedObjectStore, ObjectStore, RedbObjectStore, TreeId},
+    object::{BufferedObjectStore, ObjectStore, RedbObjectStore, TreeEntries, TreeId},
     server::{
         event_store::{merge_request_subject, EventHook, EventKind, SYSTEM_ACTOR},
-        policy::{merged_unreadable_reason, unreadable_reason, PolicyRead, POLICY_PATH},
+        policy::{
+            merged_unreadable_reason, unreadable_reason, PolicyRead, PushPolicy, POLICY_PATH,
+        },
         pr_people,
         pr_store::{PrFilters, PrRecord, PrStore},
         review_store::ReviewGate,
@@ -109,16 +111,26 @@ type ApiResult<T> = Result<Json<T>, (StatusCode, Json<serde_json::Value>)>;
 /// explains is the count the gate enforces. The read is
 /// strict: a file that does not parse comes back as [`PolicyRead::Malformed`]
 /// for the caller to fail CLOSED on, never defaulted to "no gate".
+///
+/// `None` pairs with the default policy when the base head is the
+/// `noa_empty` sentinel -- the head a brand-new manual repo's trunk carries
+/// (`repo_registry::create_empty`). No snapshot record exists behind it, so
+/// there is no tree to read a policy from: the empty trunk carries the
+/// default policy and contributes no entries, and the caller branches on
+/// `None` instead of re-reading a snapshot that cannot exist.
 pub async fn load_base_policy(
     state: &AppState,
     base: &SnapshotId,
-) -> anyhow::Result<(Snapshot, PolicyRead)> {
+) -> anyhow::Result<(Option<Snapshot>, PolicyRead)> {
+    if base.is_empty() {
+        return Ok((None, PolicyRead::Parsed(PushPolicy::default())));
+    }
     let snap_store: RedbSnapshotStore = state.snapshot_store()?;
     let obj_store = state.object_store()?;
     let base_snap = snap_store.get(base).await?;
     let policy =
         crate::server::policy::load_policy_from_noa_tree(&obj_store, &base_snap.tree_hash).await?;
-    Ok((base_snap, policy))
+    Ok((Some(base_snap), policy))
 }
 
 fn err_json(msg: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
@@ -735,7 +747,8 @@ pub(crate) async fn evaluate_merge(
     // The merge policy is read from the BASE workspace head's snapshot tree --
     // the trunk the merge lands on, never the PR's own head that could switch
     // the gate off. A malformed file fails closed; a snapshot either side
-    // cannot produce is the typed 404 like its siblings.
+    // cannot produce is the typed 404 like its siblings. The `noa_empty`
+    // sentinel answers the default policy with no snapshot (`None`).
     let (ours_snap, policy_read) = match load_base_policy(state, &base_ws.head).await {
         Ok(pair) => pair,
         Err(error) if is_snapshot_not_found(&error) => {
@@ -749,6 +762,12 @@ pub(crate) async fn evaluate_merge(
         Err(error) => return Err(MergeError::Internal(error)),
     };
 
+    // An empty baseline is that sentinel trunk: no stored snapshot, no merge
+    // base, no entries on the trunk side -- the merge lands the head tree
+    // verbatim, and `merge_pr` moves the workspace onto the merged snapshot,
+    // healing the repo for every later PR.
+    let empty_baseline = ours_snap.is_none();
+
     // The merge base is the DAG common ancestor of the two current heads, not
     // the snapshot pinned when the PR was created (stale once either head
     // advances). Fall back to the pinned snapshot only when the heads share
@@ -756,18 +775,30 @@ pub(crate) async fn evaluate_merge(
     let merge_base_id = find_merge_base(&snap_store, &base_ws.head, &head_ws.head)
         .await
         .map_err(MergeError::Internal)?;
-    let base_snap = match merge_base_id {
-        Some(id) => Some(snap_store.get(&id).await.map_err(MergeError::Internal)?),
-        None => match snap_store
-            .get(&SnapshotId(record.base_snapshot.clone()))
-            .await
-        {
-            Ok(snapshot) => Some(snapshot),
-            Err(error) if is_snapshot_not_found(&error) => None,
-            Err(error) => return Err(MergeError::Internal(error)),
-        },
+    let base_snap = if empty_baseline {
+        // The sentinel trunk has no pinned base snapshot to fall back to:
+        // there is nothing behind the head to look up or to refuse.
+        None
+    } else {
+        match merge_base_id {
+            Some(id) => Some(snap_store.get(&id).await.map_err(MergeError::Internal)?),
+            None => match snap_store
+                .get(&SnapshotId(record.base_snapshot.clone()))
+                .await
+            {
+                Ok(snapshot) => Some(snapshot),
+                Err(error) if is_snapshot_not_found(&error) => None,
+                Err(error) => return Err(MergeError::Internal(error)),
+            },
+        }
     };
-    let base_snapshot_refusal = if base_snap.is_some() {
+    let base_snapshot_refusal = if empty_baseline {
+        report.pass(
+            CHECK_SNAPSHOTS,
+            "empty baseline: the trunk head is the noa_empty sentinel",
+        );
+        None
+    } else if base_snap.is_some() {
         report.pass(CHECK_SNAPSHOTS, "head, base and merge-base snapshots found");
         None
     } else {
@@ -895,7 +926,7 @@ pub(crate) async fn evaluate_merge(
         report.pass(CHECK_APPROVALS, "no gate");
     }
 
-    let Some(base_snap) = base_snap else {
+    if base_snap.is_none() && !empty_baseline {
         return Err(refused(
             primary.or(base_snapshot_refusal).unwrap_or_else(|| {
                 MergeRefusal::NotFound(format!("base snapshot not found: {}", record.base_snapshot))
@@ -907,18 +938,29 @@ pub(crate) async fn evaluate_merge(
     // Both heads were loaded by the checks above: ours_snap is the base head
     // the policy came from, head_snap the PR head the gates named.
     let theirs_snap = head_snap;
-    let base_tree = object_store
-        .get_tree(&TreeId(base_snap.tree_hash.clone()))
-        .await
-        .map_err(MergeError::Internal)?;
-    let ours_tree = object_store
-        .get_tree(&TreeId(ours_snap.tree_hash.clone()))
-        .await
-        .map_err(MergeError::Internal)?;
     let theirs_tree = object_store
         .get_tree(&TreeId(theirs_snap.tree_hash.clone()))
         .await
         .map_err(MergeError::Internal)?;
+    // An empty baseline puts no entries on either trunk side: base and ours
+    // are both empty trees, so the three-way merge reduces to the head tree
+    // and no conflict can exist.
+    let (base_tree, ours_tree) = if empty_baseline {
+        (TreeEntries::default(), TreeEntries::default())
+    } else {
+        let base_snap = base_snap.expect("a non-empty baseline resolved or refused above");
+        let ours_snap = ours_snap.expect("a non-empty baseline carries its base snapshot");
+        (
+            object_store
+                .get_tree(&TreeId(base_snap.tree_hash.clone()))
+                .await
+                .map_err(MergeError::Internal)?,
+            object_store
+                .get_tree(&TreeId(ours_snap.tree_hash.clone()))
+                .await
+                .map_err(MergeError::Internal)?,
+        )
+    };
 
     let merged = merge_trees_recursive(
         base_tree,
@@ -2061,6 +2103,145 @@ mod tests {
             body["error"],
             "base head snapshot not found: noa_missing_base"
         );
+    }
+
+    /// A brand-new manual repo's trunk head is the `noa_empty` sentinel --
+    /// not a stored snapshot -- and the first PR used to be unlandable: the
+    /// policy read and the merge-base fallback both answered 404 on it. The
+    /// sentinel is an empty trunk: the default policy, no merge base, the
+    /// head tree verbatim. The merge moves the workspace onto the merged
+    /// snapshot, healing the repo, and the next PR lands the ordinary way.
+    #[tokio::test]
+    async fn test_a_bootstrap_pr_merges_onto_the_noa_empty_sentinel() {
+        let (_tmp, db, app) = make_app().await;
+        // The empty trunk: a workspace row whose head is the sentinel, with
+        // no snapshot record behind it -- what `initialize_empty` mints.
+        let ws_body = r#"{"workspace": {"name": "master", "head": "noa_empty", "base": "noa_empty", "agent_id": null, "last_seq": 0, "created_at": 0, "updated_at": 0}}"#.to_string();
+        let resp = app
+            .clone()
+            .oneshot(request(Method::POST, "/api/v1/workspaces", Some(ws_body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let head_tree = upload_tree(
+            &app,
+            serde_json::json!([
+                {"name": "scene.json", "id": "aaa", "kind": "Blob"},
+                {"name": "machine.toml", "id": "bbb", "kind": "Blob"},
+            ]),
+        )
+        .await;
+        seed_workspace(&app, "import", &head_tree, "lab", "head", 1000).await;
+        let lab = operator(&db, "lab").await;
+        let create_body = serde_json::json!({
+            "title": "✨ Import the corridor.",
+            "body": "",
+            "base": "master",
+            "head": "import",
+            "author": "noa",
+            "created_by": "lab",
+        })
+        .to_string();
+        let resp = app
+            .clone()
+            .oneshot(request_as(
+                Method::POST,
+                "/api/v1/prs",
+                &lab,
+                Some(create_body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["state"], "merged");
+
+        // The trunk healed: the master workspace head is the merged snapshot
+        // -- a real record whose tree IS the head tree, the empty trunk
+        // having contributed nothing.
+        let state = AppState::new(Arc::clone(&db));
+        let master = state
+            .workspace_manager()
+            .unwrap()
+            .get("master")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(master.head.0, "noa_empty");
+        let healed = state
+            .snapshot_store()
+            .unwrap()
+            .get(&master.head)
+            .await
+            .expect("the healed trunk head is a stored snapshot");
+        // ...and its tree holds exactly the head's entries (the merge
+        // re-serializes them, so identity is the entry SET, not the id).
+        async fn entries_of(state: &AppState, tree_hash: &str) -> Vec<(String, String)> {
+            let mut rows: Vec<(String, String)> = state
+                .object_store()
+                .unwrap()
+                .get_tree(&crate::object::TreeId(tree_hash.to_string()))
+                .await
+                .expect("tree on file")
+                .0
+                .iter()
+                .map(|entry| (entry.name.clone(), entry.id.clone()))
+                .collect();
+            rows.sort();
+            rows
+        }
+        assert_eq!(
+            entries_of(&state, &healed.tree_hash).await,
+            entries_of(&state, &head_tree).await,
+            "the empty trunk contributed nothing"
+        );
+
+        // The next PR on the healed repo lands through the ordinary path:
+        // the pinned base snapshot now exists behind the trunk head.
+        let second_tree = upload_tree(
+            &app,
+            serde_json::json!([
+                {"name": "scene.json", "id": "aaa", "kind": "Blob"},
+                {"name": "machine.toml", "id": "ccc", "kind": "Blob"},
+            ]),
+        )
+        .await;
+        seed_workspace(&app, "import-2", &second_tree, "lab", "head-2", 2000).await;
+        let create_body = serde_json::json!({
+            "title": "✨ Touch the machine file.",
+            "body": "",
+            "base": "master",
+            "head": "import-2",
+            "author": "noa",
+            "created_by": "lab",
+        })
+        .to_string();
+        let resp = app
+            .clone()
+            .oneshot(request_as(
+                Method::POST,
+                "/api/v1/prs",
+                &lab,
+                Some(create_body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let number = body_json(resp).await["number"].as_u64().unwrap();
+        let resp = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                &format!("/api/v1/prs/{number}/merge"),
+                Some(r#"{"squash": true}"#.to_string()),
+            ))
+            .await
+            .unwrap();
+        let status = resp.status();
+        assert_eq!(status, StatusCode::OK, "{}", body_json(resp).await);
     }
 
     /// A stale approval must not merge a moved head: the verdict is stamped
