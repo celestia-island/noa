@@ -7683,6 +7683,13 @@ mod tests {
             expected_message.starts_with("hash-object blob failed"),
             "{expected_message}"
         );
+        // The child's own verdict follows the prefix: git's `fatal:` line,
+        // read from the child's piped stderr (an inherited stderr would
+        // leave the message ending in the bare prefix).
+        assert!(
+            expected_message.contains("not a git repository"),
+            "{expected_message}"
+        );
         assert!(
             body["error"]["message"]
                 .as_str()

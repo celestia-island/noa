@@ -769,4 +769,21 @@ mod tests {
         assert!(!is_safe_relative_path(".."));
         assert!(!is_safe_relative_path("../"));
     }
+
+    /// A directory git refuses exits before the bytes are fed; the write
+    /// then meets a closed pipe. That is the child's refusal seen from this
+    /// side: the error is git's own (`hash-object failed: fatal: …`), never
+    /// the pipe's. The payload is far larger than the pipe buffer so the
+    /// ordering is certain; a small one would be a race, not a test.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_repository_reports_gits_verdict_not_a_broken_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = git_hash_stdin(dir.path(), &vec![b'x'; 4 << 20])
+            .expect_err("a plain directory must be refused");
+        let message = format!("{message:#}", message = error);
+        assert!(message.contains("hash-object failed"), "{message}");
+        assert!(message.contains("not a git repository"), "{message}");
+        assert!(!message.contains("stdin write failed"), "{message}");
+    }
 }
