@@ -2090,6 +2090,12 @@ mod tests {
             .unwrap();
         assert_eq!(ids(&page), [1, 2, 3]);
         assert_eq!(next, None);
+        // A page that is exactly as long as the remaining rows is the LAST:
+        // the probe row does not exist, so no cursor comes back (a next bound
+        // to the page's fullness alone would loop forever here).
+        let (page, next) = store.list_threads_page(1, None, 3).await.unwrap();
+        assert_eq!(ids(&page), [1, 2, 3]);
+        assert_eq!(next, None, "a full page that reached the end has no cursor");
         assert_eq!(
             store.list_threads_page(1, Some(3), 2).await.unwrap(),
             (Vec::new(), None)

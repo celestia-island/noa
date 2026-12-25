@@ -325,10 +325,15 @@ export const MrDiscussion = defineComponent({
       if (expanding.value !== null) return;
       expanding.value = thread.id;
       writeError.value = null;
+      // The snapshot the full thread is allowed to patch: a reload that
+      // lands while `getThread` is in flight replaces the data object, and
+      // patching the new one would overwrite a fresher read (a reply just
+      // posted, a verdict just cast) with the state captured before it.
+      const before = discussion.data.value;
       try {
         const full = await gateway.getThread({ number: props.number, thread: thread.id });
         const data = discussion.data.value;
-        if (data) {
+        if (data && data === before) {
           discussion.data.value = {
             ...data,
             threads: data.threads.map((candidate) =>

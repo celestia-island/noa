@@ -11251,6 +11251,16 @@ mod tests {
         let page = body_get(&app, "prs.threads.list", json!({ "number": number })).await;
         assert_eq!(ids(&page), [1, 2, 3], "{page}");
         assert_eq!(page["result"]["next"], JsonValue::Null, "{page}");
+        // A page whose limit equals the remaining rows is the LAST page:
+        // the probe row does not exist, so no cursor comes back.
+        let page = body_get(
+            &app,
+            "prs.threads.list",
+            json!({ "number": number, "limit": 3 }),
+        )
+        .await;
+        assert_eq!(ids(&page), [1, 2, 3], "{page}");
+        assert_eq!(page["result"]["next"], JsonValue::Null, "{page}");
 
         // Exactly the window is not truncated: the third thread at 20 posts.
         for seq in 2..=20u64 {

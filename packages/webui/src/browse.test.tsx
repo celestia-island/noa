@@ -1733,6 +1733,49 @@ describe("merge request discussion", () => {
       return responder([], [], OPEN)(call);
     };
 
+  it("does not let a whole-thread read that lands after a reload overwrite the newer list", async () => {
+    let threads: PrThreadSummary[] = [LONG_SUMMARY];
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const base = responder([], [], OPEN);
+    hub.respond = async (call) => {
+      if (call.method === "prs.threads.get") {
+        await held;
+        return LONG_THREAD;
+      }
+      if (call.method === "prs.threads.list") return { head_tree: THREAD_HEAD, threads, next: null };
+      if (call.method === "prs.threads.reply") {
+        // The reply lands; the reload reads the thread with its new post.
+        threads = [{ ...LONG_SUMMARY, posts: posts(26).slice(6) }];
+        return { ...LONG_THREAD, posts: posts(26) };
+      }
+      return base(call);
+    };
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      await button(wrapper, "Show all posts")!.trigger("click");
+      await settle(2);
+      // While that whole-thread read is in flight the reader replies; the
+      // reload lands first.
+      await wrapper.find(".noa-thread textarea").setValue("later note");
+      await button(wrapper, "Reply")!.trigger("click");
+      await settle(6);
+      expect(hub.count("prs.threads.list")).toBe(2);
+      // The earlier read settles now: the reloaded list stands (the window,
+      // with its button), not the pre-reply full thread.
+      release();
+      await settle(6);
+      const bodies = wrapper.findAll(".noa-thread-post .noa-prose").map((node) => node.text());
+      expect(bodies).toHaveLength(20);
+      expect(bodies[0]).toBe("post 7");
+      expect(button(wrapper, "Show all posts")).toBeTruthy();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it("shows a truncated thread's window and loads the whole thread on Show all", async () => {
     const base = pageOf([LONG_SUMMARY], null);
     hub.respond = (call) => (call.method === "prs.threads.get" ? LONG_THREAD : base(call));
