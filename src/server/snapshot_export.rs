@@ -251,6 +251,9 @@ async fn hash_object(scratch: &Path, kind: &str, content: Option<&[u8]>) -> Resu
         ])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
+        // The child's verdict is its stderr: a refusal that arrives before
+        // the blob is fed (`not a git repository`) is only visible here.
+        .stderr(std::process::Stdio::piped())
         .spawn()?;
     if let Some(c) = content {
         if let Some(stdin) = child.stdin.take() {

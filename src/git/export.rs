@@ -205,12 +205,21 @@ fn git_hash_stdin(repo_root: &Path, bytes: &[u8]) -> Result<String> {
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| "git hash-object failed to spawn")?;
-    child
+    let mut stdin = child
         .stdin
         .take()
-        .context("git hash-object stdin unavailable")?
-        .write_all(bytes)
-        .with_context(|| "git hash-object stdin write failed")?;
+        .context("git hash-object stdin unavailable")?;
+    // A repository git refuses exits before the bytes are fed, and the write
+    // then fails with a broken pipe. That is the child's refusal seen from
+    // this side, not a separate failure: it is swallowed here so the child's
+    // own exit + stderr report it below (same shape as the server's
+    // `snapshot_export::feed_stdin`). Any other write error is real.
+    if let Err(error) = stdin.write_all(bytes) {
+        if error.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(error).with_context(|| "git hash-object stdin write failed");
+        }
+    }
+    drop(stdin);
     let out = child
         .wait_with_output()
         .with_context(|| "git hash-object failed")?;
