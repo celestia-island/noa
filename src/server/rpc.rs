@@ -5161,9 +5161,9 @@ async fn thread_get(state: &AppState, params: PrThreadGetParams) -> Result<Value
 /// `similar`'s `tokenize_lines` applies, so the number the gutter shows is
 /// the line read here); a final terminator closes the last line rather
 /// than opening an empty one after it, and an empty blob has no line. The
-/// terminator is dropped. `None` past the last line, or when that line is
-/// not valid UTF-8 (a binary file answers nothing, whatever its other
-/// lines hold).
+/// terminator is dropped. `None` past the last line, or when THAT line is
+/// not valid UTF-8; UTF-8 is judged per line, so an invalid line hides
+/// itself and not its neighbours.
 fn blob_line(bytes: &[u8], line: u32) -> Option<&str> {
     let index = usize::try_from(line).ok()?.checked_sub(1)?;
     if bytes.is_empty() {
@@ -10822,6 +10822,13 @@ mod tests {
             create_anchor_line(&app, &operator, number, lies).await,
             "one"
         );
+        // Accepted whatever it holds: a non-string value is not a refusal.
+        let mut number_value = anchor("mod.txt", None, Some(1));
+        number_value["line_text"] = json!(42);
+        assert_eq!(
+            create_anchor_line(&app, &operator, number, number_value).await,
+            "one"
+        );
 
         // The store's cap: a 3000-byte line stores exactly 1024 bytes cut on
         // a char boundary (é is two bytes: 512 whole ones, never half of one).
@@ -10854,6 +10861,8 @@ mod tests {
                 String::new(),
                 String::new(),
                 "fine".to_string(),
+                "one".to_string(),
+                // ...and the number-valued one, accepted the same way.
                 "one".to_string(),
                 "é".repeat(512),
             ],
