@@ -29,13 +29,16 @@
 // re-reads its hunks: a panel showing the old pair under a summary naming the
 // new one is a lie.
 //
-// The tab also carries the request's inline review threads: the list rides
-// beside the diff in one read, each file row names how many threads anchor
-// to it, and the open file's panel badges the lines a current-head thread
-// hangs on (hikari's keyed annotations). A refused thread list costs the
-// gutter its badges and leaves the diff standing -- never the reverse.
-// The head tree the LIST reports is the one head every anchor is judged
-// against; an anchor from another head is outdated and badges nothing.
+// The tab also carries the request's inline review threads: the list walks
+// its pages beside the diff in one read (every thread, as before the list
+// was paged), each file row names how many threads anchor to it, and the
+// open file's panel badges the lines a current-head thread hangs on
+// (hikari's keyed annotations). The gutter reads only a thread's anchor
+// and resolution, so the list's windowed summaries suffice and nothing
+// here asks for a whole thread. A refused thread list -- any page of it --
+// costs the gutter its badges and leaves the diff standing, never the
+// reverse. The head tree the LIST reports is the one head every anchor is
+// judged against; an anchor from another head is outdated and badges nothing.
 
 import { computed, defineComponent, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
@@ -44,7 +47,7 @@ import { HkAlert, HkBadge, HkButton, HkCard } from "@celestia-island/hikari";
 
 import { gateway } from "@/api/gateway";
 import { GatewayError } from "@/api/types";
-import type { DiffPrResult, PrThread, PrThreadsListResult } from "@/bindings";
+import type { DiffPrResult, PrThreadSummary } from "@/bindings";
 import { PageState } from "@/components/PageState";
 import { toGatewayError, useAsyncData, useErrorCopy } from "@/composables/useAsyncData";
 import { useT } from "@/i18n";
@@ -54,6 +57,7 @@ import { decodeBlobText } from "@/views/browse/blobText";
 
 import { MrDiffFileList } from "./MrDiffFileList";
 import { directoryOf, useDiffPanel, type ChangeFile, type DiffPair } from "./diffFormat";
+import { loadAllThreads, type AllThreads } from "./threads";
 
 import "./merge.scss";
 
@@ -65,14 +69,15 @@ const SOURCE_LABEL_KEYS: Record<string, string> = {
   "merge-snapshot": "mr.changes.source.mergeSnapshot",
 };
 
-/** The Changes tab's one read: the diff AND the request's thread list
- *  beside it. The list is nullable -- a refused `prs.threads.list` leaves
- *  the diff on screen with a gutter carrying no badges instead of blanking
- *  the tab. `head_tree` is the list's own: the ONE current head tree every
- *  anchor's `head_tree` is judged against. */
+/** The Changes tab's one read: the diff AND the request's whole thread
+ *  list beside it, walked page by page. The list is nullable -- a refused
+ *  `prs.threads.list` (any page) leaves the diff on screen with a gutter
+ *  carrying no badges instead of blanking the tab. `headTree` is the
+ *  list's own: the ONE current head tree every anchor's `head_tree` is
+ *  judged against. */
 interface ChangesData {
   diff: DiffPrResult;
-  threads: PrThreadsListResult | null;
+  threads: AllThreads | null;
 }
 
 export const MrChanges = defineComponent({
@@ -94,15 +99,15 @@ export const MrChanges = defineComponent({
     const session = useSessionStore();
 
     // The diff and the request's thread list ride ONE read: a refused list
-    // is not a refused diff -- `threads: null` leaves the files on screen
-    // and the gutter without badges. Every trigger that re-reads the diff
-    // (`number`, `reloadToken`, a thread opened in the panel) re-reads the
-    // list with it, so the list's `head_tree` and the diff's pair never
-    // disagree.
+    // (a refused page is a refused list) is not a refused diff --
+    // `threads: null` leaves the files on screen and the gutter without
+    // badges. Every trigger that re-reads the diff (`number`, `reloadToken`,
+    // a thread opened in the panel) re-reads the whole list with it, so the
+    // list's `head_tree` and the diff's pair never disagree.
     const changes = useAsyncData<ChangesData>(async () => {
       const [diffResult, threadResult] = await Promise.all([
         gateway.diffPr({ number: props.number }),
-        gateway.listThreads({ number: props.number }).catch(() => null),
+        loadAllThreads(props.number).catch(() => null),
       ]);
       return { diff: diffResult, threads: threadResult };
     }, { poll: false });
@@ -124,10 +129,10 @@ export const MrChanges = defineComponent({
     const diffData = computed<DiffPrResult | null>(() => changes.data.value?.diff ?? null);
     const files = computed(() => diffData.value?.files ?? []);
     /** The request's threads; empty while the list failed or has not landed. */
-    const threads = computed<PrThread[]>(() => changes.data.value?.threads?.threads ?? []);
+    const threads = computed<PrThreadSummary[]>(() => changes.data.value?.threads?.threads ?? []);
     /** The current head tree the LIST named: the one source an anchor's own
      *  `head_tree` is judged outdated against. */
-    const headTree = computed(() => changes.data.value?.threads?.head_tree ?? "");
+    const headTree = computed(() => changes.data.value?.threads?.headTree ?? "");
     /** Who may open a thread from the gutter: a write role on a request
      *  that is still open (the Discussion tab's own gate). */
     const canWrite = computed(

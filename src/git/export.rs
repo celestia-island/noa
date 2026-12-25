@@ -205,12 +205,21 @@ fn git_hash_stdin(repo_root: &Path, bytes: &[u8]) -> Result<String> {
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| "git hash-object failed to spawn")?;
-    child
+    let mut stdin = child
         .stdin
         .take()
-        .context("git hash-object stdin unavailable")?
-        .write_all(bytes)
-        .with_context(|| "git hash-object stdin write failed")?;
+        .context("git hash-object stdin unavailable")?;
+    // A repository git refuses exits before the bytes are fed, and the write
+    // then fails with a broken pipe. That is the child's refusal seen from
+    // this side, not a separate failure: it is swallowed here so the child's
+    // own exit + stderr report it below (same shape as the server's
+    // `snapshot_export::feed_stdin`). Any other write error is real.
+    if let Err(error) = stdin.write_all(bytes) {
+        if error.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(error).with_context(|| "git hash-object stdin write failed");
+        }
+    }
+    drop(stdin);
     let out = child
         .wait_with_output()
         .with_context(|| "git hash-object failed")?;
@@ -759,5 +768,22 @@ mod tests {
     fn test_is_safe_relative_path_only_dot_dot() {
         assert!(!is_safe_relative_path(".."));
         assert!(!is_safe_relative_path("../"));
+    }
+
+    /// A directory git refuses exits before the bytes are fed; the write
+    /// then meets a closed pipe. That is the child's refusal seen from this
+    /// side: the error is git's own (`hash-object failed: fatal: …`), never
+    /// the pipe's. The payload is far larger than the pipe buffer so the
+    /// ordering is certain; a small one would be a race, not a test.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_repository_reports_gits_verdict_not_a_broken_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = git_hash_stdin(dir.path(), &vec![b'x'; 4 << 20])
+            .expect_err("a plain directory must be refused");
+        let message = format!("{message:#}", message = error);
+        assert!(message.contains("hash-object failed"), "{message}");
+        assert!(message.contains("not a git repository"), "{message}");
+        assert!(!message.contains("stdin write failed"), "{message}");
     }
 }

@@ -156,6 +156,17 @@
   overflow-wrap: anywhere;
 }
 
+// An outdated thread's line text, under the anchor label: the diff no
+// longer shows that line, so this is all the reader has of it. One line,
+// ellipsised when long, muted -- tokens only, as above.
+.noa-thread-line {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: rgb(var(--color-muted));
+}
+
 .noa-thread-resolve {
   margin-left: auto;
 }

@@ -85,11 +85,13 @@ import type {
   PrReviewersBulkResult,
   PrReviewersEntry,
   PrReviewersSetParams,
-  PrThread,
-  PrThreadCreateParams,
-  PrThreadReplyParams,
-  PrThreadResolveParams,
-  PrThreadsListResult,
+ PrThread,
+  PrThreadGetParams,
+ PrThreadCreateParams,
+ PrThreadReplyParams,
+ PrThreadResolveParams,
+  PrThreadsListParams,
+ PrThreadsListResult,
   PrUpdateParams,
   RefInput,
   RefResolution,
@@ -205,11 +207,18 @@ export interface NoaGateway {
   /** The review gate as the server states it (`prs.review.summary`): the
    *  counts, the policy's requirement and the reasons a merge is blocked. */
   reviewSummary(number: number): Promise<ReviewSummary>;
-  /** Every review thread of the request, by id, beside the head tree of
-   *  its current diff pair (`prs.threads.list`): a thread is outdated when
-   *  its anchor's `head_tree` differs from that tree, a verdict the server
-   *  never stores; closed and merged requests read like open ones. */
-  listThreads({ number }: { number: number }): Promise<PrThreadsListResult>;
+  /** One page of the request's review threads, by id, beside the head tree
+   *  of its current diff pair (`prs.threads.list`): a thread is outdated
+   *  when its anchor's `head_tree` differs from that tree, a verdict the
+   *  server never stores; closed and merged requests read like open ones.
+   *  The page holds at most `limit` threads (default 50, ceiling 200), each
+   *  with its NEWEST posts only (`posts_truncated` says whether the server
+   *  cut any), and `next` names the cursor the following page starts at
+   *  (`null` at the end); `after` resumes behind such a cursor. */
+  listThreads({ number, limit, after }: { number: number; limit?: number; after?: number }): Promise<PrThreadsListResult>;
+  /** One thread with every post it holds (`prs.threads.get`), whatever the
+   *  list windowed; an unknown thread id is the typed 404. */
+  getThread({ number, thread }: { number: number; thread: number }): Promise<PrThread>;
   /** Open a thread as the signed-in identity (`prs.threads.create`), on the
    *  given anchor or PR-level when it is `null`; the server trims the body
    *  and refuses an empty or oversize one, a request that is not open, and
@@ -861,8 +870,12 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
     submitReview: (number, verdict) =>
       invoke<PrReview>("prs.review.submit", { number, verdict } satisfies PrReviewSubmitParams),
     reviewSummary: (number) => invoke<ReviewSummary>("prs.review.summary", { number } satisfies PrNumberParams),
-    listThreads: ({ number }) =>
-      invoke<PrThreadsListResult>("prs.threads.list", { number } satisfies PrNumberParams),
+    // An absent limit is the server's default page and an absent cursor the
+    // request's first thread: neither member rides.
+    listThreads: ({ number, limit, after }) =>
+      invoke<PrThreadsListResult>("prs.threads.list", prune({ number, limit, after } satisfies PrThreadsListParams)),
+    getThread: ({ number, thread }) =>
+      invoke<PrThread>("prs.threads.get", { number, thread } satisfies PrThreadGetParams),
     // The thread params ride exactly as the wire takes them -- no renames,
     // nothing pruned: `anchor: null` IS the PR-level spelling (the server
     // reads null and absent alike), so the page states which it means.

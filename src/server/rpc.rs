@@ -53,6 +53,7 @@
 //! | prs.review.submit | -- | write |
 //! | prs.review.summary | -- | read |
 //! | prs.threads.list | -- | read |
+//! | prs.threads.get | -- | read |
 //! | prs.threads.create | -- | write |
 //! | prs.threads.reply | -- | write |
 //! | prs.threads.resolve | -- | write |
@@ -105,7 +106,7 @@
 //! [diff_file] names the caps), so the console reads a change where the
 //! file list already names it.
 //!
-//! The nine review rows have NO REST twin either (the REST lane gates the
+//! The ten review rows have NO REST twin either (the REST lane gates the
 //! merge through the shared `merge_pr` handler; the review records are
 //! this lane's). They read and write the review store directly, and the
 //! write rows take their author from the CONNECTION identity (`me`'s
@@ -119,32 +120,51 @@
 //! human-readable reasons, and an unreadable base policy is reported as a
 //! closed gate (`required: null`) rather than as no gate at all. Verdicts
 //! comments and thread writes are refused on a request that is no longer
-//! open; the reads (comments, reviews, threads, summary, merge status) work
-//! for closed and merged requests too.
+//! open; the reads (comments, reviews, the thread list and the one-thread
+//! read, summary, merge status) work for closed and merged requests too.
 //!
 //! The inline review threads (`prs.threads.*`): a thread is an optional
 //! anchor (path + 1-based base/head lines + the head tree it was opened on)
-//! plus its posts. `prs.threads.list` answers every thread of the PR beside
-//! the current head tree hash of the diff pair (the merge snapshot's tree
-//! for a merged PR whose merge snapshot is on file, otherwise the head
-//! workspace tip's tree -- the same identity `PrReview.head` stores; an
-//! empty value means the empty-snapshot sentinel); the client derives
-//! `outdated` by comparing each anchor's `head_tree` with it, exactly as the
-//! merge gate judges an approval. `prs.threads.create` validates on the wire
+//! plus its posts. `prs.threads.list { number, limit?, after? }` answers ONE
+//! PAGE of the PR's threads, ordered by id, beside the current head tree
+//! hash of the diff pair (the merge snapshot's tree for a merged PR whose
+//! merge snapshot is on file, otherwise the head workspace tip's tree --
+//! the same identity `PrReview.head` stores; an empty value means the
+//! empty-snapshot sentinel); the client derives `outdated` by comparing each
+//! anchor's `head_tree` with it, exactly as the merge gate judges an
+//! approval. Both the Discussion and the Changes tab poll this list, so the
+//! answer is BOUNDED twice over: `limit` defaults to
+//! [review_store::DEFAULT_THREADS_LIMIT] and caps at
+//! [review_store::MAX_THREADS_LIMIT] (0 or above it is INVALID_PARAMS naming
+//! the range), `after` is a thread id opening the page on the first id past
+//! it, and `next` is the page's last id while more threads follow (`null` at
+//! the end, always on the wire) -- the house `activity.events` cursor shape.
+//! Each thread in the page is a `PrThreadSummary`: the stored thread with
+//! its posts cut to the newest [review_store::THREAD_RECENT_POSTS] (oldest
+//! first within the window) and `posts_truncated` saying whether anything
+//! was cut, so a 500-thread PR never serialises every post it holds. The
+//! store reads at most `limit + 1` rows for a page (the row past the page
+//! only proves the cursor) -- never the whole PR. `prs.threads.get {
+//! number, thread }` answers the FULL stored thread, every post included
+//! (bounded by [review_store::MAX_THREAD_POSTS]; an unknown id is the typed
+//! 404), and reads for closed and merged requests like the list.
+//! `prs.threads.create` validates on the wire
 //! before the store runs: a sentinel (empty) head refuses an anchored thread,
 //! the anchor's `head_tree` must equal the current head tree (a moved head is INVALID_PARAMS with nothing written), and its
 //! `path` must be one of the diff pair's changed paths; the store checks at
 //! least one 1-based line, the post body rule and the caps. An anchor's
-//! `line_text` is accepted optionally from the caller and is display-only
-//! (trimmed and capped; never derived or verified against the diff; absent
-//! = unknown). `prs.threads.reply` appends a post to an existing thread
+//! `line_text` is DERIVED by the server from the anchor's own side of the
+//! pair (`new_line` reads the head blob, otherwise `old_line` the base
+//! blob; see [anchor_line_text]), trimmed and capped by the store, empty
+//! when the line cannot be read; the request's own `line_text` is accepted
+//! and ignored. `prs.threads.reply` appends a post to an existing thread
 //! (outdated or resolved threads may still be replied to and a reply never
 //! auto-unresolves) and `prs.threads.resolve` sets or clears the resolution
 //! with the connection identity as `resolved_by`. Thread writes append
 //! `thread.created` / `thread.replied` / `thread.resolved` / `thread.reopened` on the request
 //! subject in the SAME write transaction as the thread row (an idempotent
 //! resolve changes no row and appends no event); all three are writes and
-//! the list is a read.
+//! the list and the one-thread read are reads.
 //!
 //! Both the verdict write and the summary read the PR head workspace's
 //! CURRENT tip: a verdict is stamped with that head's tree hash, so an
@@ -563,8 +583,8 @@ use super::{
     pr_store::{self, PeopleCascade, PrFilters, PrRecord},
     repo_registry::{self, RegisterRepoBody, RepoDeleteError, RepoEntry},
     review_store::{
-        refusal_message, tally, PrComment, PrReview, PrThread, ReviewGate, ReviewVerdict,
-        ThreadAnchor,
+        refusal_message, tally, PrComment, PrReview, PrThreadSummary, ReviewGate, ReviewVerdict,
+        ThreadAnchor, DEFAULT_THREADS_LIMIT, MAX_THREADS_LIMIT,
     },
     run_registry::{self, ListRunsParams, RunRecord},
     snapshot_export::{self, ExportRefusal},
@@ -635,7 +655,7 @@ impl Capability {
 /// ONE source for both the guard and the documentation table above. The
 /// dispatcher's own built-in collection methods (op.*, event.*, ops.*) are
 /// not listed on purpose; see [required_capability].
-pub const METHOD_TABLE: [(&str, Capability); 71] = [
+pub const METHOD_TABLE: [(&str, Capability); 72] = [
     ("system.health", Capability::Read),
     ("repos.list", Capability::Read),
     ("repos.get", Capability::Read),
@@ -695,9 +715,11 @@ pub const METHOD_TABLE: [(&str, Capability); 71] = [
     ("prs.review.summary", Capability::Read),
     // The inline review threads (slice 7k): reading a PR's threads is part
     // of the read surface; opening one, replying and resolving are writes,
-    // attributed to the connection identity. `threads.list` also answers
+    // attributed to the connection identity. `threads.list` (paged, its
+    // posts windowed) and `threads.get` (one thread, every post) also answer
     // for merged and closed requests; the three writes require an open one.
     ("prs.threads.list", Capability::Read),
+    ("prs.threads.get", Capability::Read),
     ("prs.threads.create", Capability::Write),
     ("prs.threads.reply", Capability::Write),
     ("prs.threads.resolve", Capability::Write),
@@ -1259,8 +1281,18 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
             move |ctx: RpcRequestCtx| {
                 let state = state.clone();
                 async move {
-                    let params: PrNumberParams = parse_params(ctx.params)?;
+                    let params: PrThreadsListParams = parse_params(ctx.params)?;
                     threads_list(&state, params).await
+                }
+            }
+        })
+        .method_ctx("prs.threads.get", {
+            let state = state.clone();
+            move |ctx: RpcRequestCtx| {
+                let state = state.clone();
+                async move {
+                    let params: PrThreadGetParams = parse_params(ctx.params)?;
+                    thread_get(&state, params).await
                 }
             }
         })
@@ -2100,8 +2132,10 @@ pub struct PrCommentsListResult {
 /// `head_tree` must equal the PR's current head tree hash -- the value
 /// `diff.pr` / `prs.threads.list` answer -- or the create is refused with
 /// INVALID_PARAMS and nothing is written. `line_text` is optional and
-/// display-only: the store trims and caps it (at `MAX_LINE_TEXT_BYTES`); it is never derived or checked
-/// against the diff (absent = unknown).
+/// IGNORED: the server derives the text from the anchor's own side of the
+/// pair at create time, trims and caps it (at
+/// `MAX_LINE_TEXT_BYTES`) and stores empty for a line it cannot read. An
+/// older client may still send it.
 #[derive(Debug, Deserialize, ts_rs::TS)]
 #[ts(
     export,
@@ -2120,14 +2154,17 @@ pub struct ThreadAnchorInput {
     pub new_line: Option<u32>,
     /// The head tree the console is viewing; must equal the current one.
     pub head_tree: String,
-    /// The commented line's text at anchor time, display-only; absent = unknown.
-    #[serde(default)]
+    /// Accepted but IGNORED, whatever it holds: the server derives the
+    /// commented line's text from the diff pair itself; an older client may
+    /// still send it, with any value.
+    #[serde(default, deserialize_with = "accept_anything")]
     #[ts(optional = nullable)]
     pub line_text: Option<String>,
 }
 
-/// prs.threads.list result: the current head tree hash of the diff pair and
-/// every thread of the PR, ordered by id.
+/// prs.threads.list result: the current head tree hash of the diff pair, one
+/// page of the PR's threads (ordered by id, posts windowed) and the cursor
+/// the next page starts at.
 #[derive(Debug, Serialize, ts_rs::TS)]
 #[ts(
     export,
@@ -2139,8 +2176,54 @@ pub struct PrThreadsListResult {
     /// otherwise the head workspace tip's tree): a thread is outdated when
     /// its anchor's `head_tree` differs from this.
     pub head_tree: String,
-    /// Every thread of the PR, ordered by id (creation order).
-    pub threads: Vec<PrThread>,
+    /// One page of the PR's threads, ordered by id (creation order), each
+    ///   with its posts cut to the newest [review_store::THREAD_RECENT_POSTS]
+    ///   (`posts_truncated` says whether anything was cut).
+    pub threads: Vec<PrThreadSummary>,
+    /// The cursor the next page starts at (the page's last thread id);
+    /// `null` once the page reached the PR's last thread. Always on the wire
+    /// (never omitted), so the contract spells the null.
+    #[ts(type = "number | null")]
+    pub next: Option<u64>,
+}
+
+/// prs.threads.list params: the ticket plus pagination (`limit` defaults to
+/// [DEFAULT_THREADS_LIMIT], `after` is a thread id opening the page past it).
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_threads_list_params.ts"
+)]
+pub struct PrThreadsListParams {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// Page size (default 50, ceiling 200; 0 and anything above 200 are
+    /// refused as INVALID_PARAMS naming the range).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub limit: Option<usize>,
+    /// A thread id: only threads with a greater id come back, so the cursor
+    /// the previous page's `next` named resumes exactly behind it. Absent =
+    /// the PR's first thread.
+    #[serde(default)]
+    #[ts(type = "number", optional = nullable)]
+    pub after: Option<u64>,
+}
+
+/// prs.threads.get params: the ticket and the thread.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(
+    export,
+    export_to = "../packages/webui/src/bindings/pr_thread_get_params.ts"
+)]
+pub struct PrThreadGetParams {
+    /// Pull-request number.
+    #[ts(type = "number")]
+    pub number: u64,
+    /// Thread id on that PR.
+    #[ts(type = "number")]
+    pub thread: u64,
 }
 
 /// prs.threads.create params: the ticket, the opening post and an optional
@@ -2415,6 +2498,17 @@ pub struct MilestoneCreateParams {
     #[serde(default)]
     #[ts(type = "number", optional = nullable)]
     pub due_us: Option<i64>,
+}
+
+// Deserializer for a field the server IGNORES: whatever a client sends
+// (a string, a number, null, an object) is accepted and never read. The
+// field stays on the wire only so an older client does not break.
+fn accept_anything<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = Option::<serde::de::IgnoredAny>::deserialize(deserializer)?;
+    Ok(None)
 }
 
 /// `deserialize_with` for a field whose absent member means "keep" and
@@ -5003,22 +5097,145 @@ async fn review_summary_rpc(
     )
 }
 
-/// `prs.threads.list`: every thread of the PR, ordered by id, plus the
-/// current head tree hash of the diff pair. Works for closed and merged PRs
-/// like `prs.comments.list`; the client derives `outdated` by comparing a
-/// thread's `anchor.head_tree` with the returned `head_tree`.
-async fn threads_list(state: &AppState, params: PrNumberParams) -> Result<Value, JsonRpcError> {
+/// `prs.threads.list`: one page of the PR's threads, ordered by id, plus the
+/// current head tree hash of the diff pair and the cursor the next page
+/// starts at. `limit` defaults to [DEFAULT_THREADS_LIMIT] and must be
+/// 1..=[MAX_THREADS_LIMIT] (0 or above it is INVALID_PARAMS naming the
+/// range, the `activity.events` rule); `after` is a thread id opening the
+/// page on the first id past it. Both the Discussion and the Changes tab
+/// poll this list, so the answer is bounded twice over: the page holds at
+/// most `limit` threads and each is a [PrThreadSummary] -- its posts cut to
+/// the newest [review_store::THREAD_RECENT_POSTS] -- and the store reads at
+/// most `limit + 1` rows for it, never the whole PR. Works for closed and
+/// merged PRs like `prs.comments.list`; the client derives `outdated` by
+/// comparing a thread's `anchor.head_tree` with the returned `head_tree`.
+async fn threads_list(
+    state: &AppState,
+    params: PrThreadsListParams,
+) -> Result<Value, JsonRpcError> {
+    let limit = params.limit.unwrap_or(DEFAULT_THREADS_LIMIT);
+    if limit == 0 || limit > MAX_THREADS_LIMIT {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "limit must be 1..={MAX_THREADS_LIMIT}"
+        )));
+    }
     let record = review_target(state, params.number).await?;
     let head_tree = pr_diff_head_tree(state, &record).await?;
-    let threads = state
+    let (threads, next) = state
         .review_store
-        .list_threads(params.number)
+        .list_threads_page(params.number, params.after, limit)
         .await
         .map_err(|error| internal_error("prs.threads.list read", error))?;
     wire_result(
-        &PrThreadsListResult { head_tree, threads },
+        &PrThreadsListResult {
+            head_tree,
+            threads: threads.iter().map(PrThreadSummary::from).collect(),
+            next,
+        },
         "prs.threads.list",
     )
+}
+
+/// `prs.threads.get`: ONE thread of the PR with every post it holds -- the
+/// whole row the list windows to its newest posts. Works for closed and
+/// merged PRs like the list; an unknown thread id is the typed 404 the
+/// reply / resolve methods answer (nothing to read, nothing written).
+async fn thread_get(state: &AppState, params: PrThreadGetParams) -> Result<Value, JsonRpcError> {
+    review_target(state, params.number).await?;
+    let thread = state
+        .review_store
+        .get_thread(params.number, params.thread)
+        .await
+        .map_err(|error| internal_error("prs.threads.get read", error))?;
+    let Some(thread) = thread else {
+        return Err(not_found_error(format!(
+            "thread #{} of pull request #{} not found",
+            params.thread, params.number
+        )));
+    };
+    wire_result(&thread, "prs.threads.get")
+}
+
+/// Line `n` (1-based) of a blob's bytes, cut the way the diff lane cuts
+/// them: a line ends at `\r\n`, at a lone `\r`, or at `\n` (the rule
+/// `similar`'s `tokenize_lines` applies, so the number the gutter shows is
+/// the line read here); a final terminator closes the last line rather
+/// than opening an empty one after it, and an empty blob has no line. The
+/// terminator is dropped. `None` past the last line, or when THAT line is
+/// not valid UTF-8; UTF-8 is judged per line, so an invalid line hides
+/// itself and not its neighbours.
+fn blob_line(bytes: &[u8], line: u32) -> Option<&str> {
+    let index = usize::try_from(line).ok()?.checked_sub(1)?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut remaining = index;
+    let mut start = 0;
+    let mut position = 0;
+    while position < bytes.len() {
+        // The terminator at `position`, and its width: `\r\n` is ONE
+        // terminator, so its `\n` is never scanned again as a line end.
+        let (width, terminated) = match bytes[position] {
+            b'\r' if bytes.get(position + 1) == Some(&b'\n') => (2, true),
+            b'\r' | b'\n' => (1, true),
+            _ => (1, false),
+        };
+        if terminated {
+            if remaining == 0 {
+                return std::str::from_utf8(&bytes[start..position])
+                    .ok()
+                    .map(line_text);
+            }
+            remaining -= 1;
+            start = position + width;
+        }
+        position += width;
+    }
+    // The text after the last terminator (none, when the blob ends with one).
+    if remaining == 0 && start < bytes.len() {
+        return std::str::from_utf8(&bytes[start..]).ok().map(line_text);
+    }
+    None
+}
+
+/// The text a new thread anchor's line holds, read from the anchor's OWN
+/// side of the pair `diff.pr` answers: `new_line` names line `n` of the HEAD
+/// side's blob at `path`; without one, `old_line` names line `n` of the BASE
+/// side's blob (the line a deletion had). Lines are 1-based and cut the way
+/// the diff lane cuts them (`\r\n`, a lone `\r` or `\n` ends a line; see
+/// [blob_line]); the text is then trimmed, and capped by the store's one rule
+/// when the anchor is written. Empty,
+/// never an error, when the side is absent, oversize or a gitlink, when the
+/// line is not valid UTF-8, or when `n` is past the last line: a line that
+/// cannot be read still anchors a thread (the anchor is its path and lines;
+/// the text is display-only). Reads AT MOST one blob.
+async fn anchor_line_text(
+    state: &AppState,
+    diff: &PrDiff,
+    path: &str,
+    old_line: Option<u32>,
+    new_line: Option<u32>,
+) -> String {
+    // The head line when the anchor names one, else the base line; an
+    // anchor with neither stores no text (the store refuses it anyway).
+    let Some((id, label, line)) = new_line
+        .map(|line| (&diff.head, "head snapshot", line))
+        .or_else(|| old_line.map(|line| (&diff.base, "base snapshot", line)))
+    else {
+        return String::new();
+    };
+    let (snapshot_store, object_store) = match (state.snapshot_store(), state.object_store()) {
+        (Ok(snapshot_store), Ok(object_store)) => (snapshot_store, object_store),
+        _ => return String::new(),
+    };
+    let Ok(SideBlob::Loaded(bytes)) =
+        side_blob(&snapshot_store, &object_store, id, label, path).await
+    else {
+        return String::new();
+    };
+    // Trimmed here (the line as a reader would quote it); the byte cap is
+    // the store's, applied once when the anchor is written.
+    blob_line(&bytes, line).map_or_else(String::new, |line| line.trim().to_string())
 }
 
 /// `prs.threads.create`: open a thread as the connection identity. The
@@ -5028,9 +5245,10 @@ async fn threads_list(state: &AppState, params: PrNumberParams) -> Result<Value,
 /// must equal the PR's current head tree (a stale view is
 /// refused with INVALID_PARAMS and nothing is written) and its `path` must be
 /// one of the diff pair's changed paths. The store checks the anchor's line
-/// invariant, the post body rule and the caps. `line_text` is accepted
-/// optionally from the caller and is display-only (the store trims and caps
-/// it; the server never derives or verifies it against the diff). The stored
+/// invariant, the post body rule and the caps. The anchor's `line_text` is
+/// never taken from the request: the server DERIVES it from the anchor's own
+/// side of the pair ([anchor_line_text]), the store trims and caps it, and a
+/// line that cannot be read stores empty -- never a refusal. The stored
 /// anchor carries the validated `head_tree`; `thread.created` rides the same
 /// write transaction as the thread row.
 async fn thread_create(
@@ -5063,12 +5281,16 @@ async fn thread_create(
                     echo_path(path)
                 )));
             }
+            // Derived from the pair, never trusted from the wire: an older
+            // client's own `line_text` is ignored.
+            let line_text =
+                anchor_line_text(state, &diff, path, input.old_line, input.new_line).await;
             Some(ThreadAnchor {
                 path: input.path,
                 old_line: input.old_line,
                 new_line: input.new_line,
                 head_tree: diff.head_tree,
-                line_text: input.line_text.unwrap_or_default(),
+                line_text,
             })
         }
         None => None,
@@ -7555,10 +7777,21 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["error"]["code"], error_codes::INTERNAL_ERROR, "{body}");
         // The message is the serializer's git failure (carried verbatim, not
-        // the constant internal shape); the os suffix can vary between runs,
-        // so the prefix is what a test can pin.
+        // the constant internal shape). The child's own stderr follows the
+        // prefix, and a stdin write that meets a closed pipe (a child that
+        // refused the repository before the blob was fed) is the child's
+        // refusal seen from this side -- feed_stdin swallows the pipe error
+        // and reports the child's exit, so the prefix is stable whether or
+        // not that ordering happens (the L14667 race).
         assert!(
             expected_message.starts_with("hash-object blob failed"),
+            "{expected_message}"
+        );
+        // The child's own verdict follows the prefix: git's `fatal:` line,
+        // read from the child's piped stderr (an inherited stderr would
+        // leave the message ending in the bare prefix).
+        assert!(
+            expected_message.contains("not a git repository"),
             "{expected_message}"
         );
         assert!(
@@ -9151,6 +9384,7 @@ mod tests {
             "prs.reviews.list",
             "prs.review.summary",
             "prs.threads.list",
+            "prs.threads.get",
             "prs.mergeStatus",
             "labels.list",
             "prs.labels.list",
@@ -9319,6 +9553,7 @@ mod tests {
             "prs.review.submit",
             "prs.review.summary",
             "prs.threads.list",
+            "prs.threads.get",
             "prs.threads.create",
             "prs.threads.reply",
             "prs.threads.resolve",
@@ -9606,6 +9841,7 @@ mod tests {
             ),
             ("prs.review.summary", json!({ "number": 999 })),
             ("prs.threads.list", json!({ "number": 999 })),
+            ("prs.threads.get", json!({ "number": 999, "thread": 1 })),
             ("prs.threads.create", json!({ "number": 999, "body": "x" })),
             (
                 "prs.threads.reply",
@@ -10293,18 +10529,22 @@ mod tests {
     // --- review threads: inline discussions (slice 7k) ---
 
     /// One open PR whose diff changes three paths: `a.txt` (modified),
-    /// `added.txt` (added) and `gone.txt` (deleted).
+    /// `added.txt` (added) and `gone.txt` (deleted). The blobs are real, so
+    /// an anchored thread's `line_text` reads from them.
     async fn seed_changed_pr(state: &AppState) -> u64 {
         let base_tree = put_tree(
             state,
-            vec![blob_entry("a.txt", "old-a"), blob_entry("gone.txt", "gone")],
+            vec![
+                blob_entry("a.txt", &put_blob(state, b"old-a".to_vec()).await),
+                blob_entry("gone.txt", &put_blob(state, b"gone".to_vec()).await),
+            ],
         )
         .await;
         let head_tree = put_tree(
             state,
             vec![
-                blob_entry("a.txt", "new-a"),
-                blob_entry("added.txt", "added-c"),
+                blob_entry("a.txt", &put_blob(state, b"new-a".to_vec()).await),
+                blob_entry("added.txt", &put_blob(state, b"added-c".to_vec()).await),
             ],
         )
         .await;
@@ -10390,6 +10630,293 @@ mod tests {
         assert_eq!(body["result"]["anchor"], JsonValue::Null);
     }
 
+    /// One `prs.threads.create` fixture for the derived line text. Base:
+    /// `mod.txt` (one/two/three), `far.txt` (12 lines, first / last), and
+    /// the deleted `del.txt`, `crlf.txt` (a CRLF line with padding),
+    /// `big.txt` (past the blob cap) and `bin.dat` (invalid UTF-8). Head:
+    /// `mod.txt` with its middle line changed, `far.txt` with its first and
+    /// last lines changed, and the added `new.txt`, `huge.txt` (past the
+    /// cap), `wide.txt` (a 3000-byte line of `é`) and `mixed.txt` (a line
+    /// that is not UTF-8 beside one that is). Returns the open PR's number.
+    async fn line_text_fixture(state: &AppState) -> u64 {
+        let far = (1..=12).map(|n| format!("line{n}\n")).collect::<String>();
+        let mod_old = put_blob(state, b"one\ntwo\nthree\n".to_vec()).await;
+        let mod_new = put_blob(state, b"one\nTWO\nthree\n".to_vec()).await;
+        let far_old = put_blob(
+            state,
+            far.replace("line1\n", "first\n")
+                .replace("line12\n", "last\n")
+                .into_bytes(),
+        )
+        .await;
+        let far_new = put_blob(
+            state,
+            far.replace("line1\n", "FIRST\n")
+                .replace("line12\n", "LAST\n")
+                .into_bytes(),
+        )
+        .await;
+        let del = put_blob(state, b"gone\n".to_vec()).await;
+        let crlf = put_blob(state, b"  padded line  \r\nnext\r\n".to_vec()).await;
+        let oversize = put_blob(state, vec![b'x'; MAX_RPC_BLOB_BYTES + 1]).await;
+        let bin = put_blob(state, vec![0x89, 0x00, 0x50]).await;
+        let added = put_blob(state, b"fresh\nfile\n".to_vec()).await;
+        let wide = put_blob(state, format!("{}\n", "é".repeat(1500)).into_bytes()).await;
+        let mixed = put_blob(state, b"ok\xff\nfine\n".to_vec()).await;
+        let base_tree = put_tree(
+            state,
+            vec![
+                blob_entry("mod.txt", &mod_old),
+                blob_entry("far.txt", &far_old),
+                blob_entry("del.txt", &del),
+                blob_entry("crlf.txt", &crlf),
+                blob_entry("big.txt", &oversize),
+                blob_entry("bin.dat", &bin),
+            ],
+        )
+        .await;
+        let head_tree = put_tree(
+            state,
+            vec![
+                blob_entry("mod.txt", &mod_new),
+                blob_entry("far.txt", &far_new),
+                blob_entry("new.txt", &added),
+                blob_entry("huge.txt", &oversize),
+                blob_entry("wide.txt", &wide),
+                blob_entry("mixed.txt", &mixed),
+            ],
+        )
+        .await;
+        let base_snap = put_snapshot(state, &base_tree, "master", 1000).await;
+        let head_snap = put_snapshot(state, &head_tree, "feat-x", 2000).await;
+        put_workspace(state, "master", &base_snap).await;
+        put_workspace(state, "feat-x", &head_snap).await;
+        put_pr(state, &base_snap.0, "feat-x", "open", None).await
+    }
+
+    /// Open an anchored thread on `number` as the operator and answer the
+    /// `line_text` the create stored.
+    async fn create_anchor_line(
+        app: &Router,
+        operator: &str,
+        number: u64,
+        anchor: JsonValue,
+    ) -> String {
+        let created = write(
+            app,
+            operator,
+            "prs.threads.create",
+            json!({ "number": number, "body": "look", "anchor": anchor }),
+        )
+        .await;
+        created["anchor"]["line_text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// [blob_line] is 1-based, splits on `\n`, strips a trailing `\r`,
+    /// answers `None` past the last line and judges UTF-8 per LINE (an
+    /// invalid line hides itself, not its neighbours).
+    #[test]
+    fn blob_line_reads_one_line_and_judges_utf8_per_line() {
+        assert_eq!(blob_line(b"one\ntwo\nthree\n", 2), Some("two"));
+        assert_eq!(blob_line(b"one\ntwo\nthree\n", 3), Some("three"));
+        assert_eq!(blob_line(b"one\ntwo\nthree\n", 1), Some("one"));
+        assert_eq!(blob_line(b"one\r\ntwo\r\n", 1), Some("one"));
+        assert_eq!(blob_line(b"no terminator", 1), Some("no terminator"));
+        assert_eq!(
+            blob_line(b"\n", 1),
+            Some(""),
+            "a lone newline is one empty line"
+        );
+        assert_eq!(blob_line(b"one\ntwo\n", 3), None, "past the last line");
+        assert_eq!(blob_line(b"", 1), None, "an empty blob has no line");
+        assert_eq!(blob_line(b"one\ntwo\n", 0), None, "lines start at 1");
+        assert_eq!(blob_line(b"ok\xff\nfine\n", 1), None, "not UTF-8 there");
+        assert_eq!(blob_line(b"ok\xff\nfine\n", 2), Some("fine"));
+        // A lone CR ends a line exactly as the diff lane counts them (the
+        // gutter numbered `b` as line 2 here; a split on \n alone would
+        // have read `c`).
+        assert_eq!(blob_line(b"a\rb\nc\n", 1), Some("a"));
+        assert_eq!(blob_line(b"a\rb\nc\n", 2), Some("b"));
+        assert_eq!(blob_line(b"a\rb\nc\n", 3), Some("c"));
+        assert_eq!(blob_line(b"a\rb\nc\n", 4), None);
+        assert_eq!(
+            blob_line(b"a\r\nb\r\n", 2),
+            Some("b"),
+            "CRLF is one terminator"
+        );
+    }
+
+    /// `prs.threads.create` DERIVES the anchor's `line_text` from the pair
+    /// -- `new_line` reads the head side (both lines named included),
+    /// `old_line` alone the base side -- trims and caps it with the store's
+    /// rule, stores empty (never a refusal) for a line it cannot read, and
+    /// ignores the request's own text; the list and the one-thread read
+    /// carry what was stored.
+    #[tokio::test]
+    async fn threads_create_derives_the_anchor_line_text_from_the_pair() {
+        let (_tmp, app, _reader, operator, state) = fixture_with_operator().await;
+        let number = line_text_fixture(&state).await;
+        let head_tree = diff_head_tree(&app, number).await;
+        let anchor = |path: &str, old_line: Option<u32>, new_line: Option<u32>| json!({ "path": path, "old_line": old_line, "new_line": new_line, "head_tree": head_tree });
+
+        // `new_line` reads the HEAD side: an addition's own line, a modified
+        // file's changed line, and the head line when BOTH lines are named.
+        assert_eq!(
+            create_anchor_line(&app, &operator, number, anchor("new.txt", None, Some(2))).await,
+            "file"
+        );
+        assert_eq!(
+            create_anchor_line(&app, &operator, number, anchor("mod.txt", None, Some(2))).await,
+            "TWO",
+        );
+        assert_eq!(
+            create_anchor_line(&app, &operator, number, anchor("far.txt", Some(1), Some(1))).await,
+            "FIRST",
+        );
+
+        // `old_line` alone reads the BASE side: the line a deletion had.
+        assert_eq!(
+            create_anchor_line(&app, &operator, number, anchor("del.txt", Some(1), None)).await,
+            "gone",
+        );
+        assert_eq!(
+            create_anchor_line(&app, &operator, number, anchor("far.txt", Some(12), None)).await,
+            "last",
+        );
+
+        // The store's rule applies to the derived text too: a CRLF
+        // terminator is stripped and the padding trimmed.
+        assert_eq!(
+            create_anchor_line(&app, &operator, number, anchor("crlf.txt", Some(1), None)).await,
+            "padded line",
+        );
+
+        // Empty, and never a refusal: a line past the end, an oversize side
+        // (base or head), a line that is not valid UTF-8.
+        for (path, old_line, new_line) in [
+            ("mod.txt", None, Some(99)),
+            ("big.txt", Some(1), None),
+            ("huge.txt", None, Some(1)),
+            ("bin.dat", Some(1), None),
+            ("mixed.txt", None, Some(1)),
+        ] {
+            let text =
+                create_anchor_line(&app, &operator, number, anchor(path, old_line, new_line)).await;
+            assert_eq!(text, "", "{path} {old_line:?}/{new_line:?}");
+        }
+        // A line that IS valid UTF-8 reads even when another line of the
+        // same blob is not.
+        assert_eq!(
+            create_anchor_line(&app, &operator, number, anchor("mixed.txt", None, Some(2))).await,
+            "fine",
+        );
+
+        // The request's own line_text is ignored: an older client's text
+        // never reaches the row.
+        let mut lies = anchor("mod.txt", None, Some(1));
+        lies["line_text"] = json!("lies");
+        assert_eq!(
+            create_anchor_line(&app, &operator, number, lies).await,
+            "one"
+        );
+        // Accepted whatever it holds: a non-string value is not a refusal.
+        let mut number_value = anchor("mod.txt", None, Some(1));
+        number_value["line_text"] = json!(42);
+        assert_eq!(
+            create_anchor_line(&app, &operator, number, number_value).await,
+            "one"
+        );
+
+        // The store's cap: a 3000-byte line stores exactly 1024 bytes cut on
+        // a char boundary (é is two bytes: 512 whole ones, never half of one).
+        let wide =
+            create_anchor_line(&app, &operator, number, anchor("wide.txt", None, Some(1))).await;
+        assert_eq!(wide.len(), crate::server::review_store::MAX_LINE_TEXT_BYTES);
+        assert_eq!(wide.chars().count(), 512);
+        assert!(wide.chars().all(|c| c == 'é'), "{wide}");
+
+        // The list and the one-thread read carry the stored text, in id order.
+        let listed = body_get(&app, "prs.threads.list", json!({ "number": number })).await;
+        let texts: Vec<String> = listed["result"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|thread| thread["anchor"]["line_text"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "file".to_string(),
+                "TWO".to_string(),
+                "FIRST".to_string(),
+                "gone".to_string(),
+                "last".to_string(),
+                "padded line".to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "fine".to_string(),
+                "one".to_string(),
+                // ...and the number-valued one, accepted the same way.
+                "one".to_string(),
+                "é".repeat(512),
+            ],
+            "{listed}"
+        );
+        let got = body_get(
+            &app,
+            "prs.threads.get",
+            json!({ "number": number, "thread": 3 }),
+        )
+        .await;
+        assert_eq!(got["result"]["anchor"]["line_text"], "FIRST", "{got}");
+        let got = body_get(
+            &app,
+            "prs.threads.get",
+            json!({ "number": number, "thread": 7 }),
+        )
+        .await;
+        assert_eq!(
+            got["result"]["anchor"]["path"], "mod.txt",
+            "the empty one is the past-the-end anchor: {got}"
+        );
+        assert_eq!(got["result"]["anchor"]["line_text"], "", "{got}");
+    }
+    /// A line the server cannot read stores an EMPTY text and the create
+    /// still succeeds: here the pair's tree entries name blobs that are not
+    /// on file (the store answers the typed 404 `diff.file` would), and the
+    /// request's own text never steps in for the unreadable one.
+    #[tokio::test]
+    async fn an_anchor_on_an_unreadable_line_stores_no_text_and_still_opens() {
+        let (_tmp, app, _reader, operator, state) = fixture_with_operator().await;
+        let base_tree = put_tree(&state, vec![blob_entry("a.txt", "dangling-base")]).await;
+        let head_tree = put_tree(&state, vec![blob_entry("a.txt", "dangling-head")]).await;
+        let base_snap = put_snapshot(&state, &base_tree, "master", 1000).await;
+        let head_snap = put_snapshot(&state, &head_tree, "feat-x", 2000).await;
+        put_workspace(&state, "master", &base_snap).await;
+        put_workspace(&state, "feat-x", &head_snap).await;
+        let number = put_pr(&state, &base_snap.0, "feat-x", "open", None).await;
+        let head_tree = diff_head_tree(&app, number).await;
+
+        let created = write(
+            &app,
+            &operator,
+            "prs.threads.create",
+            json!({
+                "number": number,
+                "body": "look",
+                "anchor": { "path": "a.txt", "new_line": 1, "head_tree": head_tree, "line_text": "lies" },
+            }),
+        )
+        .await;
+        assert_eq!(created["anchor"]["path"], "a.txt", "{created}");
+        assert_eq!(created["anchor"]["line_text"], "", "{created}");
+    }
     /// The thread lane round trip: a reader lists, an operator opens an
     /// anchored thread and the admin a PR-level one, replies, resolves and
     /// unresolves; every write appends its event on the request subject (an
@@ -10405,6 +10932,8 @@ mod tests {
         assert_eq!(listed["result"]["head_tree"], head_tree, "{listed}");
         assert_eq!(listed["result"]["threads"], json!([]), "{listed}");
 
+        // The anchor's `line_text` is DERIVED (the head side's line 1), never
+        // the one the request sends.
         let created = write(
             &app,
             &operator,
@@ -10427,7 +10956,7 @@ mod tests {
         assert_eq!(created["anchor"]["old_line"], 1, "{created}");
         assert_eq!(created["anchor"]["new_line"], 1, "{created}");
         assert_eq!(created["anchor"]["head_tree"], head_tree, "{created}");
-        assert_eq!(created["anchor"]["line_text"], "let x = 1;", "{created}");
+        assert_eq!(created["anchor"]["line_text"], "new-a", "{created}");
         assert_eq!(created["posts"][0]["seq"], 1, "{created}");
         assert_eq!(created["posts"][0]["author"], "op", "{created}");
         assert_eq!(created["posts"][0]["body"], "first look", "{created}");
@@ -10677,8 +11206,8 @@ mod tests {
             "a refused write appends nothing"
         );
 
-        // A deleted path in the pair is anchorable (old side only); the
-        // optional line_text is trimmed and empty when omitted.
+        // A deleted path in the pair is anchorable (old side only), and its
+        // text is the BASE side's line (what the deletion had), not sent.
         let gone = write(
             &app,
             &operator,
@@ -10698,7 +11227,7 @@ mod tests {
         assert_eq!(gone["anchor"]["path"], "gone.txt", "{gone}");
         assert_eq!(gone["anchor"]["old_line"], 1, "{gone}");
         assert_eq!(gone["anchor"]["new_line"], JsonValue::Null, "{gone}");
-        assert_eq!(gone["anchor"]["line_text"], "", "{gone}");
+        assert_eq!(gone["anchor"]["line_text"], "gone", "{gone}");
 
         // The head moves: the list answers the new head tree, the old
         // anchor's tree differs (outdated), and a create against the old tree
@@ -10998,6 +11527,251 @@ mod tests {
         assert_eq!(threads[0]["posts"][0]["body"], "admin root", "{listed}");
     }
 
+    /// The list is PAGED and WINDOWED: `limit` out of range is INVALID_PARAMS
+    /// naming the range; three threads at `limit: 2` answer two with `next`
+    /// on the second's id, and `after` that id answers the third with
+    /// `next: null`, every page carrying the head tree. A thread's posts come
+    /// cut to the newest 20 with `posts_truncated` saying so (a thread at
+    /// exactly 20 is not), the write answers stay the whole thread, and
+    /// `prs.threads.get` answers every post -- a read for a reader and for a
+    /// closed request, the typed 404 for an unknown id.
+    #[tokio::test]
+    async fn threads_list_pages_and_windows_and_get_answers_the_whole_thread() {
+        let (_tmp, app, reader, operator, state) = fixture_with_operator().await;
+        let number = seed_changed_pr(&state).await;
+        let head_tree = diff_head_tree(&app, number).await;
+        let ids = |page: &JsonValue| -> Vec<u64> {
+            page["result"]["threads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|thread| thread["id"].as_u64().unwrap())
+                .collect()
+        };
+
+        // The limit is validated before anything is read: 0 and the ceiling
+        // plus one are refused naming the range; the ceiling itself is a page.
+        for limit in [0, 201] {
+            let (status, body) = post(
+                &app,
+                RPC_PATH,
+                call(
+                    "prs.threads.list",
+                    json!({ "number": number, "limit": limit }),
+                ),
+                Some(TOKEN),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("limit must be 1..=200"),
+                "{body}"
+            );
+        }
+        let page = body_get(
+            &app,
+            "prs.threads.list",
+            json!({ "number": number, "limit": 200 }),
+        )
+        .await;
+        assert_eq!(
+            page["result"],
+            json!({ "head_tree": head_tree, "threads": [], "next": null }),
+            "an empty PR is one empty page with no cursor: {page}"
+        );
+
+        // Three threads; the first grows to 25 posts through reply, whose
+        // own answer stays the WHOLE thread (the window is the list's only).
+        for id in 1..=3u64 {
+            let created = write(
+                &app,
+                &operator,
+                "prs.threads.create",
+                json!({ "number": number, "body": format!("thread {id}") }),
+            )
+            .await;
+            assert_eq!(created["id"], id, "{created}");
+        }
+        let mut whole = JsonValue::Null;
+        for seq in 2..=25u64 {
+            whole = write(
+                &app,
+                &operator,
+                "prs.threads.reply",
+                json!({ "number": number, "thread": 1, "body": format!("post {seq}") }),
+            )
+            .await;
+        }
+        assert_eq!(whole["posts"].as_array().unwrap().len(), 25, "{whole}");
+        assert!(
+            whole.get("posts_truncated").is_none(),
+            "a write answer is the stored thread, never a summary: {whole}"
+        );
+
+        // Page one at limit 2: threads 1 and 2, the cursor on the second.
+        let page = body_get(
+            &app,
+            "prs.threads.list",
+            json!({ "number": number, "limit": 2 }),
+        )
+        .await;
+        assert_eq!(ids(&page), [1, 2], "{page}");
+        assert_eq!(page["result"]["next"], 2, "{page}");
+        assert_eq!(page["result"]["head_tree"], head_tree, "{page}");
+        let listed = page["result"]["threads"].as_array().unwrap();
+        // The 25-post thread comes as the NEWEST 20, oldest first, flagged...
+        assert_eq!(listed[0]["posts_truncated"], true, "{page}");
+        let seqs: Vec<u64> = listed[0]["posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|post| post["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs, (6..=25).collect::<Vec<_>>(), "{page}");
+        // ...and a one-post thread whole, unflagged.
+        assert_eq!(listed[1]["posts"].as_array().unwrap().len(), 1, "{page}");
+        assert_eq!(listed[1]["posts_truncated"], false, "{page}");
+
+        // The page behind the cursor holds the rest and ends the walk.
+        let page = body_get(
+            &app,
+            "prs.threads.list",
+            json!({ "number": number, "limit": 2, "after": 2 }),
+        )
+        .await;
+        assert_eq!(ids(&page), [3], "{page}");
+        assert_eq!(page["result"]["next"], JsonValue::Null, "{page}");
+        assert_eq!(page["result"]["head_tree"], head_tree, "{page}");
+        // A cursor past the end is an empty page, and the default page
+        // (50) holds all three.
+        let page = body_get(
+            &app,
+            "prs.threads.list",
+            json!({ "number": number, "limit": 2, "after": 3 }),
+        )
+        .await;
+        assert_eq!(page["result"]["threads"], json!([]), "{page}");
+        assert_eq!(page["result"]["next"], JsonValue::Null, "{page}");
+        let page = body_get(&app, "prs.threads.list", json!({ "number": number })).await;
+        assert_eq!(ids(&page), [1, 2, 3], "{page}");
+        assert_eq!(page["result"]["next"], JsonValue::Null, "{page}");
+        // A page whose limit equals the remaining rows is the LAST page:
+        // the probe row does not exist, so no cursor comes back.
+        let page = body_get(
+            &app,
+            "prs.threads.list",
+            json!({ "number": number, "limit": 3 }),
+        )
+        .await;
+        assert_eq!(ids(&page), [1, 2, 3], "{page}");
+        assert_eq!(page["result"]["next"], JsonValue::Null, "{page}");
+
+        // Exactly the window is not truncated: the third thread at 20 posts.
+        for seq in 2..=20u64 {
+            write(
+                &app,
+                &operator,
+                "prs.threads.reply",
+                json!({ "number": number, "thread": 3, "body": format!("post {seq}") }),
+            )
+            .await;
+        }
+        let page = body_get(&app, "prs.threads.list", json!({ "number": number })).await;
+        let listed = page["result"]["threads"].as_array().unwrap();
+        assert_eq!(listed[2]["posts"].as_array().unwrap().len(), 20, "{page}");
+        assert_eq!(listed[2]["posts_truncated"], false, "{page}");
+        assert_eq!(listed[0]["posts_truncated"], true, "{page}");
+
+        // The one-thread read answers every post: the stored thread, whole.
+        let got = body_get(
+            &app,
+            "prs.threads.get",
+            json!({ "number": number, "thread": 1 }),
+        )
+        .await;
+        assert_eq!(
+            got["result"], whole,
+            "every post, the write answer's thread: {got}"
+        );
+        assert_eq!(
+            got["result"]["posts"].as_array().unwrap().len(),
+            25,
+            "{got}"
+        );
+        // A reader reaches it (a read capability).
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call("prs.threads.get", json!({ "number": number, "thread": 1 })),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("error").is_none(), "{body}");
+        assert_eq!(body["result"]["id"], 1, "{body}");
+        // An unknown id is the typed 404 with the reply / resolve message.
+        let (status, body) = post(
+            &app,
+            RPC_PATH,
+            call(
+                "prs.threads.get",
+                json!({ "number": number, "thread": 999 }),
+            ),
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["error"]["code"], error_codes::INVALID_PARAMS, "{body}");
+        assert_eq!(body["error"]["data"]["http_status"], 404, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("thread #999 of pull request #{number} not found")),
+            "the typed 404's own message: {body}"
+        );
+
+        // A closed request reads like an open one: its list pages and its
+        // thread reads whole (the thread is seeded through the store, as
+        // the writes refuse a closed request).
+        let open_record = state.pr_store.get(number).await.unwrap().unwrap();
+        let closed = state
+            .pr_store
+            .create(PrRecord {
+                number: 0,
+                state: "closed".to_string(),
+                ..open_record
+            })
+            .await
+            .unwrap();
+        state
+            .review_store
+            .create_thread(closed.number, "op", None, "landed", 1, None)
+            .await
+            .unwrap();
+        let listed = body_get(&app, "prs.threads.list", json!({ "number": closed.number })).await;
+        assert_eq!(ids(&listed), [1], "{listed}");
+        assert_eq!(
+            listed["result"]["threads"][0]["posts_truncated"], false,
+            "{listed}"
+        );
+        let got = body_get(
+            &app,
+            "prs.threads.get",
+            json!({ "number": closed.number, "thread": 1 }),
+        )
+        .await;
+        assert_eq!(got["result"]["posts"][0]["body"], "landed", "{got}");
+        assert!(
+            got["result"].get("posts_truncated").is_none(),
+            "a single-thread answer is the stored thread: {got}"
+        );
+    }
+
     // --- merge status: the merge gate previewed (slice 5b) ---
 
     async fn read_merge_status(app: &Router, token: &str, number: u64) -> JsonValue {
@@ -11063,6 +11837,28 @@ mod tests {
             .await
             .unwrap()
             .tree_hash
+    }
+
+    /// A bootstrap PR -- the base workspace head is the `noa_empty` sentinel
+    /// a brand-new manual repo carries -- previews MERGEABLE: the gate reads
+    /// the default policy off the empty trunk instead of answering the typed
+    /// 404 the missing snapshot behind the sentinel used to produce.
+    #[tokio::test]
+    async fn a_bootstrap_pr_previews_mergeable_on_the_empty_sentinel_trunk() {
+        let (_tmp, app, _reader, operator, state) = fixture_with_operator().await;
+        put_workspace(&state, "master", &SnapshotId("noa_empty".to_string())).await;
+        let head_tree = put_tree(&state, vec![blob_entry("scene.json", "aaa")]).await;
+        let head_snap = put_snapshot(&state, &head_tree, "import", 2).await;
+        put_workspace(&state, "import", &head_snap).await;
+        let number = put_pr(&state, "noa_empty", "import", "open", None).await;
+
+        let result = read_merge_status(&app, &operator, number).await;
+        assert_eq!(result["mergeable"], true, "{result}");
+        assert_eq!(
+            check_entry(&result, "snapshots")["detail"],
+            "empty baseline: the pinned base is the noa_empty sentinel",
+            "{result}"
+        );
     }
 
     /// One open PR over a BASE tree carrying `base_policy` and a HEAD tree

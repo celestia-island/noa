@@ -455,6 +455,61 @@ describe("inline thread gutter", () => {
     }
   });
 
+  it("badges from a two-page list, walking the cursor beside the diff", async () => {
+    const shelf: Shelf = { headTree: HEAD_TREE, threads: [thread(1, anchored({ new_line: 5 }))] };
+    const base = responder(shelf);
+    const second = thread(2, anchored({ new_line: 5 }), "ada");
+    const { wrapper } = await mountChanges(shelf, {
+      respond: (call) => {
+        if (call.method !== "prs.threads.list") return base(call);
+        // Page one names its cursor; the page behind it ends the walk.
+        return (call.params as { after?: number }).after === undefined
+          ? { head_tree: HEAD_TREE, threads: shelf.threads, next: 1 }
+          : { head_tree: HEAD_TREE, threads: [second], next: null };
+      },
+    });
+    try {
+      // Both pages were read with the diff, the cursor naming the first page's
+      // last id, and every thread badged the line as one list would.
+      expect(hub.calls("prs.threads.list").map((call) => call.params)).toEqual([{ number: NUMBER }, { number: NUMBER, after: 1 }]);
+      expect(hub.calls("diff.pr")).toHaveLength(1);
+      const badge = rowOf(wrapper, "add").find(".hk-diff-viewer__anno");
+      expect(badge.text()).toBe("2");
+      expect(badge.attributes("data-tone")).toBe("attention");
+      expect(fileCell(wrapper, "src/a.ts").find(".hk-badge").text()).toBe("2 threads");
+      // The gutter needs no whole thread: summaries are all it reads.
+      expect(hub.calls("prs.threads.get")).toHaveLength(0);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("a refused second page leaves the diff standing without badges, like a refused list", async () => {
+    const shelf: Shelf = { headTree: HEAD_TREE, threads: [thread(1, anchored({ new_line: 5 }))] };
+    const base = responder(shelf);
+    const { wrapper } = await mountChanges(shelf, {
+      respond: (call) => {
+        if (call.method === "prs.threads.list") {
+          if ((call.params as { after?: number }).after !== undefined) {
+            throw statusRefusal(400, "thread list unreadable")("prs.threads.list");
+          }
+          return { head_tree: HEAD_TREE, threads: shelf.threads, next: 1 };
+        }
+        return base(call);
+      },
+    });
+    try {
+      // The first page's thread is not badged half-way: a refused page is a
+      // refused list, and the diff stands exactly as before.
+      expect(wrapper.find(".hk-diff-viewer").exists()).toBe(true);
+      expect(rows(wrapper)).toHaveLength(4);
+      expect(wrapper.find(".hk-diff-viewer__anno").exists()).toBe(false);
+      expect(wrapper.text()).not.toContain("thread list unreadable");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it("re-reads the thread list with the pair move and re-badges against the new head", async () => {
     const shelf: Shelf = { headTree: HEAD_TREE, threads: [thread(1, anchored({ new_line: 5 }))] };
     const { wrapper } = await mountChanges(shelf, { respond: responder(shelf) });
