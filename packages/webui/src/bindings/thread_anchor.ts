@@ -34,7 +34,9 @@ head_tree: string,
 /**
  * The commented line's text at anchor time, so an outdated thread can
  * still show what it pointed at. Optional on the wire and display-only:
- * the store trims and caps it; it is never derived or verified against
- * the diff. Empty when unknown.
+ * DERIVED by the server from the anchor's own side of the diff pair
+ * when the thread is created (the request's own copy is ignored), and
+ * trimmed and capped by the store. Empty when the line could not be
+ * read, and on a row written before it was derived. Never verified.
  */
 line_text: string, };

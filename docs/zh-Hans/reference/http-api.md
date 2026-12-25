@@ -310,7 +310,8 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
 - `PrThread = { id, anchor: ThreadAnchor | null, posts: PrPost[], resolved_by, resolved_us, created_us }`；
   `PrThreadSummary = PrThread 的全部字段 + posts_truncated: boolean`（只在列表答案里出现）；
   `ThreadAnchor = { path, old_line, new_line, head_tree, line_text }`，行号 1 起且至少一个非空（删除行只有
-  `old_line`、新增行只有 `new_line`、上下文行两者都有）；`PrPost = { seq, author, body, created_us }`，
+  `old_line`、新增行只有 `new_line`、上下文行两者都有）；`line_text` 是锚点所指那一行**创建时**的文本，由服务端推导
+  （见 `create`）；`PrPost = { seq, author, body, created_us }`，
   `seq` 每讨论串从 1 起、按回复顺序（删帖留下空档、不重编号）；`author` / `resolved_by` 恒为**连接身份**的名字。
 - `prs.threads.create { number, body, anchor?: { path, old_line, new_line, head_tree, line_text? } | null }`（write）：
   以连接身份开一条讨论串；PR 非 open → `-32602` "PR is not open"，什么都不写。`body` 与评论同规则
@@ -320,8 +321,11 @@ RPC 侧两者都多带字段。七个端点都直接读对象 / 快照 / 工作�
   `head_tree` 必须等于该 PR **当前** head 树哈希（即 `diff.pr.head_tree`）——不等 → `-32602`
   （`head has moved: …`，乐观并发：视图过期就重载，什么都不写）；`path` 必须是 `diff.pr` 文件集合里的一条变更路径
   （含 deleted 路径）——不在 → `-32602`；行号不变量（至少一行、1 起）由存储校验并映射为 `-32602`。
-  `line_text` 可选、**仅供显示**：写入时去首尾空白并按 1024 字节（字符边界）截断，服务端**不**从 diff 推导也不校验它
-  （缺省 = 空串，表示未知）。锚点的 `head_tree` 以校验后的当前值落库；每 PR 至多 500 条讨论串（超了 `-32602`，不写）。
+  **`line_text` 由服务端从 diff 对推导、请求里的同名字段被忽略**（老客户端照常可发）：锚点指哪一侧就读哪一侧的 blob——`new_line`
+  非空 → head 侧 `path` 的第 `n` 行，否则 `old_line` → base 侧（删除行在 base 里的那一行）；行按与 diff 相同的规则切分（`\r\n`、孤立 `\r` 或 `\n` 都结束一行，终止符去掉——gutter 标的行号就是这里读的行），
+  文本去首尾空白并按 1024 字节（字符边界）截断；该侧缺失 / 超过 1 MiB / 是 gitlink、该行不是合法 UTF-8 或 `n` 超过末行 → 存空串，
+  **绝不因此拒绝创建**（锚点仍然有效，文本仅供显示）。锚点的 `head_tree` 以校验后的当前值落库；每 PR 至多 500 条讨论串（超了
+  `-32602`，不写）。
   返回新存的 `PrThread`；`thread.created` 事件与讨论串行在**同一个写事务**里提交（`subject = merge_request:<repo>:<n>`，
   `actor` = 连接身份，`title` = 请求标题）。
 - `prs.threads.reply { number, thread, body }`（write）：以连接身份向已有讨论串追加回复；PR 非 open → `-32602`；

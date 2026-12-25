@@ -194,8 +194,10 @@ pub struct ThreadAnchor {
     pub head_tree: String,
     /// The commented line's text at anchor time, so an outdated thread can
     /// still show what it pointed at. Optional on the wire and display-only:
-    /// the store trims and caps it; it is never derived or verified against
-    /// the diff. Empty when unknown.
+    /// DERIVED by the server from the anchor's own side of the diff pair
+    /// when the thread is created (the request's own copy is ignored), and
+    /// trimmed and capped by the store. Empty when the line could not be
+    /// read, and on a row written before it was derived. Never verified.
     #[serde(default)]
     pub line_text: String,
 }
@@ -470,8 +472,11 @@ fn canonical_anchor(anchor: ThreadAnchor) -> std::result::Result<ThreadAnchor, R
 }
 
 /// The stored form of `line_text`: trimmed, at most [`MAX_LINE_TEXT_BYTES`]
-/// bytes, cut on a char boundary. Display-only.
-fn cap_line_text(raw: &str) -> String {
+/// bytes, cut on a char boundary. Display-only. The ONE rule for the text:
+/// applied once, when the row is written: the line the server derives for
+/// a new anchor (`prs.threads.create`) reaches the store raw and is trimmed
+/// and capped here, so there is exactly one pass.
+pub(crate) fn cap_line_text(raw: &str) -> String {
     let text = raw.trim();
     if text.len() <= MAX_LINE_TEXT_BYTES {
         return text.to_string();
