@@ -71,6 +71,13 @@ describe("loadAllThreads", () => {
     let calls = 0;
     const all = await loadAllThreads(7, async (page) => {
       calls += 1;
+      // MUT: M-CAP — with the hard stop removed this walk never ends: the
+      // fake answers synchronously, so the loop starves even the test
+      // runner's timeout. The fake therefore REFUSES past the cap: a removed
+      // stop turns this test red here instead of hanging the suite.
+      if (calls > MAX_THREAD_PAGES + 2) {
+        throw new Error("the walk ran past the hard cap");
+      }
       // A server that keeps naming a cursor, even one that never moves.
       return { head_tree: "tree-head", threads: [summary((page.after ?? 0) + 1)], next: page.after ?? 1 };
     });
