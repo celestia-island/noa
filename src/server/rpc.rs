@@ -7673,10 +7673,21 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["error"]["code"], error_codes::INTERNAL_ERROR, "{body}");
         // The message is the serializer's git failure (carried verbatim, not
-        // the constant internal shape); the os suffix can vary between runs,
-        // so the prefix is what a test can pin.
+        // the constant internal shape). The child's own stderr follows the
+        // prefix, and a stdin write that meets a closed pipe (a child that
+        // refused the repository before the blob was fed) is the child's
+        // refusal seen from this side -- feed_stdin swallows the pipe error
+        // and reports the child's exit, so the prefix is stable whether or
+        // not that ordering happens (the L14667 race).
         assert!(
             expected_message.starts_with("hash-object blob failed"),
+            "{expected_message}"
+        );
+        // The child's own verdict follows the prefix: git's `fatal:` line,
+        // read from the child's piped stderr (an inherited stderr would
+        // leave the message ending in the bare prefix).
+        assert!(
+            expected_message.contains("not a git repository"),
             "{expected_message}"
         );
         assert!(
