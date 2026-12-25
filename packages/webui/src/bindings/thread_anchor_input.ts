@@ -31,7 +31,8 @@ new_line?: number | null,
  */
 head_tree: string, 
 /**
- * Accepted but IGNORED: the server derives the commented line's text
- * from the diff pair itself; an older client may still send it.
+ * Accepted but IGNORED, whatever it holds: the server derives the
+ * commented line's text from the diff pair itself; an older client may
+ * still send it, with any value.
  */
 line_text?: string | null, };

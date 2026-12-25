@@ -583,8 +583,8 @@ use super::{
     pr_store::{self, PeopleCascade, PrFilters, PrRecord},
     repo_registry::{self, RegisterRepoBody, RepoDeleteError, RepoEntry},
     review_store::{
-        cap_line_text, refusal_message, tally, PrComment, PrReview, PrThreadSummary, ReviewGate,
-        ReviewVerdict, ThreadAnchor, DEFAULT_THREADS_LIMIT, MAX_THREADS_LIMIT,
+        refusal_message, tally, PrComment, PrReview, PrThreadSummary, ReviewGate, ReviewVerdict,
+        ThreadAnchor, DEFAULT_THREADS_LIMIT, MAX_THREADS_LIMIT,
     },
     run_registry::{self, ListRunsParams, RunRecord},
     snapshot_export::{self, ExportRefusal},
@@ -2154,9 +2154,10 @@ pub struct ThreadAnchorInput {
     pub new_line: Option<u32>,
     /// The head tree the console is viewing; must equal the current one.
     pub head_tree: String,
-    /// Accepted but IGNORED: the server derives the commented line's text
-    /// from the diff pair itself; an older client may still send it.
-    #[serde(default)]
+    /// Accepted but IGNORED, whatever it holds: the server derives the
+    /// commented line's text from the diff pair itself; an older client may
+    /// still send it, with any value.
+    #[serde(default, deserialize_with = "accept_anything")]
     #[ts(optional = nullable)]
     pub line_text: Option<String>,
 }
@@ -2497,6 +2498,17 @@ pub struct MilestoneCreateParams {
     #[serde(default)]
     #[ts(type = "number", optional = nullable)]
     pub due_us: Option<i64>,
+}
+
+// Deserializer for a field the server IGNORES: whatever a client sends
+// (a string, a number, null, an object) is accepted and never read. The
+// field stays on the wire only so an older client does not break.
+fn accept_anything<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = Option::<serde::de::IgnoredAny>::deserialize(deserializer)?;
+    Ok(None)
 }
 
 /// `deserialize_with` for a field whose absent member means "keep" and
@@ -5144,27 +5156,55 @@ async fn thread_get(state: &AppState, params: PrThreadGetParams) -> Result<Value
     wire_result(&thread, "prs.threads.get")
 }
 
-/// Line `n` (1-based) of a blob's bytes, split on `\n` and without a
-/// trailing `\r`: `None` past the last line, or when that line is not valid
-/// UTF-8 (a binary file answers nothing, whatever its other lines hold).
+/// Line `n` (1-based) of a blob's bytes, cut the way the diff lane cuts
+/// them: a line ends at `\r\n`, at a lone `\r`, or at `\n` (the rule
+/// `similar`'s `tokenize_lines` applies, so the number the gutter shows is
+/// the line read here); a final terminator closes the last line rather
+/// than opening an empty one after it, and an empty blob has no line. The
+/// terminator is dropped. `None` past the last line, or when that line is
+/// not valid UTF-8 (a binary file answers nothing, whatever its other
+/// lines hold).
 fn blob_line(bytes: &[u8], line: u32) -> Option<&str> {
     let index = usize::try_from(line).ok()?.checked_sub(1)?;
-    // Counted like git counts: a final `\n` closes the last line rather
-    // than opening an empty one after it, and an empty blob has no line.
     if bytes.is_empty() {
         return None;
     }
-    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-    let token = body.split(|byte| *byte == b'\n').nth(index)?;
-    std::str::from_utf8(token).ok().map(line_text)
+    let mut remaining = index;
+    let mut start = 0;
+    let mut position = 0;
+    while position < bytes.len() {
+        // The terminator at `position`, and its width: `\r\n` is ONE
+        // terminator, so its `\n` is never scanned again as a line end.
+        let (width, terminated) = match bytes[position] {
+            b'\r' if bytes.get(position + 1) == Some(&b'\n') => (2, true),
+            b'\r' | b'\n' => (1, true),
+            _ => (1, false),
+        };
+        if terminated {
+            if remaining == 0 {
+                return std::str::from_utf8(&bytes[start..position])
+                    .ok()
+                    .map(line_text);
+            }
+            remaining -= 1;
+            start = position + width;
+        }
+        position += width;
+    }
+    // The text after the last terminator (none, when the blob ends with one).
+    if remaining == 0 && start < bytes.len() {
+        return std::str::from_utf8(&bytes[start..]).ok().map(line_text);
+    }
+    None
 }
 
 /// The text a new thread anchor's line holds, read from the anchor's OWN
 /// side of the pair `diff.pr` answers: `new_line` names line `n` of the HEAD
 /// side's blob at `path`; without one, `old_line` names line `n` of the BASE
-/// side's blob (the line a deletion had). Lines are 1-based and split on `\n`
-/// (a trailing `\r` is stripped); the text is then trimmed and capped by the
-/// store's one rule ([cap_line_text]: 1024 bytes on a char boundary). Empty,
+/// side's blob (the line a deletion had). Lines are 1-based and cut the way
+/// the diff lane cuts them (`\r\n`, a lone `\r` or `\n` ends a line; see
+/// [blob_line]); the text is then trimmed, and capped by the store's one rule
+/// when the anchor is written. Empty,
 /// never an error, when the side is absent, oversize or a gitlink, when the
 /// line is not valid UTF-8, or when `n` is past the last line: a line that
 /// cannot be read still anchors a thread (the anchor is its path and lines;
@@ -5193,7 +5233,9 @@ async fn anchor_line_text(
     else {
         return String::new();
     };
-    blob_line(&bytes, line).map_or_else(String::new, cap_line_text)
+    // Trimmed here (the line as a reader would quote it); the byte cap is
+    // the store's, applied once when the anchor is written.
+    blob_line(&bytes, line).map_or_else(String::new, |line| line.trim().to_string())
 }
 
 /// `prs.threads.create`: open a thread as the connection identity. The
@@ -10693,6 +10735,18 @@ mod tests {
         assert_eq!(blob_line(b"one\ntwo\n", 0), None, "lines start at 1");
         assert_eq!(blob_line(b"ok\xff\nfine\n", 1), None, "not UTF-8 there");
         assert_eq!(blob_line(b"ok\xff\nfine\n", 2), Some("fine"));
+        // A lone CR ends a line exactly as the diff lane counts them (the
+        // gutter numbered `b` as line 2 here; a split on \n alone would
+        // have read `c`).
+        assert_eq!(blob_line(b"a\rb\nc\n", 1), Some("a"));
+        assert_eq!(blob_line(b"a\rb\nc\n", 2), Some("b"));
+        assert_eq!(blob_line(b"a\rb\nc\n", 3), Some("c"));
+        assert_eq!(blob_line(b"a\rb\nc\n", 4), None);
+        assert_eq!(
+            blob_line(b"a\r\nb\r\n", 2),
+            Some("b"),
+            "CRLF is one terminator"
+        );
     }
 
     /// `prs.threads.create` DERIVES the anchor's `line_text` from the pair

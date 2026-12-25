@@ -473,9 +473,9 @@ fn canonical_anchor(anchor: ThreadAnchor) -> std::result::Result<ThreadAnchor, R
 
 /// The stored form of `line_text`: trimmed, at most [`MAX_LINE_TEXT_BYTES`]
 /// bytes, cut on a char boundary. Display-only. The ONE rule for the text:
-/// the server applies it to the line it derives for a new anchor
-/// (`prs.threads.create`) and the store applies it again when the row is
-/// written; the second pass changes nothing on an already-capped text.
+/// applied once, when the row is written: the line the server derives for
+/// a new anchor (`prs.threads.create`) reaches the store raw and is trimmed
+/// and capped here, so there is exactly one pass.
 pub(crate) fn cap_line_text(raw: &str) -> String {
     let text = raw.trim();
     if text.len() <= MAX_LINE_TEXT_BYTES {
