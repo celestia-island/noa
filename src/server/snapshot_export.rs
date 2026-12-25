@@ -511,6 +511,10 @@ mod tests {
     /// large enough to still be in flight when it has gone: the write meets
     /// a closed pipe. That is the L14667 shape (a scratch that is not a git
     /// repository: `git hash-object` refuses before the blob is fed).
+    ///
+    /// Unix only: the child is `sh`, and the pipe's 64 KiB buffer is what
+    /// makes a 4 MiB feed certain to outlive the child.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_broken_pipe_on_stdin_is_the_childs_refusal_not_an_error() {
         // The child exits at once without reading; give it a moment so the
