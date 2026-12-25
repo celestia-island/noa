@@ -762,11 +762,16 @@ pub(crate) async fn evaluate_merge(
         Err(error) => return Err(MergeError::Internal(error)),
     };
 
-    // An empty baseline is that sentinel trunk: no stored snapshot, no merge
-    // base, no entries on the trunk side -- the merge lands the head tree
-    // verbatim, and `merge_pr` moves the workspace onto the merged snapshot,
-    // healing the repo for every later PR.
-    let empty_baseline = ours_snap.is_none();
+    // An empty baseline is that sentinel trunk: no stored snapshot, no
+    // entries on the trunk side. TWO shapes share the treatment: the trunk
+    // head IS the sentinel right now (no stored snapshot -- the merge
+    // lands the head tree verbatim and `merge_pr` moves the workspace onto
+    // the merged snapshot, healing the repo), and the STALE pin -- a PR
+    // opened before the trunk healed whose `base_snapshot` still names the
+    // sentinel while the workspace head has moved on (the merge then
+    // three-ways against an empty base with the CURRENT trunk tree as
+    // `ours`: unrelated histories, the PR lands as its own additions).
+    let empty_trunk = ours_snap.is_none();
 
     // The merge base is the DAG common ancestor of the two current heads, not
     // the snapshot pinned when the PR was created (stale once either head
@@ -775,7 +780,7 @@ pub(crate) async fn evaluate_merge(
     let merge_base_id = find_merge_base(&snap_store, &base_ws.head, &head_ws.head)
         .await
         .map_err(MergeError::Internal)?;
-    let base_snap = if empty_baseline {
+    let base_snap = if empty_trunk {
         // The sentinel trunk has no pinned base snapshot to fall back to:
         // there is nothing behind the head to look up or to refuse.
         None
@@ -792,10 +797,16 @@ pub(crate) async fn evaluate_merge(
             },
         }
     };
+    // The stale pin: the pinned snapshot names the sentinel (an empty
+    // trunk) but the workspace head has healed onto a real snapshot. The
+    // merge still three-ways against the EMPTY pinned base -- the trunk's
+    // current tree is `ours`, the PR's tree `theirs`.
+    let empty_baseline =
+        empty_trunk || base_snap.is_none() && SnapshotId(record.base_snapshot.clone()).is_empty();
     let base_snapshot_refusal = if empty_baseline {
         report.pass(
             CHECK_SNAPSHOTS,
-            "empty baseline: the trunk head is the noa_empty sentinel",
+            "empty baseline: the pinned base is the noa_empty sentinel",
         );
         None
     } else if base_snap.is_some() {
@@ -942,11 +953,27 @@ pub(crate) async fn evaluate_merge(
         .get_tree(&TreeId(theirs_snap.tree_hash.clone()))
         .await
         .map_err(MergeError::Internal)?;
-    // An empty baseline puts no entries on either trunk side: base and ours
-    // are both empty trees, so the three-way merge reduces to the head tree
-    // and no conflict can exist.
-    let (base_tree, ours_tree) = if empty_baseline {
+    // An empty baseline puts no entries on the base side: the three-way
+    // merge reduces to the head tree verbatim when the trunk itself is
+    // still the sentinel (ours empty too, no conflict possible), and to an
+    // unrelated-histories merge when the trunk has healed since the pin
+    // (ours = the CURRENT trunk tree, so the PR lands onto what master is
+    // now, conflicting only where both sides grew the same path).
+    let (base_tree, ours_tree) = if empty_trunk {
         (TreeEntries::default(), TreeEntries::default())
+    } else if base_snap.is_none() {
+        (
+            TreeEntries::default(),
+            object_store
+                .get_tree(&TreeId(
+                    ours_snap
+                        .expect("a healed trunk carries its head snapshot")
+                        .tree_hash
+                        .clone(),
+                ))
+                .await
+                .map_err(MergeError::Internal)?,
+        )
     } else {
         let base_snap = base_snap.expect("a non-empty baseline resolved or refused above");
         let ours_snap = ours_snap.expect("a non-empty baseline carries its base snapshot");
@@ -2242,6 +2269,114 @@ mod tests {
             .unwrap();
         let status = resp.status();
         assert_eq!(status, StatusCode::OK, "{}", body_json(resp).await);
+    }
+
+    /// The stale pin (adv F1 on the bootstrap fix): a PR opened while the
+    /// trunk was still the `noa_empty` sentinel keeps
+    /// `base_snapshot: noa_empty` even after ANOTHER PR's merge healed the
+    /// workspace head onto a real snapshot. That older PR must still land --
+    /// as an unrelated-histories merge (empty pinned base, the CURRENT
+    /// trunk tree as ours) -- not 404 on the sentinel it was pinned to.
+    #[tokio::test]
+    async fn test_a_pr_pinned_on_the_sentinel_merges_after_the_trunk_healed() {
+        let (_tmp, db, app) = make_app().await;
+        // The empty trunk, then TWO PRs pinned on it, growing disjoint files.
+        let ws_body = r#"{"workspace": {"name": "master", "head": "noa_empty", "base": "noa_empty", "agent_id": null, "last_seq": 0, "created_at": 0, "updated_at": 0}}"#.to_string();
+        let resp = app
+            .clone()
+            .oneshot(request(Method::POST, "/api/v1/workspaces", Some(ws_body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let tree_a = upload_tree(
+            &app,
+            serde_json::json!([{"name": "a.txt", "id": "aaa", "kind": "Blob"}]),
+        )
+        .await;
+        seed_workspace(&app, "pr-a", &tree_a, "lab", "head-a", 1000).await;
+        let tree_b = upload_tree(
+            &app,
+            serde_json::json!([{"name": "b.txt", "id": "bbb", "kind": "Blob"}]),
+        )
+        .await;
+        seed_workspace(&app, "pr-b", &tree_b, "lab", "head-b", 1000).await;
+        let lab = operator(&db, "lab").await;
+        for (head, title) in [("pr-a", "✨ Land A."), ("pr-b", "✨ Land B.")] {
+            let create_body = serde_json::json!({
+                "title": title,
+                "body": "",
+                "base": "master",
+                "head": head,
+                "author": "noa",
+                "created_by": "lab",
+            })
+            .to_string();
+            let resp = app
+                .clone()
+                .oneshot(request_as(
+                    Method::POST,
+                    "/api/v1/prs",
+                    &lab,
+                    Some(create_body),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED);
+        }
+
+        // PR-A merges and heals the trunk onto a real snapshot...
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // ...and PR-B -- still pinned on the sentinel -- merges too, as an
+        // unrelated-histories merge onto the healed trunk: the union lands.
+        let resp = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/v1/prs/2/merge",
+                Some(r#"{"squash": true}"#.to_string()),
+            ))
+            .await
+            .unwrap();
+        let status = resp.status();
+        assert_eq!(status, StatusCode::OK, "{}", body_json(resp).await);
+
+        async fn entries_of(state: &AppState, tree_hash: &str) -> Vec<(String, String)> {
+            let mut rows: Vec<(String, String)> = state
+                .object_store()
+                .unwrap()
+                .get_tree(&crate::object::TreeId(tree_hash.to_string()))
+                .await
+                .expect("tree on file")
+                .0
+                .iter()
+                .map(|entry| (entry.name.clone(), entry.id.clone()))
+                .collect();
+            rows.sort();
+            rows
+        }
+        let state = AppState::new(Arc::clone(&db));
+        let master = state
+            .workspace_manager()
+            .unwrap()
+            .get("master")
+            .await
+            .unwrap()
+            .unwrap();
+        let healed = state
+            .snapshot_store()
+            .unwrap()
+            .get(&master.head)
+            .await
+            .expect("the trunk head is a stored snapshot");
+        assert_eq!(
+            entries_of(&state, &healed.tree_hash).await,
+            vec![
+                ("a.txt".to_string(), "aaa".to_string()),
+                ("b.txt".to_string(), "bbb".to_string()),
+            ],
+            "both PRs landed on the healed trunk"
+        );
     }
 
     /// A stale approval must not merge a moved head: the verdict is stamped

@@ -11856,7 +11856,7 @@ mod tests {
         assert_eq!(result["mergeable"], true, "{result}");
         assert_eq!(
             check_entry(&result, "snapshots")["detail"],
-            "empty baseline: the trunk head is the noa_empty sentinel",
+            "empty baseline: the pinned base is the noa_empty sentinel",
             "{result}"
         );
     }
