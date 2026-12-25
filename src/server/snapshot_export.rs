@@ -239,7 +239,6 @@ fn build_tree_object(entries: &[TreeEntryLine]) -> Vec<u8> {
 }
 
 async fn hash_object(scratch: &Path, kind: &str, content: Option<&[u8]>) -> Result<String> {
-    use tokio::io::AsyncWriteExt;
     let mut child = tokio::process::Command::new("git")
         .args([
             "-C",
@@ -254,8 +253,8 @@ async fn hash_object(scratch: &Path, kind: &str, content: Option<&[u8]>) -> Resu
         .stdout(std::process::Stdio::piped())
         .spawn()?;
     if let Some(c) = content {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(c).await?;
+        if let Some(stdin) = child.stdin.take() {
+            feed_stdin(stdin, c).await?;
         }
     }
     let out = child.wait_with_output().await?;
@@ -266,6 +265,24 @@ async fn hash_object(scratch: &Path, kind: &str, content: Option<&[u8]>) -> Resu
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Write a child's whole stdin. A child that refuses its repository exits
+/// BEFORE the stdin is written (a scratch that is not a git repository), and
+/// the write then fails with a broken pipe. That pipe error is the child's
+/// refusal seen from this side, not a separate failure: it must not escape
+/// as `Broken pipe (os error 32)` (which raced the message a test pins), so
+/// it is swallowed here and the child's own exit + stderr report the failure
+/// -- one message shape whatever the ordering. Any other write error is real
+/// and propagates.
+async fn feed_stdin<S: tokio::io::AsyncWrite + Unpin>(mut stdin: S, content: &[u8]) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    if let Err(error) = stdin.write_all(content).await {
+        if error.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(error.into());
+        }
+    }
+    Ok(())
 }
 
 async fn git_ref(scratch: &Path, refname: &str) -> Result<String> {
@@ -484,4 +501,71 @@ fn not_found(msg: String) -> (axum::http::StatusCode, axum::Json<serde_json::Val
         axum::http::StatusCode::NOT_FOUND,
         axum::Json(serde_json::json!({ "error": msg })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::feed_stdin;
+
+    /// A child that exits at once without reading its stdin, then a write
+    /// large enough to still be in flight when it has gone: the write meets
+    /// a closed pipe. That is the L14667 shape (a scratch that is not a git
+    /// repository: `git hash-object` refuses before the blob is fed).
+    #[tokio::test]
+    async fn a_broken_pipe_on_stdin_is_the_childs_refusal_not_an_error() {
+        // The child exits at once without reading; give it a moment so the
+        // pipe is already closed when the feed begins (the ordering the
+        // race produces under load, made certain here).
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "exit 128"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        // The pipe write fails, the feed still succeeds, and the caller
+        // reads the child's own verdict below.
+        let big = vec![b'x'; 4 << 20];
+        // The child is gone: the write meets a closed pipe, which is
+        // swallowed, so the feed must not fail...
+        feed_stdin(stdin, &big).await.unwrap();
+        // ...and the caller still reads the child's own verdict.
+        let out = child.wait_with_output().await.unwrap();
+        assert_eq!(out.status.code(), Some(128));
+    }
+
+    /// The pipe error is swallowed ONLY: a write that fails for another
+    /// reason is a real failure and still propagates.
+    #[tokio::test]
+    async fn a_real_stdin_write_error_still_propagates() {
+        // A pipe whose read end is closed by dropping it is a broken pipe;
+        // to show the non-pipe path, feed a sink that rejects the write.
+        struct Refuse;
+        impl tokio::io::AsyncWrite for Refuse {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Err(std::io::Error::other("fixture: not a pipe")))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let error = feed_stdin(Refuse, b"payload").await.unwrap_err();
+        assert!(error.to_string().contains("fixture: not a pipe"), "{error}");
+    }
 }
