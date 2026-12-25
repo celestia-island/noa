@@ -2379,6 +2379,55 @@ mod tests {
         );
     }
 
+    /// The refusal gate's own face (mut M4): a PR whose PINNED base snapshot
+    /// does not exist and is not the sentinel -- while the trunk head is a
+    /// valid snapshot -- answers the typed 404, never a silent merge against
+    /// an empty base. `create_pr` always pins the live head, so the drifted
+    /// record is written directly.
+    #[tokio::test]
+    async fn test_a_pr_pinned_on_a_missing_non_sentinel_base_refuses() {
+        let (_tmp, db, app) = make_app().await;
+        // A healed trunk and an unrelated head, both real snapshots.
+        let base_tree = upload_tree(
+            &app,
+            serde_json::json!([{"name": "a.txt", "id": "111", "kind": "Blob"}]),
+        )
+        .await;
+        seed_workspace(&app, "master", &base_tree, "lab", "base", 1000).await;
+        let head_tree = upload_tree(
+            &app,
+            serde_json::json!([{"name": "b.txt", "id": "222", "kind": "Blob"}]),
+        )
+        .await;
+        seed_workspace(&app, "feat", &head_tree, "lab", "head", 1000).await;
+        let state = AppState::new(Arc::clone(&db));
+        state
+            .pr_store
+            .create(PrRecord {
+                number: 0,
+                repo: "default".to_string(),
+                title: "✨ Pinned on a ghost.".to_string(),
+                body: String::new(),
+                state: "open".to_string(),
+                base: "master".to_string(),
+                head: "feat".to_string(),
+                base_snapshot: "noa_gone_base".to_string(),
+                author: "lab".to_string(),
+                created_by: Some("lab".to_string()),
+                created_at: 1,
+                milestone: None,
+                assignee: None,
+                reviewers: Vec::new(),
+                merge_snapshot: None,
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        let (status, body) = merge(&app).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "base snapshot not found: noa_gone_base");
+    }
+
     /// A stale approval must not merge a moved head: the verdict is stamped
     /// with the head tree hash it was cast for, the gate counts only that
     /// head, and the 422 names the moved head (the blocking list carries it
