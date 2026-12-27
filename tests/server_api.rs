@@ -116,6 +116,46 @@ async fn test_upload_blob_and_get() {
 }
 
 #[tokio::test]
+async fn test_upload_blob_above_the_rest_limit() {
+    let (_tmp, app) = make_app().await;
+    // 40 MiB raw -> ~53.6 MiB of base64 JSON: over the 50 MiB REST cap, under the
+    // blob route's own cap. This is the shape of a machine-design repo's CAD export.
+    use base64::Engine;
+    let raw = vec![0u8; 40 * 1024 * 1024];
+    let content = base64::engine::general_purpose::STANDARD.encode(&raw);
+    let upload_body = format!(r#"{{"blobs": [{{"content": "{}"}}]}}"#, content);
+    assert!(upload_body.len() > 50 * 1024 * 1024);
+    let req = make_request(Method::POST, "/api/v1/blobs", Some(upload_body));
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    use sha2::{Digest, Sha256};
+    let expected = Sha256::digest(&raw)
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect::<String>();
+    assert_eq!(result["ids"][0].as_str().unwrap(), expected);
+}
+
+#[tokio::test]
+async fn test_other_routes_keep_the_rest_body_limit() {
+    let (_tmp, app) = make_app().await;
+    use base64::Engine;
+    let content = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 40 * 1024 * 1024]);
+    let body = format!(
+        r#"{{"trees": [{{"entries": [{{"name": "a", "kind": "Blob", "content": "{}"}}]}}]}}"#,
+        content
+    );
+    assert!(body.len() > 50 * 1024 * 1024);
+    let req = make_request(Method::POST, "/api/v1/trees", Some(body));
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
 async fn test_get_blob_not_found() {
     let (_tmp, app) = make_app().await;
     let req = make_request(
