@@ -144,22 +144,40 @@ async fn test_upload_blob_above_the_rest_limit() {
 async fn test_other_routes_keep_the_rest_body_limit() {
     let (_tmp, app) = make_app().await;
     use base64::Engine;
-    let content = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 40 * 1024 * 1024]);
-    let body = format!(
-        r#"{{"trees": [{{"entries": [{{"name": "a", "kind": "Blob", "content": "{}"}}]}}]}}"#,
-        content
-    );
-    assert!(body.len() > 50 * 1024 * 1024);
-    let req = make_request(Method::POST, "/api/v1/trees", Some(body));
-    let resp = app.oneshot(req).await.unwrap();
+    let tree_body = |raw: usize| {
+        let content = base64::engine::general_purpose::STANDARD.encode(vec![0u8; raw]);
+        format!(
+            r#"{{"trees": [{{"entries": [{{"name": "a", "kind": "Blob", "content": "{}"}}]}}]}}"#,
+            content
+        )
+    };
+    // Just under the router-level 50 MiB cap: this route still takes the body, whatever
+    // the handler then says about the payload. Dropping the router-level layer would fall
+    // back to axum's 2 MiB default and turn this into a 413.
+    let under = tree_body(36 * 1024 * 1024);
+    assert!(under.len() > 40 * 1024 * 1024 && under.len() < 50 * 1024 * 1024);
+    let resp = app
+        .clone()
+        .oneshot(make_request(Method::POST, "/api/v1/trees", Some(under)))
+        .await
+        .unwrap();
+    assert_ne!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    // Over the cap: refused before the handler runs.
+    let over = tree_body(40 * 1024 * 1024);
+    assert!(over.len() > 50 * 1024 * 1024);
+    let resp = app
+        .oneshot(make_request(Method::POST, "/api/v1/trees", Some(over)))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
 
 #[tokio::test]
 async fn test_blob_route_body_cap_boundary() {
-    // The route cap must stay a bounded value: a body well under it is accepted, and a
-    // body just over it is rejected. Lowering the cap or disabling the layer turns one of
-    // these red (both mutations were run against this test while reviewing the change).
+    // The route cap must stay a bounded value: a 64 MiB body (just over half the cap) is
+    // accepted and one just over 128 MiB is refused. Lowering the cap to 64 MiB or
+    // disabling the layer turns the matching assertion red. This pins a window, not the
+    // exact number: a cap of 100 MiB would still pass both cases.
     let (_tmp, app) = make_app().await;
     use base64::Engine;
     let encode = |raw: usize| base64::engine::general_purpose::STANDARD.encode(vec![0u8; raw]);
