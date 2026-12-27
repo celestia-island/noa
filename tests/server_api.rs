@@ -116,6 +116,100 @@ async fn test_upload_blob_and_get() {
 }
 
 #[tokio::test]
+async fn test_upload_blob_above_the_rest_limit() {
+    let (_tmp, app) = make_app().await;
+    // 40 MiB raw -> ~53.6 MiB of base64 JSON: over the 50 MiB REST cap, under the
+    // blob route's own cap. This is the shape of a machine-design repo's CAD export.
+    use base64::Engine;
+    let raw = vec![0u8; 40 * 1024 * 1024];
+    let content = base64::engine::general_purpose::STANDARD.encode(&raw);
+    let upload_body = format!(r#"{{"blobs": [{{"content": "{}"}}]}}"#, content);
+    assert!(upload_body.len() > 50 * 1024 * 1024);
+    let req = make_request(Method::POST, "/api/v1/blobs", Some(upload_body));
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    use sha2::{Digest, Sha256};
+    let expected = Sha256::digest(&raw)
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect::<String>();
+    assert_eq!(result["ids"][0].as_str().unwrap(), expected);
+}
+
+#[tokio::test]
+async fn test_other_routes_keep_the_rest_body_limit() {
+    let (_tmp, app) = make_app().await;
+    use base64::Engine;
+    let tree_body = |raw: usize| {
+        let content = base64::engine::general_purpose::STANDARD.encode(vec![0u8; raw]);
+        format!(
+            r#"{{"trees": [{{"entries": [{{"name": "a", "kind": "Blob", "content": "{}"}}]}}]}}"#,
+            content
+        )
+    };
+    // Just under the router-level 50 MiB cap: this route still takes the body, whatever
+    // the handler then says about the payload; it never answers 413 below the cap.
+    // Dropping the router-level layer would fall back to axum's 2 MiB default, and a
+    // 40 MiB router cap would refuse this body - both turn the assertion red.
+    // Review replays: MUT:drop-router-level-layer, MUT:router-cap-40mib.
+    let under = tree_body(36 * 1024 * 1024);
+    assert!(under.len() > 40 * 1024 * 1024 && under.len() < 50 * 1024 * 1024);
+    let resp = app
+        .clone()
+        .oneshot(make_request(Method::POST, "/api/v1/trees", Some(under)))
+        .await
+        .unwrap();
+    assert_ne!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    // Over the cap: refused before the handler runs.
+    let over = tree_body(40 * 1024 * 1024);
+    assert!(over.len() > 50 * 1024 * 1024);
+    let resp = app
+        .oneshot(make_request(Method::POST, "/api/v1/trees", Some(over)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn test_blob_route_body_cap_boundary() {
+    // The route cap must stay a bounded value: a 64 MiB body (just over half the cap) is
+    // accepted and one just over 128 MiB is refused. Lowering the cap to 64 MiB or
+    // disabling the layer always turns the matching assertion red.
+    // Review replays: MUT:cap-64-mib, MUT:disable-layer. This pins a window, not the
+    // exact number: a cap of 100 MiB would still pass both cases.
+    let (_tmp, app) = make_app().await;
+    use base64::Engine;
+    let encode = |raw: usize| base64::engine::general_purpose::STANDARD.encode(vec![0u8; raw]);
+    // 48 MiB raw -> 64 MiB base64 -> just over half the cap: a 64 MiB cap would refuse it.
+    let under = format!(
+        r#"{{"blobs": [{{"content": "{}"}}]}}"#,
+        encode(48 * 1024 * 1024)
+    );
+    assert!(under.len() > 64 * 1024 * 1024 && under.len() < 128 * 1024 * 1024);
+    let resp = app
+        .clone()
+        .oneshot(make_request(Method::POST, "/api/v1/blobs", Some(under)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    // 96 MiB raw -> 128 MiB base64 -> over the cap: an unbounded route would accept it.
+    let over = format!(
+        r#"{{"blobs": [{{"content": "{}"}}]}}"#,
+        encode(96 * 1024 * 1024)
+    );
+    assert!(over.len() > 128 * 1024 * 1024);
+    let resp = app
+        .oneshot(make_request(Method::POST, "/api/v1/blobs", Some(over)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
 async fn test_get_blob_not_found() {
     let (_tmp, app) = make_app().await;
     let req = make_request(
