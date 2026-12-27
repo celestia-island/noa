@@ -152,8 +152,10 @@ async fn test_other_routes_keep_the_rest_body_limit() {
         )
     };
     // Just under the router-level 50 MiB cap: this route still takes the body, whatever
-    // the handler then says about the payload. Dropping the router-level layer would fall
-    // back to axum's 2 MiB default and turn this into a 413.
+    // the handler then says about the payload; it never answers 413 below the cap.
+    // Dropping the router-level layer would fall back to axum's 2 MiB default, and a
+    // 40 MiB router cap would refuse this body - both turn the assertion red.
+    // Review replays: MUT:drop-router-level-layer, MUT:router-cap-40mib.
     let under = tree_body(36 * 1024 * 1024);
     assert!(under.len() > 40 * 1024 * 1024 && under.len() < 50 * 1024 * 1024);
     let resp = app
@@ -176,7 +178,8 @@ async fn test_other_routes_keep_the_rest_body_limit() {
 async fn test_blob_route_body_cap_boundary() {
     // The route cap must stay a bounded value: a 64 MiB body (just over half the cap) is
     // accepted and one just over 128 MiB is refused. Lowering the cap to 64 MiB or
-    // disabling the layer turns the matching assertion red. This pins a window, not the
+    // disabling the layer always turns the matching assertion red.
+    // Review replays: MUT:cap-64-mib, MUT:disable-layer. This pins a window, not the
     // exact number: a cap of 100 MiB would still pass both cases.
     let (_tmp, app) = make_app().await;
     use base64::Engine;
