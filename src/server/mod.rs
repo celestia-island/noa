@@ -220,7 +220,7 @@ pub async fn health(
     )
 }
 
-/// Request-body cap for `POST /api/v1/blobs` (base64 JSON, so ~96 MB of raw content).
+/// Request-body cap for `POST /api/v1/blobs` (base64 JSON, so ~96 MiB of raw content).
 const BLOB_BODY_LIMIT: usize = 128 * 1024 * 1024;
 
 /// The REST surface: every `/api/v1/*` and `/git/*` route behind the bearer
@@ -238,10 +238,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/blobs",
             // Object-protocol blobs travel as base64 JSON, so the 50 MiB REST cap only
-            // admits ~39 MB of raw content. A machine-design repo ships larger single
-            // files (hed-alkaem-4way-platform: a 42 MB native CAD export) and the tree
-            // upload stops dead on the first one. Only this route takes bigger bodies;
-            // every other route keeps the router-level default below.
+            // admits ~37 MiB of raw content. A machine-design repo ships larger single
+            // files (hed-alkaem-4way-platform: a 40 MiB native CAD export, ~53 MiB once
+            // base64-encoded) and the tree upload stops dead on the first one. Only this
+            // route takes bigger bodies; every other route keeps the router default below.
             post(handlers::upload_blobs)
                 .layer(axum::extract::DefaultBodyLimit::max(BLOB_BODY_LIMIT)),
         )

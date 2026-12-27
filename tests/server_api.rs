@@ -156,6 +156,39 @@ async fn test_other_routes_keep_the_rest_body_limit() {
 }
 
 #[tokio::test]
+async fn test_blob_route_body_cap_boundary() {
+    // The route cap must stay a bounded value: a body well under it is accepted, and a
+    // body just over it is rejected. Lowering the cap or disabling the layer turns one of
+    // these red (both mutations were run against this test while reviewing the change).
+    let (_tmp, app) = make_app().await;
+    use base64::Engine;
+    let encode = |raw: usize| base64::engine::general_purpose::STANDARD.encode(vec![0u8; raw]);
+    // 48 MiB raw -> 64 MiB base64 -> just over half the cap: a 64 MiB cap would refuse it.
+    let under = format!(
+        r#"{{"blobs": [{{"content": "{}"}}]}}"#,
+        encode(48 * 1024 * 1024)
+    );
+    assert!(under.len() > 64 * 1024 * 1024 && under.len() < 128 * 1024 * 1024);
+    let resp = app
+        .clone()
+        .oneshot(make_request(Method::POST, "/api/v1/blobs", Some(under)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    // 96 MiB raw -> 128 MiB base64 -> over the cap: an unbounded route would accept it.
+    let over = format!(
+        r#"{{"blobs": [{{"content": "{}"}}]}}"#,
+        encode(96 * 1024 * 1024)
+    );
+    assert!(over.len() > 128 * 1024 * 1024);
+    let resp = app
+        .oneshot(make_request(Method::POST, "/api/v1/blobs", Some(over)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
 async fn test_get_blob_not_found() {
     let (_tmp, app) = make_app().await;
     let req = make_request(
