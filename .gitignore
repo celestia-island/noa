@@ -1,11 +1,17 @@
 # Rust
 /target/
-Cargo.lock
 **/*.rs.bk
 
 # IDE
 .idea/
 .vscode/
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+*.bak
+*.orig
+*.swp
 
 # Web UI
 node_modules/
