@@ -141,14 +141,15 @@ impl Repository {
     /// # Errors
     /// Returns an error if `.noa/` does not exist or is invalid.
     pub fn open(path: &Path) -> Result<Self> {
-        let noa_dir = Self::resolve_noa_dir(path);
-
-        if !noa_dir.exists() {
-            return Err(NoaError::RepositoryNotFound {
-                path: noa_dir.display().to_string(),
+        let noa_dir = match Self::locate_noa_dir(path) {
+            Some(dir) => dir,
+            None => {
+                return Err(NoaError::RepositoryNotFound {
+                    path: Self::resolve_noa_dir(path).display().to_string(),
+                }
+                .into());
             }
-            .into());
-        }
+        };
 
         Self::validate(&noa_dir)?;
 
@@ -162,6 +163,33 @@ impl Repository {
             db: Arc::new(db),
             config,
         })
+    }
+
+    /// Locates the on-disk noa directory for an existing repository root.
+    ///
+    /// Resolution order mirrors [`Self::find`] and [`Self::exists`], which
+    /// both accept either layout: the parasitic `.git/noa` is preferred when
+    /// it exists, and a standalone `.noa` is the fallback. This matters when
+    /// a repository was initialized standalone (no `.git/` at the time) and a
+    /// `.git/` directory appeared later — for example a workspace staged by a
+    /// host tool and then bound to a git remote. Before this helper,
+    /// [`Self::open`] consulted only [`Self::resolve_noa_dir`], which keys
+    /// on the *current* presence of `.git/`, so such a root satisfied
+    /// `exists()` yet failed to open with "repository not found".
+    ///
+    /// Returns `None` when neither layout is present.
+    #[must_use]
+    fn locate_noa_dir(path: &Path) -> Option<PathBuf> {
+        let preferred = Self::resolve_noa_dir(path);
+        if preferred.exists() {
+            return Some(preferred);
+        }
+        let fallback = if preferred == path.join(NOA_PARASITIC_PATH) {
+            path.join(NOA_DIR_NAME)
+        } else {
+            path.join(NOA_PARASITIC_PATH)
+        };
+        fallback.exists().then_some(fallback)
     }
 
     /// Walks up from `from` to find the nearest `.noa/` repository root.
@@ -716,5 +744,120 @@ mod tests {
         let found = Repository::find(&subdir);
         assert!(found.is_ok(), "find() must find existing standalone repo");
         assert_eq!(found.unwrap(), tmp.path());
+    }
+
+    /// Regression (W174): a root initialized standalone whose `.git/`
+    /// directory appeared *after* init must still open. Before the fix
+    /// `open()` consulted only `resolve_noa_dir()`, which keys on the current
+    /// presence of `.git/`, so `exists()` was true while `open()` failed
+    /// with "repository not found" — and every CLI subcommand that goes
+    /// through `find_repo()` (`remote`, `pr`, `push`, `pull`) was locked out.
+    #[test]
+    fn test_open_standalone_repo_after_git_dir_appears() {
+        let tmp = TempDir::new().unwrap();
+        {
+            Repository::init(tmp.path()).unwrap();
+        }
+        let standalone = tmp.path().join(".noa");
+        assert!(
+            standalone.exists(),
+            "standalone .noa/ must exist after init"
+        );
+
+        // The git directory appears later, the way a host tool binds a
+        // staged workspace to a git remote.
+        let output = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(tmp.path())
+            .output()
+            .expect("git init failed");
+        assert!(output.status.success(), "git init must succeed");
+        assert!(tmp.path().join(".git").is_dir(), ".git/ must now exist");
+        assert!(
+            !tmp.path().join(".git/noa").exists(),
+            ".git/noa must NOT have been created behind our back"
+        );
+
+        assert!(
+            Repository::exists(tmp.path()),
+            "exists() accepts the standalone layout"
+        );
+
+        let opened = Repository::open(tmp.path());
+        assert!(
+            opened.is_ok(),
+            "open() must fall back to the standalone .noa/ when .git/noa is absent, got: {:?}",
+            opened.err()
+        );
+        let opened = opened.unwrap();
+        assert_eq!(opened.noa_dir, standalone, "must open the standalone dir");
+        assert!(!opened.is_parasitic(), "standalone layout is not parasitic");
+        assert_eq!(opened.read_head().unwrap(), "default");
+
+        let found = Repository::find(tmp.path()).unwrap();
+        assert_eq!(found, tmp.path());
+    }
+
+    /// Both layouts present: `open()` must agree with `find()`/`exists()`
+    /// and prefer the parasitic `.git/noa`, never silently reading the
+    /// standalone copy.
+    #[test]
+    fn test_open_prefers_parasitic_when_both_layouts_present() {
+        let tmp = TempDir::new().unwrap();
+        let output = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(tmp.path())
+            .output()
+            .expect("git init failed");
+        assert!(output.status.success());
+        {
+            Repository::init(tmp.path()).unwrap();
+        }
+        let parasitic = tmp.path().join(".git").join("noa");
+        assert!(parasitic.is_dir(), "init inside a git repo is parasitic");
+
+        // Plant a decoy standalone dir alongside. It carries no valid store,
+        // so if `open()` ever picked it, `validate` would fail loudly here.
+        let decoy = tmp.path().join(".noa");
+        std::fs::create_dir_all(&decoy).unwrap();
+        let decoy_config = String::from("name = \"decoy\"\n");
+        std::fs::write(decoy.join("config"), decoy_config).unwrap();
+
+        assert!(Repository::exists(tmp.path()));
+        let opened = Repository::open(tmp.path()).expect("parasitic must open");
+        assert_eq!(opened.noa_dir, parasitic, "parasitic wins over standalone");
+        assert!(opened.is_parasitic());
+    }
+
+    /// Neither layout present: `open()` reports the canonical (preferred)
+    /// path in the error, unchanged from before.
+    #[test]
+    fn test_open_reports_preferred_path_when_no_layout_present() {
+        let tmp = TempDir::new().unwrap();
+        // `Repository` is not `Debug`, so spell the error extraction out.
+        let plain = match Repository::open(tmp.path()) {
+            Ok(_) => panic!("open() must fail when neither layout exists"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            plain.contains(".noa") && !plain.contains(".git/noa"),
+            "no .git/ -> error names the standalone dir, got: {plain}"
+        );
+
+        let output = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(tmp.path())
+            .output()
+            .expect("git init failed");
+        assert!(output.status.success());
+        let in_git = match Repository::open(tmp.path()) {
+            Ok(_) => panic!("open() must fail when neither layout exists"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            in_git.contains(".git/noa"),
+            "with .git/ -> error names the parasitic dir, got: {in_git}"
+        );
+        assert!(!Repository::exists(tmp.path()));
     }
 }
