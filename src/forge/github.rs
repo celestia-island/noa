@@ -20,9 +20,8 @@ pub struct GithubBackend {
 impl GithubBackend {
     #[must_use]
     pub fn new() -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         GithubBackend {
-            client: reqwest::Client::new(),
+            client: super::forge_client(),
         }
     }
 
@@ -457,6 +456,108 @@ mod tests {
             ))
             .unwrap_err();
         assert!(err.to_string().contains("no API token found"), "got: {err}");
+    }
+
+    /// Emulates api.github.com's User-Agent rule: a request without the
+    /// header is refused with 403 and the exact message GitHub sends, a
+    /// request with it is served. Before the fix the backend was built on the
+    /// bare `reqwest::Client::new()` and could only ever take the 403 arm.
+    fn ua_gated_router(
+        captured: Arc<Mutex<Vec<String>>>,
+        answer: axum::http::StatusCode,
+        body: serde_json::Value,
+    ) -> Router {
+        // One handler for both verbs: `list_prs` GETs and `create_pr` POSTs
+        // the same `/pulls` path, and GitHub enforces the UA rule on both.
+        let gate = move |State(s): State<Arc<Mutex<Vec<String>>>>,
+                         headers: axum::http::HeaderMap| async move {
+            let ua = headers
+                .get(axum::http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            s.lock().await.push(ua.clone().unwrap_or_default());
+            match ua {
+                Some(_) => (answer, Json(body.clone())),
+                None => (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "message": "Request forbidden by administrative rules. \
+                                    Please make sure your request has a User-Agent header."
+                    })),
+                ),
+            }
+        };
+        Router::new()
+            .route("/repos/{owner}/{repo}/pulls", get(gate.clone()).post(gate))
+            .with_state(captured)
+    }
+
+    #[tokio::test]
+    async fn test_list_prs_passes_github_user_agent_gate() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let router = ua_gated_router(
+            captured.clone(),
+            StatusCode::OK,
+            serde_json::json!([gh_pull_json(7, "open", false)]),
+        );
+        let base_url = spawn_mock(router).await;
+
+        std::env::set_var("NOA_TEST_GH_TOKEN_UA_LIST", "tkn-ua");
+        let cfg = cfg_for(&base_url, "NOA_TEST_GH_TOKEN_UA_LIST");
+        let backend = GithubBackend::new();
+
+        let prs = backend
+            .list_prs(&cfg, Some("master"), Some(PrState::Open))
+            .await;
+        assert!(
+            prs.is_ok(),
+            "list_prs must clear the User-Agent gate, got: {:?}",
+            prs.err()
+        );
+        assert_eq!(prs.unwrap()[0].number, 7);
+
+        let sent = captured.lock().await.clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0],
+            super::super::forge_user_agent(),
+            "the request must carry the shared forge User-Agent"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_pr_passes_github_user_agent_gate() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let router = ua_gated_router(
+            captured.clone(),
+            StatusCode::CREATED,
+            gh_pull_json(43, "open", false),
+        );
+        let base_url = spawn_mock(router).await;
+
+        std::env::set_var("NOA_TEST_GH_TOKEN_UA_CREATE", "tkn-ua");
+        let cfg = cfg_for(&base_url, "NOA_TEST_GH_TOKEN_UA_CREATE");
+        let backend = GithubBackend::new();
+
+        let pr = backend
+            .create_pr(
+                &cfg,
+                &CreatePrRequest {
+                    base: "master".to_string(),
+                    head: "feat/x".to_string(),
+                    title: "t".to_string(),
+                    body: String::new(),
+                    metadata: None,
+                },
+            )
+            .await;
+        assert!(
+            pr.is_ok(),
+            "create_pr must clear the User-Agent gate, got: {:?}",
+            pr.err()
+        );
+        assert_eq!(pr.unwrap().number, 43);
+        assert_eq!(captured.lock().await[0], super::super::forge_user_agent());
     }
 
     #[tokio::test]

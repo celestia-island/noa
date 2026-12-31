@@ -77,7 +77,7 @@ impl SelfHostedBackend {
     #[must_use]
     pub fn new() -> Self {
         SelfHostedBackend {
-            client: reqwest::Client::new(),
+            client: super::forge_client(),
         }
     }
 
