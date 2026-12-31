@@ -94,10 +94,13 @@ fn resolve_config(
     if let Some(p) = &remote.pr {
         cfg.base_url = p.base_url.clone();
         cfg.token_env = p.token_env.clone();
+        cfg.repo = p.repo.clone();
     }
     if kind == ForgeKind::Github {
-        let (owner, name) = parse_github_slug(&remote.url)?;
-        cfg.repo = Some(format!("{owner}/{name}"));
+        if cfg.repo.is_none() {
+            let (owner, name) = parse_github_slug(&remote.url)?;
+            cfg.repo = Some(format!("{owner}/{name}"));
+        }
         if cfg.token_env.is_none() {
             cfg.token_env = Some("GH_TOKEN".to_string());
         }
@@ -180,6 +183,65 @@ mod tests {
             pr: None,
         });
         (repo, tmp)
+    }
+
+    #[test]
+    fn test_resolve_self_hosted_preserves_configured_repo() {
+        let (mut repo, _tmp) = repo_with_remote("http://127.0.0.1:3000/workspace");
+        repo.config.add_remote(RemoteConfig {
+            name: "noa".to_string(),
+            url: "http://127.0.0.1:3000/workspace".to_string(),
+            protocol: RemoteProtocol::Git,
+            pr: Some(ForgeConfig {
+                kind: ForgeKind::SelfHosted,
+                base_url: Some("http://127.0.0.1:3000".to_string()),
+                token_env: Some("NOA_TEST_TOKEN".to_string()),
+                repo: Some("pilot-policy-merge".to_string()),
+            }),
+        });
+        let cfg = resolve_config(&repo, "noa", None).unwrap();
+        assert_eq!(cfg.kind, ForgeKind::SelfHosted);
+        assert_eq!(cfg.base_url.as_deref(), Some("http://127.0.0.1:3000"));
+        assert_eq!(cfg.token_env.as_deref(), Some("NOA_TEST_TOKEN"));
+        assert_eq!(cfg.repo.as_deref(), Some("pilot-policy-merge"));
+    }
+
+    #[test]
+    fn test_resolve_self_hosted_flag_preserves_configured_repo() {
+        let (mut repo, _tmp) = repo_with_remote("https://github.com/owner/repo.git");
+        repo.config.add_remote(RemoteConfig {
+            name: "origin".to_string(),
+            url: "https://github.com/owner/repo.git".to_string(),
+            protocol: RemoteProtocol::Git,
+            pr: Some(ForgeConfig {
+                kind: ForgeKind::SelfHosted,
+                base_url: Some("http://127.0.0.1:3000".to_string()),
+                token_env: None,
+                repo: Some("pilot-policy-merge".to_string()),
+            }),
+        });
+        let cfg = resolve_config(&repo, "origin", None).unwrap();
+        assert_eq!(cfg.repo.as_deref(), Some("pilot-policy-merge"));
+    }
+
+    #[test]
+    fn test_resolve_github_configured_repo_wins_over_url() {
+        let (mut repo, _tmp) = repo_with_remote("git@github.com:celestia-island/noa.git");
+        repo.config.add_remote(RemoteConfig {
+            name: "origin".to_string(),
+            url: "git@github.com:celestia-island/noa.git".to_string(),
+            protocol: RemoteProtocol::Git,
+            pr: Some(ForgeConfig {
+                kind: ForgeKind::Github,
+                base_url: None,
+                token_env: None,
+                repo: Some("celestia-island/other".to_string()),
+            }),
+        });
+        let cfg = resolve_config(&repo, "origin", None).unwrap();
+        assert_eq!(cfg.kind, ForgeKind::Github);
+        assert_eq!(cfg.repo.as_deref(), Some("celestia-island/other"));
+        assert_eq!(cfg.token_env.as_deref(), Some("GH_TOKEN"));
     }
 
     #[test]
