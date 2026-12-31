@@ -174,6 +174,28 @@ pub trait ForgeBackend: Send + Sync {
 }
 
 /// Factory, mirroring `create_remote_store` in `crate::object`.
+/// The `User-Agent` every forge backend sends on each API request.
+///
+/// GitHub's REST API rejects a request that carries no `User-Agent` with
+/// `403 Forbidden` ("Please make sure your request has a User-Agent header"),
+/// and `reqwest::Client::new()` does not set one. Before this helper the
+/// GitHub backend could therefore never complete a `pr list` / `pr create` /
+/// `pr merge` against api.github.com, regardless of token scope. Keeping the
+/// value in one place lets every backend identify itself the same way.
+pub(crate) fn forge_user_agent() -> String {
+    format!("noa/{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Builds the shared HTTP client for a forge backend: TLS defaults plus the
+/// identifying [`forge_user_agent`] on every request.
+pub(crate) fn forge_client() -> reqwest::Client {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::builder()
+        .user_agent(forge_user_agent())
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 pub fn create_forge_backend(kind: ForgeKind) -> Result<Box<dyn ForgeBackend>> {
     match kind {
         ForgeKind::Github => Ok(Box::new(github::GithubBackend::new())),
@@ -188,6 +210,55 @@ pub fn create_forge_backend(kind: ForgeKind) -> Result<Box<dyn ForgeBackend>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (W174): GitHub's REST API answers a request without a
+    /// `User-Agent` with `403 Forbidden`, and `reqwest::Client::new()` sends
+    /// none — so every backend built on the bare client could never reach
+    /// api.github.com. Pin that the shared client identifies itself.
+    #[tokio::test]
+    async fn test_forge_client_sends_a_user_agent() {
+        let ua = forge_user_agent();
+        assert!(
+            ua.starts_with("noa/"),
+            "the forge User-Agent must name the tool, got {ua:?}"
+        );
+        assert!(
+            ua.contains(env!("CARGO_PKG_VERSION")),
+            "the forge User-Agent must carry the crate version, got {ua:?}"
+        );
+
+        // Round-trip the client against a local echo server so the assertion
+        // is about what actually goes on the wire, not about builder state.
+        let client = forge_client();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route(
+                    "/ua",
+                    axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                        headers
+                            .get(axum::http::header::USER_AGENT)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string()
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let sent = client
+            .get(format!("http://{addr}/ua"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(sent, ua, "the shared forge client must send its User-Agent");
+    }
 
     #[test]
     fn test_factory_dispatch() {
