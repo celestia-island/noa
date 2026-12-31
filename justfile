@@ -73,6 +73,11 @@ test:
 test-integration:
     cargo test --test '*' --all-features --workspace --no-fail-fast
 
+# Opt-in, local-only Gitea integration test (requires Docker, git, cargo; see
+# tests/gitea_it.rs and PR notes). Not part of `test`, `ci` or `test-integration`.
+test-gitea-it:
+    {{python_cmd}} scripts/gitea_it.py
+
 # CI
 
 ci: fmt-check clippy check test
