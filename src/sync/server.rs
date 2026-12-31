@@ -269,7 +269,7 @@ impl SyncServer {
                     req.suggested_branch
                 );
                 let branch_prefix = crate::config::RepoConfig::load_from_dir(
-                    &crate::repo::Repository::resolve_noa_dir(workspace_root),
+                    &crate::repo::Repository::existing_noa_dir(workspace_root)?,
                 )
                 .ok()
                 .and_then(|cfg| cfg.sync)
