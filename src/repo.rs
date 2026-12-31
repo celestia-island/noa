@@ -98,14 +98,20 @@ impl Repository {
     where
         F: FnOnce(&Path, &RepoConfig) -> Result<()>,
     {
-        let noa_dir = Self::resolve_noa_dir(path);
-
-        if noa_dir.exists() {
+        // Refuse when a repository already exists in EITHER layout. The guard
+        // used to test only `resolve_noa_dir(path)`, which keys on the current
+        // presence of `.git/`: a root carrying a standalone `.noa/` plus a
+        // later-added `.git/` passed the check and got a second, empty
+        // parasitic store that then shadowed the real one (#258 made that
+        // shadowing reachable). The CLI already refused via `exists()`; the
+        // library now agrees with it.
+        if let Some(existing) = Self::locate_noa_dir(path) {
             return Err(NoaError::RepositoryAlreadyExists {
-                path: noa_dir.display().to_string(),
+                path: existing.display().to_string(),
             }
             .into());
         }
+        let noa_dir = Self::resolve_noa_dir(path);
 
         std::fs::create_dir_all(&noa_dir)?;
         std::fs::create_dir_all(noa_dir.join(AGENT_LOGS_DIR))?;
@@ -141,15 +147,7 @@ impl Repository {
     /// # Errors
     /// Returns an error if `.noa/` does not exist or is invalid.
     pub fn open(path: &Path) -> Result<Self> {
-        let noa_dir = match Self::locate_noa_dir(path) {
-            Some(dir) => dir,
-            None => {
-                return Err(NoaError::RepositoryNotFound {
-                    path: Self::resolve_noa_dir(path).display().to_string(),
-                }
-                .into());
-            }
-        };
+        let noa_dir = Self::existing_noa_dir(path)?;
 
         Self::validate(&noa_dir)?;
 
@@ -179,7 +177,7 @@ impl Repository {
     ///
     /// Returns `None` when neither layout is present.
     #[must_use]
-    fn locate_noa_dir(path: &Path) -> Option<PathBuf> {
+    pub(crate) fn locate_noa_dir(path: &Path) -> Option<PathBuf> {
         let preferred = Self::resolve_noa_dir(path);
         if preferred.exists() {
             return Some(preferred);
@@ -190,6 +188,26 @@ impl Repository {
             path.join(NOA_PARASITIC_PATH)
         };
         fallback.exists().then_some(fallback)
+    }
+
+    /// Locates the noa directory of a repository that is expected to exist.
+    ///
+    /// Same resolution order as [`Self::locate_noa_dir`], but reports
+    /// `RepositoryNotFound` naming the preferred path when neither layout is
+    /// on disk. Every reader of an *existing* repository (HEAD, config, the
+    /// pull spill pool, export) goes through here so that none of them can
+    /// drift back to `resolve_noa_dir`, which only knows the layout the root
+    /// would get today and not the one it actually has.
+    ///
+    /// # Errors
+    /// Returns `RepositoryNotFound` when neither `.git/noa` nor `.noa` exists.
+    pub(crate) fn existing_noa_dir(path: &Path) -> Result<PathBuf> {
+        Self::locate_noa_dir(path).ok_or_else(|| {
+            NoaError::RepositoryNotFound {
+                path: Self::resolve_noa_dir(path).display().to_string(),
+            }
+            .into()
+        })
     }
 
     /// Walks up from `from` to find the nearest `.noa/` repository root.
@@ -335,9 +353,10 @@ impl Repository {
     /// calling it, so it must not be swept away as dead code just because
     /// nothing inside this crate calls it.
     pub fn init_for_sync(path: &Path) -> Result<SyncInitResult> {
-        let noa_dir = Self::resolve_noa_dir(path);
-
-        let noa_initialized = if !noa_dir.exists() {
+        // Same existence test as `init_inner`: a repository in either layout
+        // counts as already initialized, so a standalone `.noa/` under a
+        // later-added `.git/` is reused, never shadowed.
+        let noa_initialized = if Self::locate_noa_dir(path).is_none() {
             Self::init_inner(path, RepoConfig::default(), |_p, _c| Ok(()))?;
             true
         } else {
@@ -407,7 +426,10 @@ pub fn manage_gitignore(root: &Path) -> Result<()> {
 }
 
 pub fn manage_gitattributes(root: &Path, noa_remote_url: &str) -> Result<()> {
-    let noa_dir = Repository::resolve_noa_dir(root);
+    // Called right after a successful init, so the directory exists; resolve
+    // it the way `open()` would rather than re-deriving the layout, so the
+    // attribute line always names the directory that is actually in use.
+    let noa_dir = Repository::existing_noa_dir(root)?;
     let noa_rel = noa_dir
         .strip_prefix(root)
         .unwrap_or_else(|_| Path::new(".noa"));
@@ -796,6 +818,170 @@ mod tests {
 
         let found = Repository::find(tmp.path()).unwrap();
         assert_eq!(found, tmp.path());
+    }
+
+    /// Regression (W285, S2-1 root cause): the library-level `init` guard used
+    /// to test only the layout the root would get *today*. A root that
+    /// already carried a standalone `.noa/` and gained a `.git/` directory
+    /// afterwards passed the guard, so `init` planted a second, empty
+    /// parasitic store that shadowed the real one. The CLI refused this via
+    /// `exists()`; the library must refuse too, and leave the tree untouched.
+    #[test]
+    fn test_init_refuses_existing_standalone_under_later_git_dir() {
+        let tmp = TempDir::new().unwrap();
+        {
+            Repository::init(tmp.path()).unwrap();
+        }
+        let standalone = tmp.path().join(".noa");
+        assert!(standalone.is_dir());
+        let before = std::fs::read(standalone.join("config")).unwrap();
+
+        let output = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(tmp.path())
+            .output()
+            .expect("git init failed");
+        assert!(output.status.success());
+
+        let err = match Repository::init(tmp.path()) {
+            Ok(_) => panic!("init must refuse a root that already holds a repository"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("already exists"),
+            "the refusal must name the existing store, got: {err}"
+        );
+        assert!(
+            !tmp.path().join(".git/noa").exists(),
+            "the refused init must NOT have created a parasitic store"
+        );
+        assert_eq!(
+            std::fs::read(standalone.join("config")).unwrap(),
+            before,
+            "the existing store must be untouched"
+        );
+        // The real store still opens, and is the one that opens.
+        let opened = Repository::open(tmp.path()).unwrap();
+        assert_eq!(opened.noa_dir, standalone);
+    }
+
+    /// `init_for_sync` shares the same existence test: an existing standalone
+    /// repository under a later `.git/` is reported as already initialized
+    /// rather than shadowed.
+    #[test]
+    fn test_init_for_sync_reuses_existing_standalone_under_later_git_dir() {
+        let tmp = TempDir::new().unwrap();
+        {
+            Repository::init(tmp.path()).unwrap();
+        }
+        let output = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(tmp.path())
+            .output()
+            .expect("git init failed");
+        assert!(output.status.success());
+
+        // `init_for_sync` reports the current branch, so the root needs a
+        // commit for HEAD to resolve; the layout question is settled above.
+        // Hooks are disabled for the fixture commit: the workspace's global
+        // pre-commit gate fail-closes on a throwaway repo it cannot identify,
+        // which has nothing to do with the layout question under test.
+        for args in [
+            &["config", "user.email", "test@test.com"][..],
+            &["config", "user.name", "test"],
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(tmp.path())
+                .output()
+                .expect("git failed");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let result = Repository::init_for_sync(tmp.path()).unwrap();
+        assert!(
+            !result.noa_initialized,
+            "an existing repository in either layout counts as initialized"
+        );
+        assert!(
+            !tmp.path().join(".git/noa").exists(),
+            "init_for_sync must not plant a parasitic store"
+        );
+        assert_eq!(
+            Repository::open(tmp.path()).unwrap().noa_dir,
+            tmp.path().join(".noa")
+        );
+    }
+
+    /// `existing_noa_dir` is the reader-side twin of `locate_noa_dir`: it
+    /// names the directory in use for either layout and reports the
+    /// preferred path when neither exists.
+    #[test]
+    fn test_existing_noa_dir_resolves_both_layouts_and_errors_otherwise() {
+        let tmp = TempDir::new().unwrap();
+
+        let missing = match Repository::existing_noa_dir(tmp.path()) {
+            Ok(_) => panic!("no layout exists yet"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            missing.contains(".noa"),
+            "no .git/ -> names standalone, got: {missing}"
+        );
+
+        Repository::init(tmp.path()).unwrap();
+        assert_eq!(
+            Repository::existing_noa_dir(tmp.path()).unwrap(),
+            tmp.path().join(".noa")
+        );
+
+        let output = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(tmp.path())
+            .output()
+            .expect("git init failed");
+        assert!(output.status.success());
+        // Still the standalone one: nothing created a parasitic store.
+        assert_eq!(
+            Repository::existing_noa_dir(tmp.path()).unwrap(),
+            tmp.path().join(".noa")
+        );
+        assert!(!tmp.path().join(".git/noa").exists());
+
+        // A fresh git root with a parasitic store resolves to it.
+        let git_only = TempDir::new().unwrap();
+        let output = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(git_only.path())
+            .output()
+            .expect("git init failed");
+        assert!(output.status.success());
+        let missing_in_git = match Repository::existing_noa_dir(git_only.path()) {
+            Ok(_) => panic!("no store exists in the git root yet"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            missing_in_git.contains(".git/noa"),
+            "with .git/ -> names parasitic, got: {missing_in_git}"
+        );
+        Repository::init(git_only.path()).unwrap();
+        assert_eq!(
+            Repository::existing_noa_dir(git_only.path()).unwrap(),
+            git_only.path().join(".git").join("noa")
+        );
     }
 
     /// Both layouts present: `open()` must agree with `find()`/`exists()`
