@@ -1973,9 +1973,17 @@ impl Journal {
     /// directories left by an interrupted earlier run.
     fn new(token: &Secret, root: &Path) -> Result<Self> {
         // The noa dir is `.noa` normally and `.git/noa` in parasitic mode; using
-        // the resolved dir keeps the spill out of a git worktree and the sweep on
-        // the right directory.
-        let noa_dir = crate::repo::Repository::resolve_noa_dir(root);
+        // the directory the repository actually has keeps the spill out of a
+        // git worktree and the sweep on the right directory. Deriving the
+        // layout from the current `.git/` instead used to `create_dir_all` a
+        // bare `.git/noa/pull-tmp` on a standalone root, and that empty shell
+        // then won `open()`'s parasitic-first lookup and failed it with
+        // "missing noa.redb".
+        // An existing repository is used wherever it is; a root without one
+        // falls back to the standalone layout, which is what `init` would
+        // create there. Neither arm may conjure a parasitic `.git/noa`.
+        let noa_dir = crate::repo::Repository::locate_noa_dir(root)
+            .unwrap_or_else(|| root.join(crate::repo::NOA_DIR_NAME));
         // Refuse a symlinked noa dir: the spill must not be redirected.
         if let Ok(md) = std::fs::symlink_metadata(&noa_dir) {
             if md.file_type().is_symlink() {
@@ -6244,6 +6252,69 @@ mod tests {
             !text.contains(TOKEN),
             "the JoinError wrapped the bearer: {text}"
         );
+    }
+
+    /// Regression (W285, S2-2): on a repository initialized standalone and
+    /// bound to git afterwards, the pull spill must land in the store that
+    /// exists (`.noa/pull-tmp`). `Journal::new` used to derive the layout
+    /// from the current `.git/` and `create_dir_all` a bare `.git/noa/pull-tmp`,
+    /// and that empty shell then won `Repository::open`'s parasitic-first
+    /// lookup and failed the pull with "missing noa.redb".
+    #[test]
+    fn journal_uses_the_existing_standalone_store_under_a_later_git_dir() {
+        let root = tempfile::TempDir::new().unwrap();
+        crate::repo::Repository::init(root.path()).unwrap();
+        let standalone = root.path().join(crate::repo::NOA_DIR_NAME);
+        let output = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(root.path())
+            .output()
+            .expect("git init failed");
+        assert!(output.status.success());
+
+        let tok = Secret(TOKEN.to_string());
+        let journal = Journal::new(&tok, root.path()).unwrap();
+
+        assert!(
+            journal.spill_dir.starts_with(&standalone),
+            "the spill must live in the existing standalone store, got {}",
+            journal.spill_dir.display()
+        );
+        assert!(
+            journal.spill_dir.exists(),
+            "the per-pull spill directory must have been created"
+        );
+        assert!(
+            !root.path().join(".git/noa").exists(),
+            "Journal::new must NOT conjure a parasitic store"
+        );
+        // The whole point: the repository still opens afterwards.
+        let opened = crate::repo::Repository::open(root.path())
+            .expect("open() must still find the real store after a pull journal");
+        assert_eq!(opened.noa_dir, standalone);
+        assert!(opened.read_head().is_ok());
+    }
+
+    /// The fallback on a root with no repository at all is the standalone
+    /// layout — never a parasitic `.git/noa`, even when `.git/` exists.
+    #[test]
+    fn journal_without_a_repository_falls_back_to_standalone() {
+        let root = tempfile::TempDir::new().unwrap();
+        let output = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(root.path())
+            .output()
+            .expect("git init failed");
+        assert!(output.status.success());
+
+        let tok = Secret(TOKEN.to_string());
+        let journal = Journal::new(&tok, root.path()).unwrap();
+        assert_eq!(
+            journal.spill_dir.parent().unwrap(),
+            root.path().join(crate::repo::NOA_DIR_NAME).join(SPILL_DIR),
+            "no store + .git/ -> standalone, not parasitic"
+        );
+        assert!(!root.path().join(".git/noa").exists());
     }
 
     /// R2 pin: the journal is FILE-backed, not an in-memory buffer: capturing a

@@ -51,11 +51,16 @@ pub fn handle_handshake_request(
         }
     }
 
-    let noa_dir = crate::repo::Repository::resolve_noa_dir(workspace_root);
+    // Resolve the layout the repository actually has, not the one the root
+    // would get today. `resolve_noa_dir` keys on the current presence of
+    // `.git/`, so a workspace initialized standalone (`.noa/`) and bound to
+    // git afterwards made this handshake think it was uninitialized and
+    // plant a second, empty `.git/noa` that shadowed the real store.
+    let noa_dir = crate::repo::Repository::locate_noa_dir(workspace_root);
     let mut noa_initialized = false;
     let mut gitignore_updated = false;
 
-    if noa_dir.exists() {
+    if let Some(noa_dir) = noa_dir {
         let is_parasitic = noa_dir.starts_with(workspace_root.join(".git"));
         let gitignore_path = workspace_root.join(".gitignore");
         if is_parasitic {
@@ -267,6 +272,79 @@ mod tests {
     }
 
     const TEST_TOKEN: &str = "test-token-for-tests";
+
+    /// Regression (W285, S2-1): a workspace initialized standalone and bound
+    /// to git afterwards must handshake as *already initialized*. The
+    /// handshake used to derive the layout from the current `.git/`, miss
+    /// the standalone store, and plant an empty parasitic `.git/noa` on top
+    /// of the real one while reporting `noa_initialized=true`.
+    ///
+    /// The handshake reports the current branch, so the fixture needs one
+    /// commit for HEAD; hooks are disabled for it because the workspace's
+    /// global pre-commit gate fail-closes on a throwaway repo it cannot
+    /// identify, which is unrelated to the layout question under test.
+    #[test]
+    fn test_handle_handshake_reuses_standalone_store_under_later_git_dir() {
+        let tmp = TempDir::new().unwrap();
+        crate::repo::Repository::init(tmp.path()).unwrap();
+        let standalone = tmp.path().join(".noa");
+        assert!(standalone.is_dir(), "standalone store must exist first");
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "test@test.com"],
+            &["config", "user.name", "test"],
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(tmp.path())
+                .output()
+                .expect("git failed");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let req = RequestNoaHandshake {
+            workspace_id: "test-ws".to_string(),
+            remote_name: "origin".to_string(),
+            remote_path: tmp.path().display().to_string(),
+            token: Some(TEST_TOKEN.to_string()),
+        };
+        let resp = handle_handshake_request(tmp.path(), &req, TEST_TOKEN).unwrap();
+
+        assert!(
+            !resp.noa_initialized,
+            "the existing standalone store must be recognized, not re-initialized"
+        );
+        assert!(
+            !resp.gitignore_updated,
+            "a standalone init already manages .gitignore; nothing to add"
+        );
+        assert!(
+            !tmp.path().join(".git/noa").exists(),
+            "the handshake must NOT plant a parasitic store over the real one"
+        );
+        assert!(
+            standalone.join(crate::repo::DB_NAME).exists(),
+            "the real store must still be there"
+        );
+        // And the real store is the one that opens.
+        assert_eq!(
+            crate::repo::Repository::open(tmp.path()).unwrap().noa_dir,
+            standalone
+        );
+    }
 
     #[test]
     fn test_handle_handshake_creates_noa() {
