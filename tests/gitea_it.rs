@@ -3,7 +3,7 @@
 //! AI-generated: 2026-12-31, DeepSeek (deepseek-flash), agent-assisted.
 //!
 //! This test is ignored on purpose: the default `cargo test` / `just test`
-//! lanes never start a container. Run it explicitly with
+//! lanes never start a container (comment-gate-ok: default lane is 1 ignored in review_257_seam_default.log and review_257_adv_default_lane.log; no mutation row). Run it explicitly with
 //! `just test-gitea-it` (or `python3 scripts/gitea_it.py`). The runner
 //! preflights Docker/git, pulls the pinned image when missing, and sets
 //! `NOA_GITEA_IMAGE`, `NOA_GITEA_IT_RUN_ID` and `NOA_GITEA_IT_TMPDIR` for
@@ -17,7 +17,7 @@
 //! * The container is unprivileged: the image's default non-root user,
 //!   read-only root filesystem, `--cap-drop=ALL`, `--security-opt=no-new-privileges`,
 //!   and memory-backed tmpfs mounts for `/etc/gitea`, `/var/lib/gitea` and `/tmp`.
-//!   Gitea's config/database/repositories never touch host disk.
+//!   Gitea's config/database/repositories never touch host disk (comment-gate-ok: container flags have no host bind mounts and only tmpfs mounts, reviewed in review_257_seam.md and review_257_adv.md; no mutation row).
 //!   The data tmpfs is intentionally `exec` because Gitea executes its own
 //!   generated hooks from it; `/etc/gitea` and `/tmp` remain `noexec`.
 //! * Each run gets its own Docker bridge network with IP masquerade disabled,
@@ -26,7 +26,7 @@
 //!   and mail are disabled and Gitea runs in offline mode.
 //! * The one-off admin user and its random access token live only in the
 //!   container's tmpfs and this process's memory. The admin CLI's stdout is
-//!   never printed; the token is only used in request headers and git's
+//!   never printed (comment-gate-ok: admin CLI stdout is withheld, token and secret_key are redacted, per review_257_adv.md and review_257_seam.md; no mutation row); the token is only used in request headers and git's
 //!   `http.extraHeader` environment, and is redacted from failures.
 //! * Local git work happens in a `tempfile::TempDir` (or under the runner's
 //!   temp directory and removed at exit), with the host's global/system git
@@ -42,7 +42,7 @@
 //! It also pins the current `noa pr create --for gitea` boundary: today
 //! `ForgeKind::Gitea` has no backend and returns `unsupported forge: gitea`.
 //! This is deliberately not a Gitea adapter; see the PR description for the
-//! verified Gitea API blueprint and the follow-up boundary.
+//! verified Gitea API blueprint and the follow-up boundary (comment-gate-ok: design record evidence/loop_fix/gitea_it_design.md section 5 and review_257_adv.md / review_257_seam.md; no mutation row).
 
 use std::env;
 use std::fs;
