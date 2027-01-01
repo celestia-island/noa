@@ -551,6 +551,10 @@ const messages: Record<string, string> = {
   "noa::connect.failed": "서버가 연결을 거부했습니다. 주소와 토큰을 확인하세요.",
   "noa::connect.help": "관리자는 서버의 사용자 관리에서 토큰을 발급합니다.",
 
+  // The relay login card (the family's central login; see views/ConnectView).
+  "noa::connect.relayTitle": "noa에 로그인",
+  "noa::connect.relaySubtitle": "Celestia 중앙 로그인을 사용합니다. 완료되면 이 페이지로 돌아옵니다.",
+
   // ── roles ─────────────────────────────────────────────────────────
   "noa::roles.title": "역할",
   "noa::roles.subtitle": "이 서버가 부여하는 세 가지 전역 역할과 각 역할을 보유한 계정 수입니다.",

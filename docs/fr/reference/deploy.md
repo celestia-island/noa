@@ -19,8 +19,31 @@ Forme de déploiement de noa-server : binaire unique + base redb unique + unité
 | `NOA_MIRROR_SCRATCH_DIR` | racine du scratch (ex. `/var/lib/noa/mirror-cache`) |
 | `NOA_MIRROR_GH_TOKEN` | identifiants d'écriture GitHub du reflux / canary (nom par défaut de token_env) |
 | `NOA_MIRROR_GH_TOKEN_ENV` | nom de la variable d'environnement qui remplace les identifiants (par défaut : la précédente) |
+| `AUTH_RELAY_ISSUER` | **Porte de connexion (relay).** Le site de connexion central (la source relais de la famille). Définir un `AUTH_RELAY_*` fait passer la console de la carte à jeton à la carte de connexion centrale.
+| `AUTH_RELAY_CLIENT_ID` | l'id client de cette instance auprès de la source |
+| `AUTH_RELAY_CLIENT_SECRET` | facultatif ; absent = client public (PKCE est alors la seule preuve) |
+| `AUTH_RELAY_REDIRECT_URL` | la page d'arrivée de la console où la source renvoie le navigateur ; son chemin doit finir par `/callback` (la console noa écoute sur `/oauth/callback`) |
+| `AUTH_RELAY_AUTHORIZE_URL` / `_TOKEN_URL` / `_USERINFO_URL` | **requis** : noa n'effectue aucune découverte OIDC — les points de terminaison authorize et token doivent être donnés explicitement, sinon le serveur refuse de démarrer |
+| `AUTH_RELAY_SCOPES` | séparés par des espaces, par défaut `openid profile email` |
+| `AUTH_RELAY_RETURN_PARAM` | par défaut `return_to` |
+| `AUTH_RELAY_RETURN_ORIGINS` | origines exactes séparées par des virgules vers lesquelles l'adresse de retour peut pointer ; jamais vide |
+| `NOA_AUTH_RELAY_DEFAULT_ROLE` | rôle d'une NOUVELLE identité relay une fois la table d'utilisateurs non vide (`admin`\|`operator`\|`reader`, par défaut `reader`) ; le premier utilisateur relay d'une table vide démarre en `admin` |
 
 Les identifiants ne vont que sur le plan de déploiement (env 0600 / systemd LoadCredential), jamais dans la base, l'arbre git ou la documentation.
+
+## Porte de connexion (relay / token)
+
+La porte de connexion de la console a deux formes, et c'est le **serveur** qui décide laquelle, en publiant le `LoginPolicy` de kirino sur `GET /api/auth/methods` (sans authentification — le navigateur doit connaître la porte avant de détenir un identifiant) :
+
+- **token** (aucun `AUTH_RELAY_*` défini) : la carte de connexion propre à la console — adresse du serveur + un jeton émis par un administrateur (`users.create`). Le document est `local` avec un canal par mot de passe.
+- **relay** (`AUTH_RELAY_*` défini) : la carte de connexion centrale de la famille — UNE ligne « Celestia » sur le `HkLoginFlow` de hikari, exactement la carte de a.celestia.world et des autres consoles relayées. Le document est `relay` (`password: false`, aucune méthode, `relay: { entry, return_param }`).
+
+Le trajet navigateur du relay : le clic envoie le navigateur sur l'entrée propre du serveur `GET /api/auth/relay/begin?return_to=<chemin de la console>` (chemins de même origine uniquement), qui parke un `state` à usage unique + un vérificateur PKCE S256 + un nonce côté serveur, lie la tentative à ce navigateur via le cookie HttpOnly `noa_oauth_flow`, et redirige vers le point de terminaison authorize du site central. Le site central renvoie le navigateur sur la route SPA d'arrivée de la console `GET /oauth/callback?code=…&state=…` (`AUTH_RELAY_REDIRECT_URL` ; la porte d'entrée statique y répond par le bundle). Cette page appelle la face API `GET /api/auth/relay/callback` (le cookie de liaison voyage avec), qui dépense le state, vérifie la liaison, échange le code et lit l'identité — tout cela est le cœur de protocole de kirino, rien d'écrit à la main — la mappe sur une ligne utilisateur clé par la partie locale de l'e-mail garanti par le relay, et répond avec un jeton de registre émis et le chemin d'arrivée.
+
+- Les trois routes vivent HORS de la couche bearer, à côté de `/api/health` ; toute autre route garde le mur bearer. `/api/health` rapporte la posture comme `"auth": "relay" | "token"`.
+- **Rôles** : la première identité relay d'une table d'utilisateurs VIDE démarre en `admin` ; chacune ensuite prend `NOA_AUTH_RELAY_DEFAULT_ROLE` (par défaut `reader`). Une ligne existante garde son rôle entre reconnexions (le jeton tourne). `NOA_API_TOKEN` reste l'identifiant machine.
+- Une configuration relay INCOMPLÈTE est une erreur de démarrage nommant la variable — jamais un repli silencieux vers la carte à jeton.
+- La porte d'entrée statique doit servir `/oauth/callback` avec le bundle de la console (le repli SPA du vhost nginx le fait déjà) et proxyser `/api/` vers noa-server ; le cookie de liaison a besoin de `X-Forwarded-Proto: https` depuis le proxy pour porter `Secure`.
 
 ## Unité systemd
 

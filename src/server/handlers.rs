@@ -77,6 +77,11 @@ pub struct AppState {
     /// binary owns ONE `AppState`, so one pool per process; tests get one
     /// per fixture, which keeps them from starving each other.
     pub diff_file_slots: Arc<tokio::sync::Semaphore>,
+    /// The login door (relay or token), read once from the environment by
+    /// the server binary. `None` = a construction that never consulted the
+    /// environment (tests, in-memory builds): the door then reports the
+    /// token posture and the relay routes answer `not_configured`.
+    pub relay: Option<crate::server::auth_relay::RelayDoor>,
 }
 
 impl AppState {
@@ -109,7 +114,14 @@ impl AppState {
             rate_limiter: RateLimiter::new(1000, 60),
             github_broker: None,
             mirror_config: crate::server::mirror::MirrorConfig::default(),
+            relay: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_relay_door(mut self, door: Option<crate::server::auth_relay::RelayDoor>) -> Self {
+        self.relay = door;
+        self
     }
 
     #[must_use]

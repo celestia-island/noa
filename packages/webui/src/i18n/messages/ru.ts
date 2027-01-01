@@ -551,6 +551,10 @@ const messages: Record<string, string> = {
   "noa::connect.failed": "Сервер отклонил подключение. Проверьте адрес и токен.",
   "noa::connect.help": "Администратор выдаёт токены в разделе управления пользователями на сервере.",
 
+  // The relay login card (the family's central login; see views/ConnectView).
+  "noa::connect.relayTitle": "Войти в noa",
+  "noa::connect.relaySubtitle": "Используется центральный вход Celestia. После входа вы вернётесь на эту страницу.",
+
   // ── roles ─────────────────────────────────────────────────────────
   "noa::roles.title": "Роли",
   "noa::roles.subtitle": "Три глобальные роли, которые выдаёт этот сервер, и число учётных записей с каждой из них.",

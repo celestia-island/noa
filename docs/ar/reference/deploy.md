@@ -22,9 +22,32 @@
 | `NOA_MIRROR_SCRATCH_DIR` | جذر scratch (مثل `/var/lib/noa/mirror-cache`) |
 | `NOA_MIRROR_GH_TOKEN` | بيانات كتابة GitHub للـ back-flow / canary (اسم token_env الافتراضي) |
 | `NOA_MIRROR_GH_TOKEN_ENV` | يغيّر اسم متغير البيانات (الافتراضي هو السطر أعلاه) |
+| `AUTH_RELAY_ISSUER` | **باب تسجيل الدخول (relay).** موقع تسجيل الدخول المركزي (مصدر الترحيل للعائلة). تعيين أي `AUTH_RELAY_*` يحوّل وحدة التحكم من بطاقة الرمز إلى بطاقة تسجيل الدخول المركزي.
+| `AUTH_RELAY_CLIENT_ID` | معرّف العميل المسجّل لهذه النسخة لدى المصدر |
+| `AUTH_RELAY_CLIENT_SECRET` | اختياري؛ الغياب = عميل عام (وعندها يكون PKCE هو الدليل الوحيد) |
+| `AUTH_RELAY_REDIRECT_URL` | صفحة هبوط وحدة التحكم التي يعيد إليها المصدر المتصفح؛ يجب أن ينتهي مسارها بـ `/callback` (وحدة تحكم noa تستمع على `/oauth/callback`) |
+| `AUTH_RELAY_AUTHORIZE_URL` / `_TOKEN_URL` / `_USERINFO_URL` | **مطلوبة**: لا يجري noa أي اكتشاف OIDC — يجب إعطاء نقطتَي authorize وtoken صراحةً، وإلا رفض الخادم الإقلاع |
+| `AUTH_RELAY_SCOPES` | مفصولة بمسافات، الافتراضي `openid profile email` |
+| `AUTH_RELAY_RETURN_PARAM` | الافتراضي `return_to` |
+| `AUTH_RELAY_RETURN_ORIGINS` | مصادر دقيقة مفصولة بفواصل يمكن لعنوان العودة أن يشير إليها؛ لا تترك فارغة أبدًا |
+| `NOA_AUTH_RELAY_DEFAULT_ROLE` | الدور الذي يحصل عليه هوية relay **جديدة** عندما يكون جدول المستخدمين غير فارغ (`admin`\|`operator`\|`reader`، الافتراضي `reader`)؛ أول مستخدم relay على جدول فارغ يُقَاد كـ `admin` |
 
 بيانات الاعتماد تعيش فقط في مستوى النشر (env 0600 / systemd LoadCredential) —
 أبداً في قاعدة بيانات أو شجرة git أو مستند.
+
+## باب تسجيل الدخول (relay / token)
+
+لباب تسجيل الدخول في وحدة التحكم شكلان، و**الخادم** هو من يقرر أيهما عبر نشر `LoginPolicy` الخاص بـ kirino على `GET /api/auth/methods` (بدون مصادقة — على المتصفح أن يعرف الباب قبل أن يحمل بيانات اعتماد):
+
+- **token** (لم يُضبط أي `AUTH_RELAY_*`): بطاقة الاتصال الخاصة بوحدة التحكم — عنوان الخادم + رمز أصدره مسؤول (`users.create`). المستند `local` مع قناة كلمة مرور.
+- **relay** (`AUTH_RELAY_*` مضبوط): بطاقة تسجيل الدخول المركزي للعائلة — صف «Celestia» واحد على `HkLoginFlow` من hikari، تمامًا كبطاقة a.celestia.world وبقية وحدات التحكم المُرحَّلة. المستند `relay` (`password: false`، بلا methods، `relay: { entry, return_param }`).
+
+مسار المتصفح في relay: النقر يرسل المتصفح إلى مدخل الخادم نفسه `GET /api/auth/relay/begin?return_to=<مسار وحدة التحكم>` (مسارات نفس الأصل فقط)، حيث يركّن الخادم `state` لمرة واحدة + مُتحقِّق PKCE S256 + nonce، ويربط المحاولة بهذا المتصفح عبر cookie HttpOnly `noa_oauth_flow`، ويعيد التوجيه إلى نقطة authorize في الموقع المركزي. يعيد الموقع المركزي المتصفح إلى مسار الهبوط SPA في وحدة التحكم `GET /oauth/callback?code=…&state=…` (`AUTH_RELAY_REDIRECT_URL`؛ الباب الأمامي الثابت يجيب عليه بالحُزمة). تستدعي تلك الصفحة وجهة API `GET /api/auth/relay/callback` (cookie الربط يرافقها)، التي تُنفق state وتتحقق من الربط وتستبدل الرمز وتقرأ الهوية — كل ذلك نواة بروتوكول kirino، لا شيء مكتوب يدويًا — ثم تعرضها على صف مستخدم مفتاحه الجزء المحلي من البريد الذي كفله relay، وتجيب برمز سجل صادر ومسار الهبوط.
+
+- المسارات الثلاثة تعيش خارج طبقة bearer بجوار `/api/health`؛ وكل مسار آخر يحتفظ بجدار bearer. يُبلِّغ `/api/health` عن الوضع باعتباره `"auth": "relay" | "token"`.
+- **الأدوار**: أول هوية relay على جدول مستخدمين فارغ تُقاد كـ `admin`؛ وكل هوية لاحقة تأخذ `NOA_AUTH_RELAY_DEFAULT_ROLE` (الافتراضي `reader`). الصف الموجود يحتفظ بدوره عبر إعادة تسجيل الدخول (يدور الرمز). يبقى `NOA_API_TOKEN` بيانات اعتماد الآلة.
+- تكوين relay **غير المكتمل** خطأ إقلاع يسمّي المتغير — لا تراجع صامت إلى بطاقة الرمز أبدًا.
+- على الباب الأمامي الثابت أن يخدم `/oauth/callback` بحُزمة وحدة التحكم (fallback SPA في vhost nginx يفعل ذلك بالفعل) وأن يمرّر `/api/` إلى noa-server؛ وتحتاج cookie الربط إلى `X-Forwarded-Proto: https` من الوكيل لتحمل `Secure`.
 
 ## وحدة systemd
 
