@@ -38,6 +38,9 @@ describe("the relay callback landing", () => {
     // Fake timers from the start: the view arms its 900 ms success hold
     // DURING mount (after the exchange resolves), so a timer installed
     // before fake timers took over would never advance.
+    // comment-gate-ok: this is a vitest fake-timer ordering note about the
+    // test harness itself, not a claim about product behaviour — the hold
+    // timer's effect is pinned by the two landing cases below (MUT:M4).
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     assign = vi.fn();
     Object.defineProperty(window.location, "assign", { value: assign, configurable: true });

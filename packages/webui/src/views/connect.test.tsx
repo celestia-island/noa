@@ -22,9 +22,13 @@ import { installNoaI18n } from "@/i18n";
 //   * the policy document decides which card mounts — `relay` renders the
 //     ONE "Celestia" row on hikari's `HkLoginFlow` (never the token form),
 //     `local` keeps the token card (never a half-mounted flow);
+//     MUT:M5 — disabling the relay branch turns exactly the three relay
+//     cases below red and leaves the token-card case green.
 //   * a relay click is a FULL navigation to the server's relay entry with the
 //     console's own hash route as the return address (only when same-origin),
 //     derived once at discovery time;
+//     MUT:M3 — dropping `relayBeginHref`'s same-origin guard turns the
+//     "disarms the row" case red.
 //   * the callback exchange hands `code`+`state` to the API face with the
 //     binding cookie riding along, stores the token the way the connect card
 //     does, and refuses a landing the server did not vouch as same-origin.
