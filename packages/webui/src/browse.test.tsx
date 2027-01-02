@@ -1067,7 +1067,7 @@ describe("merge request discussion", () => {
       expect(wrapper.text()).toContain("first!");
       // An empty draft keeps the submit disabled.
       expect(button(wrapper, "Comment")!.attributes("disabled")).toBeDefined();
-      const textarea = wrapper.find("textarea");
+      const textarea = wrapper.find(".noa-comment-composer:not(.noa-thread-start):not(.noa-thread-reply) textarea");
       await textarea.setValue("  second  ");
       await textarea.trigger("keydown", { key: "Enter" });
       await settle();
@@ -1077,7 +1077,7 @@ describe("merge request discussion", () => {
       const bodies = wrapper.findAll(".noa-comment .noa-prose").map((node) => node.text());
       expect(bodies).toEqual(["first!", "second"])
       expect(wrapper.findAll(".noa-comment-author").map((node) => node.text())).toEqual(["bob", "ada"]);
-      expect((wrapper.find("textarea").element as HTMLTextAreaElement).value).toBe("");
+      expect((wrapper.find(".noa-comment-composer:not(.noa-thread-start):not(.noa-thread-reply) textarea").element as HTMLTextAreaElement).value).toBe("");
     } finally {
       wrapper.unmount();
     }
@@ -1187,7 +1187,7 @@ describe("merge request discussion", () => {
     const { wrapper } = await mountAs({ name: "robin", role: "reader" }, "/merge-requests/7?tab=discussion");
     try {
       expect(wrapper.text()).toContain("Discussion is read-only for your role.");
-      expect(wrapper.find("textarea").exists()).toBe(false);
+      expect(wrapper.find(".noa-comment-composer:not(.noa-thread-start):not(.noa-thread-reply) textarea").exists()).toBe(false);
       expect(button(wrapper, "Comment")).toBeUndefined();
       expect(button(wrapper, "Approve")).toBeUndefined();
       expect(button(wrapper, "Request changes")).toBeUndefined();
@@ -1245,19 +1245,19 @@ describe("merge request discussion", () => {
     };
     const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
     try {
-      const textarea = wrapper.find("textarea");
+      const textarea = wrapper.find(".noa-comment-composer:not(.noa-thread-start):not(.noa-thread-reply) textarea");
       await textarea.setValue("once");
       await textarea.trigger("keydown", { key: "Enter" });
       await settle();
       expect(hub.calls("prs.comments.create")).toHaveLength(1);
       // In flight: the composer and the submit are disabled, and the button
       // says so.
-      expect(wrapper.find("textarea").attributes("disabled")).toBeDefined();
+      expect(wrapper.find(".noa-comment-composer:not(.noa-thread-start):not(.noa-thread-reply) textarea").attributes("disabled")).toBeDefined();
       const posting = button(wrapper, "Posting…")!;
       expect(posting).toBeTruthy();
       expect(posting.attributes("disabled")).toBeDefined();
       // Enter again and click the submit: still the one call.
-      await wrapper.find("textarea").trigger("keydown", { key: "Enter" });
+      await wrapper.find(".noa-comment-composer:not(.noa-thread-start):not(.noa-thread-reply) textarea").trigger("keydown", { key: "Enter" });
       await posting.trigger("click");
       await settle();
       expect(hub.calls("prs.comments.create")).toHaveLength(1);
@@ -1289,7 +1289,7 @@ describe("merge request discussion", () => {
     };
     const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
     try {
-      const textarea = wrapper.find("textarea");
+      const textarea = wrapper.find(".noa-comment-composer:not(.noa-thread-start):not(.noa-thread-reply) textarea");
       await textarea.setValue("twice?");
       const element = textarea.element as HTMLTextAreaElement;
       element.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
@@ -1348,7 +1348,7 @@ describe("merge request discussion", () => {
         // Not the role note: the state is why.
         expect(wrapper.text()).toContain("The request is no longer open, so the discussion is read-only.");
         expect(wrapper.text()).not.toContain("for your role");
-        expect(wrapper.find("textarea").exists()).toBe(false);
+        expect(wrapper.find(".noa-comment-composer:not(.noa-thread-start):not(.noa-thread-reply) textarea").exists()).toBe(false);
         expect(button(wrapper, "Comment")).toBeUndefined();
         expect(button(wrapper, "Approve")).toBeUndefined();
         expect(button(wrapper, "Request changes")).toBeUndefined();
@@ -1506,7 +1506,7 @@ describe("merge request discussion", () => {
       wrapper.unmount();
     }
   });
-  it("hides PR-level threads and shows the empty copy when none is anchored", async () => {
+  it("draws PR-level threads beside anchored ones, request-level first", async () => {
     const prLevel: PrThread = {
       id: 9,
       anchor: null,
@@ -1518,27 +1518,17 @@ describe("merge request discussion", () => {
     hub.respond = threadsResponder(() => [OPEN_THREAD, prLevel]);
     const mixed = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
     try {
-      // The anchored thread renders; the PR-level one is hidden, not drawn
-      // as a second shape.
-      expect(mixed.wrapper.findAll(".noa-thread")).toHaveLength(1);
-      expect(mixed.wrapper.text()).toContain("src/lib.rs:12");
-      expect(mixed.wrapper.text()).not.toContain("pr-level note");
+      // Both threads render (nothing is dropped any more); the request-level
+      // one comes first under its own label, the anchored one keeps path:line.
+      expect(mixed.wrapper.findAll(".noa-thread")).toHaveLength(2);
+      const anchors = mixed.wrapper.findAll(".noa-thread-anchor").map((el) => el.text());
+      expect(anchors[0]).toBe("Request-level");
+      expect(anchors[1]).toBe("src/lib.rs:12");
+      expect(mixed.wrapper.text()).toContain("pr-level note");
     } finally {
       mixed.wrapper.unmount();
     }
-    hub.respond = threadsResponder(() => [prLevel]);
-    const empty = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
-    try {
-      expect(empty.wrapper.findAll(".noa-thread")).toHaveLength(0);
-      expect(empty.wrapper.text()).toContain("Threads");
-      expect(empty.wrapper.text()).toContain("No threads yet.");
-      expect(empty.wrapper.find(".noa-threads").exists()).toBe(false);
-      expect(empty.wrapper.text()).not.toContain("pr-level note");
-    } finally {
-      empty.wrapper.unmount();
-    }
   });
-
   it("shows the thread to a reader and a closed request without the write controls", async () => {
     hub.respond = threadsResponder(() => [OPEN_THREAD]);
     const reader = await mountAs({ name: "robin", role: "reader" }, "/merge-requests/7?tab=discussion");
@@ -1704,6 +1694,89 @@ describe("merge request discussion", () => {
       expect(button(wrapper, "Resolve")).toBeTruthy();
     } finally {
       wrapper.unmount();
+    }
+  });
+
+  // ── request-level threads (`anchor: null`) ───────────────────────────
+  // The server has taken `anchor: null` since the thread store landed; the
+  // card used to hide such threads because nothing could OPEN one. The
+  // composer at the top of the thread list does now, and the list draws them
+  // first with a request-level label instead of a path:line.
+  const REQUEST_POST: PrPost = { seq: 1, author: "bob", body: "overall: ship it", created_us: 1_700_000_000_000_000 };
+  const REQUEST_THREAD: PrThread = {
+    id: 2,
+    anchor: null,
+    posts: [REQUEST_POST],
+    resolved_by: null,
+    resolved_us: null,
+    created_us: 1_700_000_000_000_000,
+  };
+
+  it("draws a request-level thread first, labelled, and never outdated", async () => {
+    hub.respond = threadsResponder(() => [OPEN_THREAD, REQUEST_THREAD]);
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      const anchors = wrapper.findAll(".noa-thread-anchor").map((el) => el.text());
+      // MUT:request-level-first — dropping the null-anchor arm of the sort
+      // leaves the anchored thread first and this order red.
+      expect(anchors[0]).toBe("Request-level");
+      expect(anchors[1]).toBe("src/lib.rs:12");
+      // The request-level thread carries no outdated pill (it points at no
+      // tree), the anchored one may.
+      const first = wrapper.findAll(".noa-thread")[0]!;
+      expect(first.find(".hk-status-pill-warn").exists()).toBe(false);
+      expect(first.text()).toContain("overall: ship it");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("opens a request-level thread from the composer with anchor null", async () => {
+    let threads: PrThread[] = [];
+    hub.respond = (call) => {
+      if (call.method === "prs.threads.create") {
+        const params = call.params as { number: number; body: string; anchor: unknown };
+        threads = [{ ...REQUEST_THREAD, id: 3, posts: [{ ...REQUEST_POST, author: "ada", body: params.body }] }];
+        return threads[0];
+      }
+      return threadsResponder(() => threads)(call);
+    };
+    const { wrapper } = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      const field = wrapper.find(".noa-thread-start textarea");
+      expect(field.exists()).toBe(true);
+      await field.setValue("about the whole thing");
+      await button(wrapper, "Post thread")!.trigger("click");
+      await settle();
+      // The wire shape the server accepts for a PR-level thread: the anchor
+      // is `null`, never an empty object.
+      // MUT:anchor-null-on-wire — sending `undefined` or `{}` here goes red.
+      expect(hub.calls("prs.threads.create").map((call) => call.params)).toEqual([
+        { number: 7, body: "about the whole thing", anchor: null },
+      ]);
+      expect(wrapper.find(".noa-thread").text()).toContain("about the whole thing");
+      expect(hub.count("prs.threads.list")).toBe(2);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("offers no request-level composer to a reader or on a closed request", async () => {
+    hub.respond = threadsResponder(() => []);
+    const reader = await mountAs({ name: "bob", role: "reader" }, "/merge-requests/7?tab=discussion");
+    try {
+      expect(reader.wrapper.find(".noa-thread-start").exists()).toBe(false);
+      expect(hub.count("prs.threads.create")).toBe(0);
+    } finally {
+      reader.wrapper.unmount();
+    }
+    // MUT:composer-gate — removing the `canWrite` guard draws it for a reader.
+    hub.respond = (call) => (call.method === "prs.get" ? MERGED_MR : threadsResponder(() => [])(call));
+    const closed = await mountAs({ name: "ada", role: "operator" }, "/merge-requests/7?tab=discussion");
+    try {
+      expect(closed.wrapper.find(".noa-thread-start").exists()).toBe(false);
+    } finally {
+      closed.wrapper.unmount();
     }
   });
 
