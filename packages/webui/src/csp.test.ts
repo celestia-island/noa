@@ -7,7 +7,6 @@ import skeleton from "../index.html?raw";
 // The Content-Security-Policy baseline the console ships in its own
 // skeleton (L14663 residual: the markdown island is sanitised upstream, the
 // CSP is the second wall). Pinned on the built-page contract:
-//
 //   * the meta is present BEFORE the module script so it governs the first
 //     load, and its directives parse as CSP (every directive has a name and
 //     a source list; no stray ';');
@@ -55,6 +54,9 @@ describe("the console's Content-Security-Policy baseline", () => {
     expect(d.get("font-src")).toEqual(["'self'"]);
   });
 
+  // The policy names no remote origin and keeps exactly one 'unsafe-'
+  // token: dropping 'unsafe-inline' from style-src is the regression this
+  // catches (the three swatches lose their colour), so it is pinned by name.
   it("names no remote origin and carries exactly one 'unsafe-' token (style-src, for the swatches)", () => {
     const d = directives(policy());
     const every = [...d.values()].flat();
