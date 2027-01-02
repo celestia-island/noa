@@ -20,8 +20,31 @@ noa-server 的部署形態：單一執行檔 + 單一 redb 資料庫 + systemd �
 | `NOA_MIRROR_SCRATCH_DIR` | scratch 根目錄（如 `/var/lib/noa/mirror-cache`） |
 | `NOA_MIRROR_GH_TOKEN` | 回流 / canary 的 GitHub 寫入憑證（token_env 預設名） |
 | `NOA_MIRROR_GH_TOKEN_ENV` | 覆寫憑證的環境變數名（預設即上者） |
+| `AUTH_RELAY_ISSUER` | **登入門（relay）。** 中央登入站（家族的轉接源）。設定任一 `AUTH_RELAY_*` 即把主控台從 token 卡切換為中央登入卡。
+| `AUTH_RELAY_CLIENT_ID` | 本實例在轉接源登記的用戶端 id |
+| `AUTH_RELAY_CLIENT_SECRET` | 可選；缺省 = 公公用戶端（則 PKCE 是唯一的證明） |
+| `AUTH_RELAY_REDIRECT_URL` | 轉接源把瀏覽器送回的主控台落地頁；其路徑必須以 `/callback` 結尾（noa 主控台監聽 `/oauth/callback`） |
+| `AUTH_RELAY_AUTHORIZE_URL` / `_TOKEN_URL` / `_USERINFO_URL` | **必填**：noa 不做 OIDC discovery——authorize 與 token 端點必須明確給出，否則伺服器拒絕啟動 |
+| `AUTH_RELAY_SCOPES` | 空格分隔，預設 `openid profile email` |
+| `AUTH_RELAY_RETURN_PARAM` | 預設 `return_to` |
+| `AUTH_RELAY_RETURN_ORIGINS` | 逗號分隔的精確來源，返回位址只可指向其中之一；不可為空 |
+| `NOA_AUTH_RELAY_DEFAULT_ROLE` | 使用者表非空時新 relay 身分取得的角色（`admin`\|`operator`\|`reader`，預設 `reader`）；空表上的第一位 relay 使用者引導為 `admin` |
 
 憑證只進部署面（0600 env / systemd LoadCredential），永不進 DB、git 樹或文件。
+
+## 登入門（relay / token）
+
+主控台的登入門有兩種形態，由**伺服器**決定並透過 `GET /api/auth/methods`（未鑑權——瀏覽器必須先知道門再持有憑據）發布 kirino 的 `LoginPolicy`：
+
+- **token**（未設定 `AUTH_RELAY_*`）：主控台自帶的連接卡——伺服器位址 + 管理員簽發的 token（`users.create`）。文件為 `local`，帶密碼頻道。
+- **relay**（設定了 `AUTH_RELAY_*`）：家族的中央登入卡——hikari `HkLoginFlow` 上僅一行「Celestia」，與 a.celestia.world 及其它 relay 主控台完全一致。文件為 `relay`（`password: false`、無 methods、`relay: { entry, return_param }`）。
+
+relay 瀏覽器回合：點擊把瀏覽器送到伺服器自己的入口 `GET /api/auth/relay/begin?return_to=<主控台路徑>`（只接受同源路徑），伺服器寄存一次性 `state` + PKCE S256 verifier + nonce、用 HttpOnly `noa_oauth_flow` cookie 把本次嘗試綁定到本瀏覽器，並重定向到中央站的 authorize 端點。中央站把瀏覽器送回主控台的 SPA 落地路由 `GET /oauth/callback?code=…&state=…`（`AUTH_RELAY_REDIRECT_URL`；靜態前門以 bundle 應答）。該頁以 fetch 呼叫 API 面 `GET /api/auth/relay/callback`（綁定 cookie 隨行），後者花掉 state、比對綁定、換碼並讀取身分——全部是 kirino 的協定核，沒有任何手寫——再按 relay 擔保的信箱本地部分映射到使用者行，答以簽發的登錄表 token 與落地路徑。
+
+- 三條路由與 `/api/health` 一樣掛在 bearer 層**之外**；其餘所有路由保持 bearer 牆。`/api/health` 以 `"auth": "relay" | "token"` 回報姿態。
+- **角色**：空使用者表上的第一位 relay 身分引導為 `admin`；之後每位取 `NOA_AUTH_RELAY_DEFAULT_ROLE`（預設 `reader`）。既有行在重複登入時保留角色（token 輪換）。`NOA_API_TOKEN` 仍是機器憑據。
+- **不完整**的 relay 設定是啟動錯誤並點名變數——絕不悄悄退回 token 卡。
+- 靜態前門須以主控台 bundle 應答 `/oauth/callback`（nginx vhost 的 SPA fallback 已如此），並把 `/api/` 反代到 noa-server；綁定 cookie 需要代理傳入 `X-Forwarded-Proto: https` 才會帶 `Secure`。
 
 ## systemd 單元
 

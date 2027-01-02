@@ -551,6 +551,10 @@ const messages: Record<string, string> = {
   "noa::connect.failed": "服务器拒绝了连接。请检查地址和令牌。",
   "noa::connect.help": "管理员可在服务器的用户管理中签发令牌。",
 
+  // The relay login card (the family's central login; see views/ConnectView).
+  "noa::connect.relayTitle": "登录 noa",
+  "noa::connect.relaySubtitle": "使用 Celestia 中央登录；完成后会回到本页。",
+
   // ── roles ─────────────────────────────────────────────────────────
   "noa::roles.title": "角色",
   "noa::roles.subtitle": "此服务器授予的三种全局角色，以及每种角色下的账户数量。",

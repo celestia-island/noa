@@ -12,7 +12,9 @@ import {
 import { useT } from "@/i18n";
 import { useProjectsStore } from "@/stores/projects";
 import { useSessionStore } from "@/stores/session";
+import { OAUTH_CALLBACK_ROUTE } from "@/api/auth";
 import ConnectView from "@/views/ConnectView";
+import OAuthCallbackView from "@/views/OAuthCallbackView";
 
 import { AppFooter } from "./app/AppFooter";
 import { AppHeader } from "./app/AppHeader";
@@ -37,6 +39,12 @@ import { ROUTE_META } from "./app/navigation";
  * When no server token is configured the console renders the connection
  * surface INSTEAD of the shell: there is nothing to navigate, and showing
  * an empty console would be the "a pile of empty pages" failure.
+ *
+ * One REAL path is honoured before either: the relay callback landing route
+ * (`/oauth/callback`, see `api/auth`). The central login site returns the
+ * browser there with `?code&state` in the query, and the hash router has no
+ * route for it (the console is hash-routed) — so the shell mounts the
+ * exchange view off `location.pathname`, whatever the hash says.
  */
 export default defineComponent({
   name: "NoaConsoleApp",
@@ -79,6 +87,9 @@ export default defineComponent({
     });
 
     return () => {
+      if (window.location.pathname === OAUTH_CALLBACK_ROUTE) {
+        return <OAuthCallbackView />;
+      }
       if (!session.configured) {
         return <ConnectView />;
       }

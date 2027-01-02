@@ -553,6 +553,10 @@ const messages: Record<string, string> = {
   "noa::connect.failed": "The server refused the connection. Check the address and the token.",
   "noa::connect.help": "An administrator issues tokens from the server's user management.",
 
+  // The relay login card (the family's central login; see views/ConnectView).
+  "noa::connect.relayTitle": "Sign in to noa",
+  "noa::connect.relaySubtitle": "Use the Celestia central login. You will return to this page.",
+
   // ── roles ─────────────────────────────────────────────────────────
   "noa::roles.title": "Roles",
   "noa::roles.subtitle": "The three global roles this server grants, and how many accounts hold each.",

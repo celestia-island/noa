@@ -551,6 +551,10 @@ const messages: Record<string, string> = {
   "noa::connect.failed": "Le serveur a refusé la connexion. Vérifiez l'adresse et le jeton.",
   "noa::connect.help": "Un administrateur émet les jetons depuis la gestion des utilisateurs du serveur.",
 
+  // The relay login card (the family's central login; see views/ConnectView).
+  "noa::connect.relayTitle": "Se connecter à noa",
+  "noa::connect.relaySubtitle": "Utilisez la connexion centrale Celestia. Vous reviendrez sur cette page.",
+
   // ── roles ─────────────────────────────────────────────────────────
   "noa::roles.title": "Rôles",
   "noa::roles.subtitle": "Les trois rôles globaux accordés par ce serveur, et le nombre de comptes qui détiennent chacun d'eux.",

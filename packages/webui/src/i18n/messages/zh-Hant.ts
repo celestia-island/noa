@@ -551,6 +551,10 @@ const messages: Record<string, string> = {
   "noa::connect.failed": "伺服器拒絕了連線。請檢查位址與權杖。",
   "noa::connect.help": "管理員可在伺服器的使用者管理中簽發權杖。",
 
+  // The relay login card (the family's central login; see views/ConnectView).
+  "noa::connect.relayTitle": "登入 noa",
+  "noa::connect.relaySubtitle": "使用 Celestia 中央登入；完成後會回到本頁。",
+
   // ── roles ─────────────────────────────────────────────────────────
   "noa::roles.title": "角色",
   "noa::roles.subtitle": "此伺服器授予的三種全域角色，以及每種角色下的帳戶數量。",

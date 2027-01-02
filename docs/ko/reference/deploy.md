@@ -22,9 +22,32 @@ noa-server의 배포 형태: 바이너리 하나 + redb 데이터베이스 하�
 | `NOA_MIRROR_SCRATCH_DIR` | 스크래치 루트 (예: `/var/lib/noa/mirror-cache`) |
 | `NOA_MIRROR_GH_TOKEN` | 백플로우 / 카나리용 GitHub 쓰기 자격 증명 (기본 `token_env` 이름) |
 | `NOA_MIRROR_GH_TOKEN_ENV` | 자격 증명을 담는 env 변수 이름을 재정의 (기본은 위 행) |
+| `AUTH_RELAY_ISSUER` | **로그인 문(relay).** 중앙 로그인 사이트(가족의 릴레이 소스). `AUTH_RELAY_*` 중 하나라도 설정하면 콘솔이 토큰 카드에서 중앙 로그인 카드로 전환됩니다.
+| `AUTH_RELAY_CLIENT_ID` | 릴레이 소스에 등록한 이 인스턴스의 클라이언트 id |
+| `AUTH_RELAY_CLIENT_SECRET` | 선택. 생략 시 = 공개 클라이언트(PKCE가 유일한 증명) |
+| `AUTH_RELAY_REDIRECT_URL` | 릴레이 소스가 브라우저를 되돌려 보내는 콘솔 착지 페이지. 경로는 `/callback`으로 끝나야 합니다(noa 콘솔은 `/oauth/callback`을 대기) |
+| `AUTH_RELAY_AUTHORIZE_URL` / `_TOKEN_URL` / `_USERINFO_URL` | **필수.** noa는 OIDC discovery를 하지 않습니다. authorize와 token 엔드포인트를 명시하지 않으면 서버가 기동을 거부합니다 |
+| `AUTH_RELAY_SCOPES` | 공백 구분, 기본 `openid profile email` |
+| `AUTH_RELAY_RETURN_PARAM` | 기본 `return_to` |
+| `AUTH_RELAY_RETURN_ORIGINS` | 돌아갈 주소로 허용되는 정확한 origin의 쉼표 구분. 비워 둘 수 없습니다 |
+| `NOA_AUTH_RELAY_DEFAULT_ROLE` | 사용자 테이블이 비어 있지 않을 때 새 relay 정체가 받는 역할(`admin`\|`operator`\|`reader`, 기본 `reader`). 빈 테이블의 첫 relay 사용자는 `admin`으로 부트스트랩됩니다 |
 
 자격 증명은 배포 평면(0600 env / systemd LoadCredential)에만 존재하며,
 DB, git 트리, 문서에는 절대 들어가지 않습니다.
+
+## 로그인 문(relay / token)
+
+콘솔의 로그인 문에는 두 가지 형태가 있으며, 어느 쪽인지는 **서버가** 결정해 `GET /api/auth/methods`(미인증 — 브라우저는 자격 증명을 갖기 전에 문을 알아야 함)에서 kirino의 `LoginPolicy`로 게시합니다:
+
+- **token**(`AUTH_RELAY_*` 미설정): 콘솔 자체 연결 카드 — 서버 주소 + 관리자가 발급한 토큰(`users.create`). 문서는 `local`, 비밀번호 채널 포함.
+- **relay**(`AUTH_RELAY_*` 설정): 가족의 중앙 로그인 카드 — hikari `HkLoginFlow` 위에 「Celestia」 행 하나. a.celestia.world 등 다른 relay 콘솔과 완전히 같은 카드. 문서는 `relay`(`password: false`, methods 없음, `relay: { entry, return_param }`).
+
+relay 브라우저 단계: 클릭은 브라우저를 서버 자체 입구 `GET /api/auth/relay/begin?return_to=<콘솔 경로>`(동일 출처 경로만)로 보냅니다. 서버는 일회용 `state` + PKCE S256 verifier + nonce를 보관하고, HttpOnly `noa_oauth_flow` Cookie로 이 브라우저에 시도를 묶고, 중앙 사이트의 authorize 엔드포인트로 리디렉션합니다. 중앙 사이트는 브라우저를 콘솔의 SPA 착지 라우트 `GET /oauth/callback?code=…&state=…`(`AUTH_RELAY_REDIRECT_URL`; 정적 앞문이 bundle로 응답)로 되돌립니다. 그 페이지는 API 면 `GET /api/auth/relay/callback`을 fetch하고(바인딩 Cookie 동반), API 면은 state를 소비하고 바인딩을 검증하며 코드를 교환해 정체를 읽습니다 — 모두 kirino의 프로토콜 코어, 수작성 없음 — relay가 보증한 이메일의 로컬 부분을 키로 사용자 행에 매핑하고, 발급된 레지스트리 토큰과 착지 경로를 응답합니다.
+
+- 세 라우트는 `/api/health`와 마찬가지로 bearer 층 **바깥**에 있으며, 나머지 모든 라우트는 bearer 벽을 유지합니다. `/api/health`는 자세를 `"auth": "relay" | "token"`로 보고합니다.
+- **역할**: 빈 사용자 테이블의 첫 relay 정체는 `admin`으로 부트스트랩되고, 이후는 `NOA_AUTH_RELAY_DEFAULT_ROLE`(기본 `reader`)를 받습니다. 기존 행은 재로그인에서 역할을 유지합니다(토큰은 교체). `NOA_API_TOKEN`은 여전히 기계 자격 증명입니다.
+- **불완전한** relay 설정은 변수를 지적하는 기동 오류입니다 — 토큰 카드로 조용히 물러나지 않습니다.
+- 정적 앞문은 `/oauth/callback`을 콘솔 bundle로 응답하고(nginx vhost의 SPA 폴백이 이미 그렇습니다) `/api/`를 noa-server로 프록시해야 합니다. 바인딩 Cookie가 `Secure`를 가지려면 프록시의 `X-Forwarded-Proto: https`가 필요합니다.
 
 ## systemd 유닛
 

@@ -1,3 +1,4 @@
+pub mod auth_relay;
 pub mod backup;
 pub mod event_store;
 pub mod git_http;
@@ -215,7 +216,11 @@ pub async fn health(
             "status": "ok",
             "service": "noa-server",
             "version": env!("CARGO_PKG_VERSION"),
-            "auth": if state.api_token.is_empty() { "unconfigured" } else { "token" },
+            "auth": if state.api_token.is_empty() {
+                "unconfigured"
+            } else {
+                auth_relay::posture(state.relay.as_ref())
+            },
         })),
     )
 }
@@ -317,8 +322,15 @@ pub fn router(state: AppState) -> Router {
     // routes that exist when it is called, so mounting the probe on the
     // outside means no later edit to the REST list can put a credential in
     // front of a load balancer's health check.
+    // The login door rides the SAME structural bypass: discovery, the relay
+    // entry and the relay callback can present no bearer token (the
+    // callback's answer IS the credential being minted), so none of them may
+    // sit behind the bearer middleware.
     let probe = Router::new()
         .route("/api/health", get(health))
+        .route(auth_relay::METHODS_PATH, get(auth_relay::methods))
+        .route(auth_relay::RELAY_ENTRY_PATH, get(auth_relay::begin))
+        .route(auth_relay::RELAY_CALLBACK_PATH, get(auth_relay::callback))
         .with_state(state);
     rest.merge(probe)
 }

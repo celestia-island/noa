@@ -551,6 +551,10 @@ const messages: Record<string, string> = {
   "noa::connect.failed": "サーバーが接続を拒否しました。アドレスとトークンを確認してください。",
   "noa::connect.help": "管理者はサーバーのユーザー管理からトークンを発行します。",
 
+  // The relay login card (the family's central login; see views/ConnectView).
+  "noa::connect.relayTitle": "noa にサインイン",
+  "noa::connect.relaySubtitle": "Celestia の中央ログインを使います。完了するとこのページに戻ります。",
+
   // ── roles ─────────────────────────────────────────────────────────
   "noa::roles.title": "ロール",
   "noa::roles.subtitle": "このサーバーが付与する 3 つのグローバルロールと、それぞれを保持するアカウント数。",
