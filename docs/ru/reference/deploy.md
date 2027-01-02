@@ -49,6 +49,29 @@
 - НЕПОЛНАЯ relay-конфигурация — это ошибка запуска с именем переменной — никогда не тихий откат к карточке токена.
 - Статический входной портал должен отдавать `/oauth/callback` бандлом консоли (SPA-fallback vhost nginx уже так делает) и проксировать `/api/` на noa-server; cookie привязки нуждается в `X-Forwarded-Proto: https` от прокси, чтобы нести `Secure`.
 
+## Content-Security-Policy
+
+Консоль поставляет базовую CSP как `<meta http-equiv>` в своём каркасе (`packages/webui/index.html`, закреплено `src/csp.test.ts`):
+
+```
+default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'
+```
+
+- Консоль — **только same-origin** (свои `/assets`, `/api` для REST и WebSocket, favicon), поэтому каждая директива — `'self'`; в сборке нет инлайн-блоков script/style, поэтому `script-src` строгий.
+- `style-src` сохраняет `'unsafe-inline'` ради трёх образцов меток, задающих атрибут `style` из скрипта (`LabelCreateForm`, `LabelsView`, `MrLabels`); это единственный токен `unsafe-` в политике.
+- `connect-src 'self'` покрывает same-origin WebSocket-дозвон (CSP3 сопоставляет self-origin с повышенной схемой для `ws:`/`wss:`).
+
+**Половина заголовка (развёртывание).** Meta-тег не может нести `frame-ancestors` (и игнорирует `report-uri`/`sandbox`), поэтому reverse-proxy перед консолью добавляет полный заголовок — meta остаётся базой на случай развёртывания, которое его забыло. Vhost nginx на daemon (`location /`, отдающая статический bundle):
+
+```nginx
+# внутри блока server, отдающего консоль, только в статической location (location proxy_pass /api/ — ответ самого сервера, CSP не нужен):
+add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
+add_header X-Content-Type-Options "nosniff" always;
+add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+```
+
+`nginx -t && nginx -s reload`; затем в браузере на `https://noa.celestia.world/`: карточка входа рендерится со стилями, в консоли DevTools нет "Refused to …", вход приводит на дашборд (RPC WebSocket handshake прошёл — `connect-src` пройден), документ никем не фреймится (`frame-ancestors`). Откат: убрать две строки `add_header` и перечитать; база meta остаётся в bundle.
+
 ## systemd-юнит
 
 ```ini

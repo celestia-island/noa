@@ -44,6 +44,29 @@ relay のブラウザ工程：クリックはブラウザをサーバー自身�
 - **不完全な** relay 設定は変数名を示す起動エラーです — トークンカードへ黙って退化することは決してありません。
 - 静的フロントドアは `/oauth/callback` をコンソール bundle で応答し（nginx vhost の SPA フォールバックが既にそうしています）、`/api/` を noa-server へプロキシする必要があります。バインド Cookie が `Secure` を持つにはプロキシからの `X-Forwarded-Proto: https` が必要です。
 
+## Content-Security-Policy
+
+コンソールはスケルトンに CSP 基線を `<meta http-equiv>` として同梱します（`packages/webui/index.html`、`src/csp.test.ts` が固定）：
+
+```
+default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'
+```
+
+- コンソールは**同一生成元のみ**（自前の `/assets`、`/api`（REST と WebSocket）、favicon）なので全指令 `'self'`。ビルドにインライン script/style ブロックはなく、`script-src` は厳格です。
+- `style-src` はスクリプトから `style` 属性を設定する 3 つのラベル見本（`LabelCreateForm`、`LabelsView`、`MrLabels`）のため `'unsafe-inline'` を保持；ポリシー内で唯一の `unsafe-` です。
+- `connect-src 'self'` は同一生成元の WebSocket ダイヤルをカバーします（CSP3 は `ws:`/`wss:` にスキーム昇格後の self origin で一致）。
+
+**ヘッダ半分（デプロイ側）。** meta タグは `frame-ancestors` を運べず（`report-uri`/`sandbox` も無視）、コンソール前のリバースプロキシが完全なヘッダを追加します——meta は付け忘れたデプロイの基線として残します。daemon nginx vhost（静的バンドルを配る `location /`）：
+
+```nginx
+# コンソールを配る server ブロック内、静的 location のみ（/api/ の proxy_pass location はサーバー自身の応答で CSP 不要）：
+add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
+add_header X-Content-Type-Options "nosniff" always;
+add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+```
+
+`nginx -t && nginx -s reload`；その後ブラウザで `https://noa.celestia.world/`：サインインカードがスタイル付きで描画され、DevTools に "Refused to …" がなく、サインインでダッシュボードに着地（RPC WebSocket が升级——`connect-src` 通過）、文書はフレーム化されない（`frame-ancestors`）。ロールバック：`add_header` の 2 行を削って reload；meta 基線はバンドルに残ります。
+
 ## systemd ユニット
 
 ```ini
