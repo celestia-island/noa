@@ -406,14 +406,21 @@ export const MrDiscussion = defineComponent({
       return outdated && anchor.line_text !== "" ? anchor.line_text : null;
     }
 
-    function renderThread(thread: PrThreadSummary, anchor: ThreadAnchor, headTree: string) {
+    // A PR-level thread (`anchor: null`) hangs on the WHOLE request: no
+    // path:line label, never outdated (it points at no tree), drawn above
+    // the anchored ones. The server has accepted `anchor: null` since the
+    // thread store landed; this card used to drop such threads on the
+    // floor because nothing could OPEN one — the composer below does now.
+    function renderThread(thread: PrThreadSummary, anchor: ThreadAnchor | null, headTree: string) {
       const resolved = thread.resolved_by !== null;
-      const outdated = anchor.head_tree !== headTree;
-      const line = anchorLine(anchor, outdated);
+      const outdated = anchor !== null && anchor.head_tree !== headTree;
+      const line = anchor === null ? null : anchorLine(anchor, outdated);
       return (
         <li key={thread.id} class="noa-thread">
           <div class="noa-thread-head">
-            <span class="noa-mono noa-thread-anchor">{anchorLabel(anchor)}</span>
+            <span class={anchor === null ? "noa-thread-anchor" : "noa-mono noa-thread-anchor"}>
+              {anchor === null ? t("mr.threads.requestLevel") : anchorLabel(anchor)}
+            </span>
             {outdated ? <HkStatusPill state="warn" label={t("mr.threads.outdated")} /> : null}
             {resolved ? (
               <HkStatusPill
@@ -502,15 +509,65 @@ export const MrDiscussion = defineComponent({
       );
     }
 
-    function renderThreads(data: Discussion) {
-      // A PR-level thread (`anchor: null`) is not a shape this card draws:
-      // the console never opens one, so it is hidden instead of rendered
-      // second-hand.
-      const threads = data.threads.flatMap((thread) =>
-        thread.anchor === null ? [] : [{ thread, anchor: thread.anchor }],
+    // ── the request-level composer ─────────────────────────────────────
+    const startDraft = ref("");
+    const starting = ref(false);
+
+    /** Open a thread on the WHOLE request (`anchor: null`): the same body
+     *  rule as every comment, no head-tree check (nothing is anchored). */
+    async function startThread(): Promise<void> {
+      const body = startDraft.value.trim();
+      if (!body || starting.value) return;
+      starting.value = true;
+      writeError.value = null;
+      try {
+        await gateway.createThread({ number: props.number, body, anchor: null });
+        startDraft.value = "";
+        await discussion.reload();
+      } catch (error) {
+        writeError.value = toGatewayError(error);
+      } finally {
+        starting.value = false;
+      }
+    }
+
+    function renderStartThread() {
+      if (!canWrite.value) return null;
+      return (
+        <div class="noa-comment-composer noa-thread-start">
+          <HkInput
+            modelValue={startDraft.value}
+            onUpdate:modelValue={(value: string) => { startDraft.value = value; }}
+            label={t("mr.threads.start.placeholder")}
+            hideLabel
+            placeholder={t("mr.threads.start.placeholder")}
+            type="textarea"
+            disabled={starting.value}
+            submitOnEnter={() => {
+              void startThread();
+            }}
+          />
+          <HkButton
+            variant="primary"
+            size="sm"
+            loading={starting.value}
+            disabled={starting.value || startDraft.value.trim().length === 0}
+            onClick={() => { void startThread(); }}
+          >
+            {starting.value ? t("mr.threads.start.posting") : t("mr.threads.start.submit")}
+          </HkButton>
+        </div>
       );
+    }
+
+    function renderThreads(data: Discussion) {
+      // Request-level threads first (they are about the whole request),
+      // then the anchored ones in id order; nothing is dropped.
+      const threads = data.threads.map((thread) => ({ thread, anchor: thread.anchor }));
+      threads.sort((a, b) => Number(b.anchor === null) - Number(a.anchor === null) || a.thread.id - b.thread.id);
       return (
         <HkCard title={t("mr.threads.title")}>
+          {renderStartThread()}
           {!data.threadsComplete ? (
             <p class="noa-muted">{t("mr.threads.truncated", { count: threads.length })}</p>
           ) : null}
