@@ -19,6 +19,9 @@ importers:
       '@celestia-island/plana-rpc-client':
         specifier: ^0.2
         version: 0.2.0
+      '@celestia-island/tairitsu-transport':
+        specifier: ^0.2
+        version: 0.2.0
       pinia:
         specifier: ^4
         version: 4.1.0(@vue/devtools-api@8.2.1)(typescript@6.0.3)(vue@3.5.47(typescript@6.0.3))

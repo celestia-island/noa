@@ -17,6 +17,7 @@ pub mod ref_rules;
 pub mod repo_registry;
 pub mod review_store;
 pub mod rpc;
+pub mod rpc_tickets;
 pub mod run_registry;
 pub mod snapshot_export;
 pub mod user_registry;
@@ -270,6 +271,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/prs/{number}/close", post(pr_handlers::close_pr))
         .route("/api/v1/github/config", get(github_broker::config))
         .route("/api/v1/github/token", post(github_broker::issue_token))
+        // One-time WebSocket tickets (L14663): minted under the bearer
+        // layer (the middleware resolved the identity this ticket will
+        // carry), spent by the RPC auth hook on the upgrade.
+        .route("/api/auth/rpc-ticket", post(rpc_tickets::mint_route))
         .route(
             "/api/v1/github/installations",
             get(github_broker::installations),

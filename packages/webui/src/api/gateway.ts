@@ -18,6 +18,15 @@ import {
   type RpcClientOpts,
 } from "@celestia-island/plana-rpc-client";
 
+import { createTicketTransport } from "./ticketTransport";
+
+/** Whether the WebSocket tier dials with a one-time ticket (the default).
+ *  `VITE_NOA_RPC_TICKETS=0` at build time is the rollback to the client's
+ *  default `?token=` carriage. */
+function ticketsEnabled(): boolean {
+  return import.meta.env.VITE_NOA_RPC_TICKETS !== "0";
+}
+
 import type {
   ActivityEventsParams,
   ActivityEventsResult,
@@ -691,6 +700,15 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
       baseUrl: url,
       rpcPath: RPC_PATH,
       getToken: token,
+      // The WebSocket tier dials with a one-time ticket instead of the
+      // bearer in the URL (L14663); `VITE_NOA_RPC_TICKETS=0` at build time
+      // restores the client's default carriage (`?token=`) — the rollback
+      // lever, kept as a build flag so the console bundle is the only thing
+      // that has to change. The server accepts both for as long as the flag
+      // exists.
+      transport: ticketsEnabled()
+        ? createTicketTransport(url, token)
+        : undefined,
       // The default pins localhost to the HTTP-only tier; the console wants
       // the push lane there too (the client's `local` auto-detection).
       local: false,

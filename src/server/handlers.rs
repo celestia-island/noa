@@ -82,6 +82,11 @@ pub struct AppState {
     /// environment (tests, in-memory builds): the door then reports the
     /// token posture and the relay routes answer `not_configured`.
     pub relay: Option<crate::server::auth_relay::RelayDoor>,
+    /// One-time WebSocket tickets (L14663): minted by the REST route under
+    /// the bearer layer, spent by the RPC auth hook. Always present; purely
+    /// in-memory, so a construction that never consulted the environment
+    /// still carries a working store.
+    pub rpc_tickets: crate::server::rpc_tickets::Shared,
 }
 
 impl AppState {
@@ -115,6 +120,7 @@ impl AppState {
             github_broker: None,
             mirror_config: crate::server::mirror::MirrorConfig::default(),
             relay: None,
+            rpc_tickets: crate::server::rpc_tickets::new_shared(),
         }
     }
 
