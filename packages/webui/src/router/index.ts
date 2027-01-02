@@ -40,6 +40,12 @@ const routes: RouteRecordRaw[] = [
   { path: "/milestones", name: "milestones", component: () => import("@/views/MilestonesView") },
   { path: "/settings", name: "settings", component: () => import("@/views/SettingsView") },
 
+  // The sign-in card's stable address. The connect surface is what the
+  // shell mounts whenever it finds no session (see App.tsx), so this route
+  // only names it: "back to sign in" lands here, and a signed-in visitor
+  // who opens it is sent to the dashboard.
+  { path: "/login", name: "login", redirect: "/" },
+
   // The previous console's routes: a bookmark or a link in an old PR body
   // must land somewhere real, not on the 404 card.
   { path: "/prs", redirect: "/merge-requests" },

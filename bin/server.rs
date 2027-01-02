@@ -1,6 +1,7 @@
 use clap::Parser;
 use std::sync::Arc;
 
+use libnoa::server::auth_relay::RelayDoor;
 use libnoa::server::github_broker::GithubBroker;
 use libnoa::server::{router_with_rpc, AppState};
 
@@ -26,7 +27,7 @@ static VERSION_TEXT: &str = concat!(
 #[command(about = "Server for the noa distributed version control system")]
 #[command(version = VERSION_TEXT)]
 #[command(
-    after_help = "Set NOA_API_TOKEN environment variable to enable Bearer token authentication."
+    after_help = "Set NOA_API_TOKEN to enable Bearer token authentication. Set AUTH_RELAY_* (the family's relay login source) to publish the central-login door instead of the token card; see docs/<locale>/reference/deploy.md."
 )]
 struct ServerApp {
     #[arg(
@@ -104,6 +105,19 @@ async fn main() -> anyhow::Result<()> {
         None
     });
 
+    // The login door: a configured relay source (`AUTH_RELAY_*`) is the
+    // family's relay posture; otherwise the console's own token card. An
+    // INCOMPLETE relay configuration is a startup error naming the variable
+    // — never a quiet fall back to the token card, which would publish a
+    // posture the operator never asked for (kirino's own rule).
+    let relay_door = RelayDoor::from_env()
+        .map_err(|e| anyhow::anyhow!("AUTH_RELAY_* configuration rejected: {e}"))?;
+    if let RelayDoor::Relay(_) = &relay_door {
+        println!("login door: relay (AUTH_RELAY_* configured; discovery at /api/auth/methods)");
+    } else {
+        println!("login door: token (set AUTH_RELAY_* for the family's central login)");
+    }
+
     let default_scratch = std::path::Path::new(&app.db_path)
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
@@ -113,7 +127,8 @@ async fn main() -> anyhow::Result<()> {
         .with_db_path(&app.db_path)
         .with_api_token(api_token)
         .with_github_broker(github_broker)
-        .with_mirror_config(mirror_config.clone());
+        .with_mirror_config(mirror_config.clone())
+        .with_relay_door(Some(relay_door));
 
     if std::env::var("NOA_MIRROR_ENABLED").ok().as_deref() == Some("1") {
         libnoa::server::mirror::spawn_scheduler(state.db.clone(), mirror_config.clone());

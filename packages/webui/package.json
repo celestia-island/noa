@@ -8,6 +8,8 @@
     "typecheck": "vue-tsc --noEmit",
     "test": "vitest run",
     "lint": "eslint . --ext .ts,.tsx --fix",
+    "logos:fetch": "celestia-devtools brand-logos fetch --out .generated/logos noa",
+    "logos:verify": "celestia-devtools brand-logos verify --out .generated/logos",
     "serve": "python3 -m http.server 5173 -d ../../dist/webui"
   },
   "dependencies": {

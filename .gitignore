@@ -16,6 +16,10 @@ Thumbs.db
 # Web UI
 node_modules/
 dist/
+# The project logo, materialized at build time from the family's logo home
+# (`pnpm logos:fetch` = `celestia-devtools brand-logos fetch`); never
+# committed — the logo has one home (celestia-island.github.io res/logos/).
+packages/webui/.generated/
 
 # celestia-devtools: staged-on-demand shared justfile recipes (celestia-devtools init / just fetch)
 /.just/

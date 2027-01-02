@@ -551,6 +551,10 @@ const messages: Record<string, string> = {
   "noa::connect.failed": "رفض الخادم الاتصال. تحقق من العنوان والرمز.",
   "noa::connect.help": "يصدر المسؤول الرموز من إدارة المستخدمين على الخادم.",
 
+  // The relay login card (the family's central login; see views/ConnectView).
+  "noa::connect.relayTitle": "تسجيل الدخول إلى noa",
+  "noa::connect.relaySubtitle": "استخدم تسجيل الدخول المركزي لـ Celestia. ستعود إلى هذه الصفحة.",
+
   // ── roles ─────────────────────────────────────────────────────────
   "noa::roles.title": "الأدوار",
   "noa::roles.subtitle": "الأدوار العالمية الثلاثة التي يمنحها هذا الخادم، وعدد الحسابات في كل دور.",

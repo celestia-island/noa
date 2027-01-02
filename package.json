@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "pnpm --filter @celestia-island/noa-webui build",
+    "build": "pnpm --filter @celestia-island/noa-webui logos:fetch && pnpm --filter @celestia-island/noa-webui build",
     "typecheck": "pnpm --filter @celestia-island/noa-webui typecheck",
     "lint": "pnpm --filter @celestia-island/noa-webui lint"
   },

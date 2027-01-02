@@ -52,7 +52,7 @@ use crate::server::event_store::{user_subject, EventHook, EventKind, EventStore}
 use crate::server::handlers::AppState;
 use crate::server::pr_store::PeopleCascade;
 
-const USERS: TableDefinition<&str, &[u8]> = TableDefinition::new("users");
+pub(crate) const USERS: TableDefinition<&str, &[u8]> = TableDefinition::new("users");
 
 pub const ROLES: [&str; 3] = ["admin", "operator", "reader"];
 
@@ -116,6 +116,30 @@ pub struct UserEntry {
     /// `admin` | `operator` | `reader`.
     pub role: String,
     pub created_us: i64,
+    /// The relay identity this row is JOINED to (kirino's `ExternalIdentity`
+    /// as its canonical key, see [`relay_join_key`]), or `None` for a row
+    /// an administrator minted. This — not the email — is what a relay
+    /// sign-in keys on: the same subject always lands on the same row, and
+    /// a different subject can never take an existing row over, however its
+    /// email is spelled. Absent on every row written before the relay door
+    /// existed (`default` keeps those rows readable).
+    #[serde(default)]
+    pub relay_subject: Option<String>,
+}
+
+/// The canonical join key of a relay identity: kirino's `ExternalIdentity`
+/// in its normalised form, spelled `provider|issuer|subject` (the issuer
+/// slot is empty for an opaque provider, so `None` never equals
+/// `Some(anything)`).
+#[must_use]
+pub fn relay_join_key(identity: &kirino::auth::identity::external::ExternalIdentity) -> String {
+    let n = identity.normalised();
+    format!(
+        "{}|{}|{}",
+        n.provider,
+        n.issuer.as_deref().unwrap_or(""),
+        n.subject
+    )
 }
 
 /// The resolved caller identity, inserted into request extensions by the
@@ -232,8 +256,55 @@ impl UserRegistry {
         role: &str,
         hook: Option<EventHook>,
     ) -> Result<MintedUser> {
+        self.mint_inner(name, role, None, false, hook).await
+    }
+
+    /// The relay door's mint: exactly [`Self::mint`], but the row is JOINED
+    /// to `join_key` (see [`relay_join_key`]). A row that already exists
+    /// under this name and is joined to a DIFFERENT key is refused — the
+    /// same-name-different-subject case is the account take-over the relay
+    /// door exists to make impossible; the caller checks it first, this is
+    /// the write-side guarantee. A row joined to the SAME key is a re-login
+    /// (token rotated, role kept, binding kept).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mint`], plus `anyhow` when the name is taken by another
+    /// relay identity.
+    pub async fn mint_relay(
+        &self,
+        name: &str,
+        role: &str,
+        join_key: &str,
+        hook: Option<EventHook>,
+    ) -> Result<MintedUser> {
+        self.mint_inner(name, role, Some(join_key), true, hook)
+            .await
+    }
+
+    /// The row JOINED to `join_key`, or `None` when no row is.
+    pub async fn find_by_join_key(&self, join_key: &str) -> Result<Option<UserEntry>> {
+        Ok(self
+            .list()
+            .await?
+            .into_iter()
+            .find(|entry| entry.relay_subject.as_deref() == Some(join_key)))
+    }
+
+    /// One writer for both mints. `join_key = Some` stamps the row's relay
+    /// binding (and refuses a row bound to a different one); `None` keeps
+    /// whatever binding the row already had.
+    async fn mint_inner(
+        &self,
+        name: &str,
+        role: &str,
+        join_key: Option<&str>,
+        _relay: bool,
+        hook: Option<EventHook>,
+    ) -> Result<MintedUser> {
         validate_name(name)?;
         validate_role(role)?;
+        let join_key = join_key.map(str::to_owned);
         // 32 random bytes → 64 hex chars. getrandom is in the dependency
         // tree via redb/rmp; use it directly to avoid a new dependency.
         let mut bytes = [0u8; 32];
@@ -254,19 +325,36 @@ impl UserRegistry {
                 // created_us means "when this user was first registered" —
                 // a token rotation must not reset it (mirrors the repo
                 // registry's created_us semantics).
-                let (created_us, is_new) =
+                let (created_us, mut relay_subject, is_new) =
                     match table.get(entry_name.as_str())?.map(|g| g.value().to_vec()) {
                         Some(bytes) => {
                             let old: UserEntry = rmp_serde::from_slice(&bytes)?;
-                            (old.created_us, false)
+                            // A rotation keeps the row's relay binding: an
+                            // administrator rotating a relay user's token must
+                            // not unjoin their identity. A relay mint over a
+                            // row joined to a DIFFERENT identity is the
+                            // take-over the door refuses.
+                            if let Some(new_key) = &join_key {
+                                let kept = old.relay_subject.as_deref();
+                                if kept.is_some_and(|kept| kept != new_key) {
+                                    anyhow::bail!(
+                                    "user '{entry_name}' is joined to a different relay identity"
+                                );
+                                }
+                            }
+                            (old.created_us, old.relay_subject, false)
                         }
-                        None => (now, true),
+                        None => (now, None, true),
                     };
+                if join_key.is_some() {
+                    relay_subject = join_key.clone();
+                }
                 let entry = UserEntry {
                     name: entry_name.clone(),
                     token_sha256,
                     role,
                     created_us,
+                    relay_subject,
                 };
                 let data = rmp_serde::to_vec_named(&entry)?;
                 table.insert(entry_name.as_str(), data.as_slice())?;
