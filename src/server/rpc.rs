@@ -840,6 +840,15 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
         .config(config)
         .auth(move |headers: &HeaderMap, uri: &Uri| {
             let state = auth_state.clone();
+            // The one-time ticket (`?ticket=`, L14663): the browser mints it
+            // over the HTTP lane (which carries the bearer in a header) and
+            // dials with it in the URL instead of the bearer, so the URL a
+            // proxy logs holds a single-use 30-second credential. Read here,
+            // BEFORE the await, so the spend happens on the connection's own
+            // future; a ticket that resolves to nobody is a refusal, never a
+            // fall-through to the bearer forms.
+            let ticket = crate::server::rpc_tickets::upgrade_ticket(headers, uri);
+            let ticket_state = ticket.as_ref().map(|_| state.clone());
             // Both carriages are the same credential, carried differently: the
             // header a CLI client (and the browser's HTTP POST lane) sets, and
             // the query parameter ONLY a browser WebSocket upgrade must use --
@@ -863,6 +872,18 @@ pub fn mount(state: AppState) -> anyhow::Result<RpcMount> {
             // the request, keyed exactly like the REST lane — see
             // `rate_limit_rpc`.
             async move {
+                if let Some(ticket) = ticket {
+                    let Some(identity) = ticket_state
+                        .as_ref()
+                        .and_then(|s| s.rpc_tickets.spend(&ticket))
+                    else {
+                        return Err(JsonRpcError::new(
+                            error_codes::AUTH_ERROR,
+                            "unknown, spent or expired ticket",
+                        ));
+                    };
+                    return Ok(Arc::new(NoaIdentity(Arc::new(identity))) as AuthContext);
+                }
                 // Parity with the REST middleware, fail closed: an
                 // instance without a configured API token accepts no
                 // credential at all.
@@ -3660,6 +3681,13 @@ fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
         .get(axum::http::header::UPGRADE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+}
+
+/// [`is_websocket_upgrade`] for the sibling module that reads the other
+/// WebSocket-only carriage, the one-time ticket (`server::rpc_tickets`).
+#[must_use]
+pub fn is_websocket_upgrade_public(headers: &HeaderMap) -> bool {
+    is_websocket_upgrade(headers)
 }
 
 /// The token query parameter, read ONLY on a WebSocket upgrade (see
@@ -7418,6 +7446,89 @@ mod tests {
         assert_eq!(
             handshake(addr, format!("{RPC_PATH}?token=wrong")).await,
             StatusCode::UNAUTHORIZED
+        );
+        serve.abort();
+    }
+
+    /// The one-time ticket, end to end over a real socket (L14663): the
+    /// browser mints one over the HTTP lane with the bearer in a HEADER, and
+    /// dials the upgrade with `?ticket=` instead of the bearer. A fresh
+    /// ticket upgrades (101); the SAME ticket replayed is refused (401) --
+    /// it was spent on the first dial; a ticket that was never minted is
+    /// refused; and the legacy `?token=` carriage keeps upgrading beside
+    /// it, so an older console still connects during the rollout.
+    #[tokio::test]
+    async fn a_websocket_upgrade_authenticates_with_a_one_time_ticket() {
+        let (_tmp, app, _reader) = service().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        async fn raw(addr: std::net::SocketAddr, request: String) -> (StatusCode, String) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let read =
+                tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+                    .await
+                    .expect("answers within 5s")
+                    .unwrap();
+            let head = String::from_utf8_lossy(&buf[..read]).to_string();
+            let code = head
+                .split_whitespace()
+                .nth(1)
+                .and_then(|c| c.parse().ok())
+                .unwrap_or_else(|| panic!("unreadable status line: {head}"));
+            (code, head)
+        }
+
+        async fn handshake(addr: std::net::SocketAddr, path: String) -> StatusCode {
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            );
+            raw(addr, request).await.0
+        }
+
+        // 1) Mint over the HTTP lane: the bearer rides a header, the reply
+        //    is the ticket.
+        let (code, head) = raw(
+            addr,
+            format!(
+                "POST /api/auth/rpc-ticket HTTP/1.1\r\nHost: localhost\r\n\
+                 Authorization: Bearer {TOKEN}\r\nContent-Length: 0\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{head}");
+        let body = head.split("\r\n\r\n").nth(1).unwrap_or("");
+        let doc: serde_json::Value = serde_json::from_str(body.trim()).expect("a JSON ticket");
+        let ticket = doc["ticket"].as_str().expect("ticket").to_string();
+        assert_eq!(ticket.len(), 64);
+
+        // 2) The ticket upgrades; the bearer itself is nowhere in the URL.
+        assert_eq!(
+            handshake(addr, format!("{RPC_PATH}?ticket={ticket}")).await,
+            StatusCode::SWITCHING_PROTOCOLS
+        );
+        // 3) Spent: the replay is refused.
+        assert_eq!(
+            handshake(addr, format!("{RPC_PATH}?ticket={ticket}")).await,
+            StatusCode::UNAUTHORIZED
+        );
+        // 4) Never minted: refused.
+        assert_eq!(
+            handshake(addr, format!("{RPC_PATH}?ticket={}", "0".repeat(64))).await,
+            StatusCode::UNAUTHORIZED
+        );
+        // 5) The legacy carriage still upgrades beside the ticket.
+        assert_eq!(
+            handshake(addr, format!("{RPC_PATH}?token={TOKEN}")).await,
+            StatusCode::SWITCHING_PROTOCOLS
         );
         serve.abort();
     }

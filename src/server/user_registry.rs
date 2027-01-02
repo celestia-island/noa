@@ -222,6 +222,15 @@ pub fn validate_role(role: &str) -> Result<()> {
 }
 
 impl UserRegistry {
+    /// A cheap clone for tests that hand the registry out before moving
+    /// the `AppState` into a router.
+    #[cfg(test)]
+    pub(crate) fn clone_for_tests(&self) -> Self {
+        Self {
+            db: Arc::clone(&self.db),
+        }
+    }
+
     pub fn new(db: Arc<redb::Database>) -> Result<Self> {
         let store = UserRegistry { db };
         {

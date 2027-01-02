@@ -15,6 +15,7 @@
   "dependencies": {
     "@celestia-island/hikari": "^0.55",
     "@celestia-island/plana-rpc-client": "^0.2",
+    "@celestia-island/tairitsu-transport": "^0.2",
     "pinia": "^4",
     "vue": "^3",
     "vue-router": "^5"

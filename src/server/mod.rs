@@ -17,6 +17,7 @@ pub mod ref_rules;
 pub mod repo_registry;
 pub mod review_store;
 pub mod rpc;
+pub mod rpc_tickets;
 pub mod run_registry;
 pub mod snapshot_export;
 pub mod user_registry;
@@ -173,7 +174,16 @@ async fn auth_middleware(
     let method = req.method().as_str();
     let path = req.uri().path();
     let is_write = matches!(method, "POST" | "PUT" | "DELETE" | "PATCH");
-    if is_write && !identity.can_write() {
+    // Minting a one-time WebSocket ticket is a POST that WRITES NOTHING: it
+    // hands the caller a 30-second credential for the identity the bearer
+    // layer just resolved (the ticket store is in-memory and bounded). A
+    // reader needs one to open the RPC WebSocket at all — reading over the
+    // socket is the reader's whole purpose — so this one route is gated on
+    // `can_read` (any authenticated identity) instead of `can_write`. It is
+    // named by its exact path so the exemption cannot widen by prefix, and
+    // the unauthenticated 401 above still stands.
+    let is_ticket_mint = method == "POST" && path == rpc_tickets::RPC_TICKET_PATH;
+    if is_write && !is_ticket_mint && !identity.can_write() {
         return Err(StatusCode::FORBIDDEN);
     }
     if path.starts_with("/api/v1/admin") && !identity.can_admin() {
@@ -197,6 +207,17 @@ async fn auth_middleware(
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     use subtle::ConstantTimeEq;
     a.ct_eq(b).into()
+}
+
+/// The bearer middleware, for tests that mount their own routes under it
+/// (the write gate's per-path verdicts are read that way).
+#[cfg(test)]
+pub(crate) async fn auth_middleware_for_tests(
+    state: axum::extract::State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    auth_middleware(state, req, next).await
 }
 
 /// `GET /api/health` — unauthenticated liveness, for load balancers and for
@@ -270,6 +291,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/prs/{number}/close", post(pr_handlers::close_pr))
         .route("/api/v1/github/config", get(github_broker::config))
         .route("/api/v1/github/token", post(github_broker::issue_token))
+        // One-time WebSocket tickets (L14663): minted under the bearer
+        // layer (the middleware resolved the identity this ticket will
+        // carry), spent by the RPC auth hook on the upgrade.
+        .route(rpc_tickets::RPC_TICKET_PATH, post(rpc_tickets::mint_route))
         .route(
             "/api/v1/github/installations",
             get(github_broker::installations),
