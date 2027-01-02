@@ -79,15 +79,15 @@ use axum::{
 use kirino::auth::mode::{AuthMode, LoginPolicy, LoginPolicyViolation};
 use kirino::auth::passport::oauth::{
     authorize_url, begin_with_binding, finish, Callback as KirinoCallback, CallbackProblem,
-    CallbackQuery as RelayCallbackQuery, LoginAttempt, LoginAttemptStore as KirinoAttemptStore,
-    ProviderIdentity, ProviderMetadata, RelayLogin,
+    CallbackQuery as RelayCallbackQuery, HttpFetcher, LoginAttempt,
+    LoginAttemptStore as KirinoAttemptStore, ProviderIdentity, ProviderMetadata, RelayLogin,
 };
 use kirino::auth::relay::{safe_return_path, RelayConfig, RelayConfigError};
 use plana_identity_relay::ReqwestFetcher;
 use serde::Serialize;
 
 use crate::server::handlers::AppState;
-use crate::server::user_registry::{validate_name, ROLES};
+use crate::server::user_registry::{relay_join_key, validate_name, ROLES};
 
 /// The relay ENTRY the published `LoginPolicy` names: this server's own
 /// mounted start route.
@@ -245,7 +245,18 @@ impl RelayDoor {
     /// malformed `AUTH_RELAY_*` variable — the server binary refuses to start
     /// on it rather than pretend the token card is the deployment's posture.
     pub fn from_env() -> std::result::Result<Self, RelayConfigError> {
-        match RelayConfig::from_env()? {
+        Self::from_env_with(&|name| std::env::var(name).ok())
+    }
+
+    /// As [`Self::from_env`], through `read` (the test seam kirino's own
+    /// `RelayConfig::from_env_with` exposes): the SAME decision, the SAME
+    /// refusal, for an environment the test shapes. [`Self::from_env`] IS
+    /// this function — there is one decision, and a test through `read`
+    /// exercises the production path.
+    pub fn from_env_with(
+        read: &dyn Fn(&str) -> Option<String>,
+    ) -> std::result::Result<Self, RelayConfigError> {
+        match RelayConfig::from_env_with(read)? {
             Some(config) => Ok(Self::Relay(Arc::new(RelayService::new(config)))),
             None => Ok(Self::Token),
         }
@@ -283,7 +294,10 @@ pub struct RelayService {
     /// The network seam, built lazily on the first browser leg (building the
     /// client installs the rustls crypto provider; doing that eagerly would
     /// make pre-network unit tests depend on who ran first).
-    http: OnceLock<ReqwestFetcher>,
+    /// The transport, as kirino's seam (`HttpFetcher`): the production
+    /// door builds a `ReqwestFetcher` lazily; a test mounts a stub here
+    /// before the first leg so the ROUTE can be driven end to end.
+    http: OnceLock<Arc<dyn HttpFetcher>>,
 }
 
 impl std::fmt::Debug for RelayService {
@@ -323,6 +337,14 @@ impl RelayService {
         })
     }
 
+    /// Mount a transport before the first browser leg (the test seam; the
+    /// production door builds its own).
+    #[cfg(test)]
+    pub(crate) fn with_transport(mut self, transport: Arc<dyn HttpFetcher>) -> Self {
+        let _ = self.http.set(transport);
+        self
+    }
+
     /// The login-method document this deployment publishes.
     ///
     /// # Errors
@@ -348,11 +370,12 @@ impl RelayService {
     }
 
     /// The transport, built on first use.
-    fn http(&self) -> Result<&ReqwestFetcher> {
+    fn http(&self) -> Result<&Arc<dyn HttpFetcher>> {
         if let Some(fetcher) = self.http.get() {
             return Ok(fetcher);
         }
-        let fetcher = ReqwestFetcher::new().map_err(|e| anyhow!(e))?;
+        let fetcher: Arc<dyn HttpFetcher> =
+            Arc::new(ReqwestFetcher::new().map_err(|e| anyhow!(e))?);
         // A concurrent caller may have won the race; either client serves.
         let _ = self.http.set(fetcher);
         self.http
@@ -409,7 +432,7 @@ impl RelayService {
             .http()
             .map_err(|e| CallbackProblem::Transport(e.to_string()))?;
         finish(
-            http,
+            http.as_ref(),
             &self.attempts,
             &self.metadata,
             &self.config.client_auth(),
@@ -511,13 +534,23 @@ pub struct RelayAccount {
 /// The relay-vouched identity cannot be keyed onto a noa user row.
 #[derive(Debug, thiserror::Error)]
 pub enum AccountError {
-    /// The provider vouched for a visitor but named no address noa can key
-    /// an account on (noa keys relay users on the email's local part).
+    /// The provider vouched for a visitor but named no address noa can
+    /// derive a display name from (the join key is the subject; the name
+    /// is what people see).
     #[error("the relay source named no email address for this identity")]
     NoEmail,
+    /// The provider explicitly said the email is NOT verified: an address
+    /// the source does not vouch for is refused, not displayed.
+    #[error("the relay source reported this identity's email as unverified")]
+    EmailUnverified,
     /// The address's local part cannot be made a valid user name.
     #[error("the relay identity cannot be mapped onto a user name: {0}")]
     Name(#[from] anyhow::Error),
+    /// The derived name already belongs to a row joined to a DIFFERENT
+    /// relay subject (or to an administrator-minted row): the account
+    /// take-over the door exists to make impossible.
+    #[error("the user name '{name}' is already joined to another identity")]
+    NameTaken { name: String },
     /// The role the environment asked for is not one noa knows.
     #[error("{DEFAULT_ROLE_ENV} must be one of {joined}; got {got:?}")]
     Role { got: String, joined: String },
@@ -614,21 +647,56 @@ pub fn role_for_new(
     }
 }
 
-/// The account half of the callback: the relay identity becomes a user row
-/// (created when unknown) and the answer mints a registry token exactly as
-/// `users.create` does. Resolving an EXISTING name rotates its token (the
-/// one-time answer is the session) and keeps the stored role.
+/// The account half of the callback. The JOIN KEY is kirino's
+/// `ExternalIdentity` (provider + issuer + subject), exactly as the upstream
+/// contract names it — never the email:
+///
+/// * a row already JOINED to this subject is reused (token rotated, role
+///   kept) — the same person signs in to the same account every time;
+/// * an unknown subject gets a NEW row whose display name is derived from
+///   the email's local part; if that name is already taken by a row joined
+///   to another subject (or minted by an administrator), the sign-in is
+///   REFUSED rather than the row taken over — two identities whose emails
+///   share a local part stay two accounts;
+/// * an email the provider marks UNVERIFIED is refused outright
+///   (`email_verified == Some(false)`); an absent claim is accepted because
+///   the email is display-only here and joins nothing.
 ///
 /// # Errors
 ///
-/// [`AccountError`] for an identity without a usable address, a role the
-/// environment mis-names, or a registry write that fails.
+/// [`AccountError`] for an unverified email, a name that cannot be derived
+/// or is taken by another identity, a role the environment mis-names, or a
+/// registry write that fails.
 pub async fn provision(
     state: &AppState,
-    profile: &ProviderIdentity,
+    login: &RelayLogin,
 ) -> std::result::Result<(String, String, String), AccountError> {
-    let name = account_name_from(profile)?;
-    let existing = state.user_registry.get(&name).await.ok().flatten();
+    let profile = &login.profile;
+    if profile.email_verified == Some(false) {
+        return Err(AccountError::EmailUnverified);
+    }
+    // The join key is kirino's, built by kirino's `finish` from the
+    // provider metadata and the identity it read — noa spells it into its
+    // canonical form and stores nothing else.
+    let join_key = relay_join_key(&login.identity);
+    let joined = state
+        .user_registry
+        .find_by_join_key(&join_key)
+        .await
+        .map_err(|e| AccountError::Store(e.to_string()))?;
+    let (name, existing) = match joined {
+        Some(entry) => (entry.name.clone(), Some(entry)),
+        None => {
+            let name = account_name_from(profile)?;
+            // A row under this name that is NOT joined to this subject is
+            // someone else's (another relay identity, or an administrator's
+            // mint): refuse rather than take it over.
+            if let Some(taken) = state.user_registry.get(&name).await.ok().flatten() {
+                return Err(AccountError::NameTaken { name: taken.name });
+            }
+            (name, None)
+        }
+    };
     let role = match &existing {
         Some(entry) => entry.role.clone(),
         None => {
@@ -651,7 +719,7 @@ pub async fn provision(
     };
     let minted = state
         .user_registry
-        .mint(&name, &role, None)
+        .mint_relay(&name, &role, &join_key, None)
         .await
         .map_err(|e| AccountError::Store(e.to_string()))?;
     Ok((name, role, minted.raw_token))
@@ -888,7 +956,7 @@ async fn answer(
 ) -> Response {
     let clear = should_clear_flow_cookie(&result);
     let (status, body) = match &result {
-        Ok(login) => match provision(state, &login.profile).await {
+        Ok(login) => match provision(state, login).await {
             Ok((name, role, token)) => {
                 let session = LoginSession {
                     token,
@@ -1185,6 +1253,21 @@ mod tests {
         }
     }
 
+    /// A completed relay sign-in as kirino's `finish` hands it to the host:
+    /// the `ExternalIdentity` (the JOIN KEY, built by kirino from the provider
+    /// metadata) beside the profile it read.
+    fn login(subject: &str, profile: ProviderIdentity) -> RelayLogin {
+        RelayLogin {
+            identity: kirino::auth::identity::external::ExternalIdentity {
+                provider: "relay".into(),
+                issuer: Some("https://auth.example".into()),
+                subject: subject.into(),
+            },
+            profile,
+            return_to: None,
+        }
+    }
+
     #[test]
     fn the_account_name_is_the_email_local_part_in_noa_grammar() {
         assert_eq!(
@@ -1321,11 +1404,18 @@ mod tests {
     }
 
     fn app(door: Option<RelayDoor>) -> axum::Router {
+        app_with_state(door).0
+    }
+
+    /// The mounted routes AND the state behind them (the route tests read
+    /// the registry back through the SAME state the handlers wrote to).
+    fn app_with_state(door: Option<RelayDoor>) -> (axum::Router, AppState) {
         let (_tmp, db) = scratch_db();
         let state = AppState::new(db)
             .with_api_token("bootstrap-token".to_string())
             .with_relay_door(door);
-        crate::server::router(state)
+        let router = crate::server::router(state.clone());
+        (router, state)
     }
 
     #[tokio::test]
@@ -1483,9 +1573,12 @@ mod tests {
     async fn a_relay_identity_provisions_a_user_row_and_mints_a_registry_token() {
         let (_tmp, db) = scratch_db();
         let state = AppState::new(db).with_api_token("bootstrap-token".to_string());
-        let first = provision(&state, &profile(Some("First.Human@x.io"), None))
-            .await
-            .unwrap();
+        let first = provision(
+            &state,
+            &login("sub-1", profile(Some("First.Human@x.io"), None)),
+        )
+        .await
+        .unwrap();
         assert_eq!(first.0, "first-human");
         assert_eq!(first.1, "admin", "the first user bootstraps admin");
         assert!(!first.2.is_empty());
@@ -1497,15 +1590,29 @@ mod tests {
             .expect("resolves");
         assert_eq!(identity.name, "first-human");
         assert_eq!(identity.role, "admin");
+        // The row is JOINED to the subject, not the email.
+        let row = state
+            .user_registry
+            .get("first-human")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row
+            .relay_subject
+            .as_deref()
+            .is_some_and(|k| k.ends_with("|sub-1")));
         // A second identity takes the default role.
-        let second = provision(&state, &profile(Some("second@x.io"), None))
+        let second = provision(&state, &login("sub-2", profile(Some("second@x.io"), None)))
             .await
             .unwrap();
         assert_eq!(second.1, "reader");
         // A re-login of the first keeps its role and rotates the token.
-        let again = provision(&state, &profile(Some("First.Human@x.io"), None))
-            .await
-            .unwrap();
+        let again = provision(
+            &state,
+            &login("sub-1", profile(Some("First.Human@x.io"), None)),
+        )
+        .await
+        .unwrap();
         assert_eq!(again.1, "admin");
         assert_ne!(again.2, first.2);
         assert!(
@@ -1520,8 +1627,549 @@ mod tests {
         let (_tmp, db) = scratch_db();
         let state = AppState::new(db).with_api_token("bootstrap-token".to_string());
         assert!(matches!(
-            provision(&state, &profile(None, None)).await,
+            provision(&state, &login("sub-1", profile(None, None))).await,
             Err(AccountError::NoEmail)
         ));
+    }
+
+    // ── adv S2-1: the subject is the join key ────────────────────────────
+
+    #[tokio::test]
+    async fn the_same_subject_rejoins_the_same_row_however_its_email_is_respelled() {
+        let (_tmp, db) = scratch_db();
+        let state = AppState::new(db).with_api_token("bootstrap-token".to_string());
+        let first = provision(&state, &login("sub-1", profile(Some("ada@x.io"), None)))
+            .await
+            .unwrap();
+        // A later login of the SAME subject under a differently spelled
+        // address is the same person: same row, same role, token rotated —
+        // and no second row is created.
+        let again = provision(
+            &state,
+            &login("sub-1", profile(Some("Ada.Lovelace@y.io"), None)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(again.0, first.0);
+        assert_eq!(again.0, "ada");
+        assert_eq!(again.1, "admin");
+        assert_ne!(again.2, first.2);
+        assert_eq!(state.user_registry.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_different_subject_cannot_take_over_a_row_with_the_same_email_local_part() {
+        let (_tmp, db) = scratch_db();
+        let state = AppState::new(db).with_api_token("bootstrap-token".to_string());
+        let first = provision(
+            &state,
+            &login("sub-admin", profile(Some("owner@x.io"), None)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.1, "admin");
+        // Another identity whose email shares the local part ("owner") but
+        // is a DIFFERENT subject: refused — the admin row is not taken over,
+        // and its token is not rotated.
+        let takeover = provision(
+            &state,
+            &login("sub-attacker", profile(Some("owner@evil.example"), None)),
+        )
+        .await;
+        assert!(
+            matches!(takeover, Err(AccountError::NameTaken { ref name }) if name == "owner"),
+            "{takeover:?}"
+        );
+        let row = state.user_registry.get("owner").await.unwrap().unwrap();
+        assert_eq!(row.role, "admin");
+        assert!(row
+            .relay_subject
+            .as_deref()
+            .is_some_and(|k| k.ends_with("|sub-admin")));
+        assert!(
+            state.user_registry.resolve(&first.2).await.is_some(),
+            "token untouched"
+        );
+        assert_eq!(state.user_registry.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_different_subject_cannot_take_over_an_administrator_minted_row_either() {
+        let (_tmp, db) = scratch_db();
+        let state = AppState::new(db).with_api_token("bootstrap-token".to_string());
+        // An administrator minted "ops" by hand (no relay binding at all).
+        state
+            .user_registry
+            .mint("ops", "operator", None)
+            .await
+            .unwrap();
+        let takeover = provision(&state, &login("sub-x", profile(Some("ops@x.io"), None))).await;
+        assert!(
+            matches!(takeover, Err(AccountError::NameTaken { .. })),
+            "{takeover:?}"
+        );
+        let row = state.user_registry.get("ops").await.unwrap().unwrap();
+        assert_eq!(row.role, "operator");
+        assert_eq!(row.relay_subject, None, "still not joined to anything");
+    }
+
+    #[tokio::test]
+    async fn an_unverified_email_is_refused_and_maps_nothing() {
+        let (_tmp, db) = scratch_db();
+        let state = AppState::new(db).with_api_token("bootstrap-token".to_string());
+        let mut unverified = profile(Some("who@x.io"), None);
+        unverified.email_verified = Some(false);
+        assert!(matches!(
+            provision(&state, &login("sub-u", unverified)).await,
+            Err(AccountError::EmailUnverified)
+        ));
+        assert!(state.user_registry.list().await.unwrap().is_empty());
+        // An ABSENT claim is accepted: the email is display-only here, the
+        // subject joins, so the source's silence about verification gives
+        // the identity nothing it could abuse.
+        let silent = profile(Some("who@x.io"), None);
+        assert!(provision(&state, &login("sub-s", silent)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_administrator_rotation_keeps_the_relay_binding() {
+        let (_tmp, db) = scratch_db();
+        let state = AppState::new(db).with_api_token("bootstrap-token".to_string());
+        provision(&state, &login("sub-1", profile(Some("ada@x.io"), None)))
+            .await
+            .unwrap();
+        // users.create on the same name (an administrator's rotation) must
+        // not unjoin the identity.
+        state
+            .user_registry
+            .mint("ada", "reader", None)
+            .await
+            .unwrap();
+        let row = state.user_registry.get("ada").await.unwrap().unwrap();
+        assert!(row
+            .relay_subject
+            .as_deref()
+            .is_some_and(|k| k.ends_with("|sub-1")));
+        assert_eq!(row.role, "reader", "the rotation re-applied the role");
+    }
+
+    #[tokio::test]
+    async fn a_pre_relay_row_without_the_binding_field_still_reads() {
+        let (_tmp, db) = scratch_db();
+        let state = AppState::new(db).with_api_token("bootstrap-token".to_string());
+        state
+            .user_registry
+            .mint("legacy", "reader", None)
+            .await
+            .unwrap();
+        // Write the row the way a pre-relay binary would have: the same
+        // named map, minus the relay_subject member.
+        let legacy = serde_json::json!({
+            "name": "legacy",
+            "token_sha256": "0".repeat(64),
+            "role": "reader",
+            "created_us": 1i64,
+        });
+        let bytes = rmp_serde::to_vec_named(&legacy).unwrap();
+        let db2 = Arc::clone(&state.db);
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let txn = db2.begin_write()?;
+            {
+                use redb::ReadableTable;
+                let mut table = txn.open_table(crate::server::user_registry::USERS)?;
+                table.insert("legacy", bytes.as_slice())?;
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let row = state.user_registry.get("legacy").await.unwrap().unwrap();
+        assert_eq!(row.relay_subject, None, "the missing member reads as None");
+        assert_eq!(row.role, "reader");
+        assert_eq!(row.created_us, 1);
+    }
+
+    // ── mut S2-1: an incomplete relay env is an error naming the variable ──
+
+    #[test]
+    fn an_incomplete_relay_env_is_an_error_naming_the_missing_variable() {
+        // A relay variable IS present, so this is a relay deployment whose
+        // configuration is incomplete — it must not fall back to the token
+        // door, and the refusal must name what is missing.
+        let read = |name: &str| match name {
+            kirino::auth::relay::RELAY_ISSUER_ENV => Some("https://auth.example".into()),
+            _ => None,
+        };
+        let err = RelayConfig::from_env_with(read)
+            .err()
+            .expect("incomplete env refuses");
+        let text = err.to_string();
+        assert!(
+            text.contains(kirino::auth::relay::RELAY_CLIENT_ID_ENV),
+            "names the first missing variable: {text}"
+        );
+        // And the door itself, read through the same environment shape,
+        // surfaces that refusal rather than Token.
+        let door = RelayDoor::from_env_with(&read);
+        assert!(door.is_err(), "{door:?}");
+        assert!(door.unwrap_err().to_string().contains("AUTH_RELAY_"));
+    }
+
+    #[test]
+    fn no_relay_variable_at_all_is_the_token_door_not_an_error() {
+        // The opposite shape: nothing set is a legitimate token deployment.
+        let door = RelayDoor::from_env_with(&|_| None).unwrap();
+        assert!(matches!(door, RelayDoor::Token));
+    }
+
+    // ── mut S2-2: finish() with the binding, end to end on a stub transport ──
+
+    /// kirino's one network seam, as a test double: a token endpoint that
+    /// answers a bearer access token and a UserInfo endpoint that answers
+    /// the identity. Nothing here opens a socket.
+    struct StubSource {
+        token_calls: std::sync::atomic::AtomicUsize,
+        userinfo_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl HttpFetcher for StubSource {
+        async fn post_form(
+            &self,
+            _url: &url::Url,
+            _params: &[(&str, &str)],
+        ) -> Result<serde_json::Value> {
+            self.token_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(serde_json::json!({
+                "access_token": "at-1",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            }))
+        }
+        async fn post_json(
+            &self,
+            _url: &url::Url,
+            _body: &serde_json::Value,
+        ) -> Result<serde_json::Value> {
+            unreachable!("the relay source speaks form at the token endpoint")
+        }
+        async fn get_bearer(
+            &self,
+            _url: &url::Url,
+            access_token: &str,
+        ) -> Result<serde_json::Value> {
+            assert_eq!(
+                access_token, "at-1",
+                "UserInfo is fetched with the minted token"
+            );
+            self.userinfo_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(serde_json::json!({
+                "sub": "sub-ada",
+                "email": "ada@x.io",
+                "email_verified": true,
+            }))
+        }
+    }
+
+    async fn started_attempt(svc: &RelayService) -> (String, String, RelayCallbackQuery) {
+        // Park an attempt the way the entry route does, and read its state
+        // and binding back out of the store.
+        let started = svc.begin(Some("/")).await.unwrap();
+        let state = started
+            .target
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.into_owned())
+            .unwrap();
+        let binding = started.binding;
+        let query = RelayCallbackQuery {
+            code: Some("c-1".into()),
+            state: Some(state.clone()),
+            error: None,
+            error_description: None,
+        };
+        (state, binding, query)
+    }
+
+    #[tokio::test]
+    async fn finish_completes_with_the_browsers_own_binding_and_reads_the_identity() {
+        let svc = relay_service();
+        let (_state, binding, query) = started_attempt(&svc).await;
+        let source = StubSource {
+            token_calls: 0.into(),
+            userinfo_calls: 0.into(),
+        };
+        // The host hands the binding the CALLBACK COOKIE carried — the one
+        // the entry set on THIS browser — and kirino accepts it.
+        let login = finish(
+            &source,
+            svc.attempts(),
+            svc.provider_metadata(),
+            &svc.config.client_auth(),
+            &svc.config.redirect_url,
+            KirinoCallback::new(&query, Some(binding.as_str()), &[]),
+        )
+        .await
+        .expect("the browser that started the attempt completes it");
+        assert_eq!(login.identity.subject, "sub-ada");
+        assert_eq!(login.profile.email.as_deref(), Some("ada@x.io"));
+        assert_eq!(login.profile.email_verified, Some(true));
+        assert_eq!(
+            source.token_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            source
+                .userinfo_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        // The state is spent: a replay finds nothing.
+        assert!(svc.attempts().peek(&_state).is_none());
+    }
+
+    #[tokio::test]
+    async fn finish_refuses_another_browsers_binding_before_any_network_call() {
+        let svc = relay_service();
+        let (_state, _binding, query) = started_attempt(&svc).await;
+        let source = StubSource {
+            token_calls: 0.into(),
+            userinfo_calls: 0.into(),
+        };
+        let refused = finish(
+            &source,
+            svc.attempts(),
+            svc.provider_metadata(),
+            &svc.config.client_auth(),
+            &svc.config.redirect_url,
+            KirinoCallback::new(&query, Some("0000-not-the-binding"), &[]),
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(CallbackProblem::BindingMismatch)),
+            "{refused:?}"
+        );
+        assert_eq!(
+            source.token_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        // And the ABSENT binding (no cookie at all) is refused the same way.
+        let (_state2, _b2, query2) = started_attempt(&svc).await;
+        let refused2 = finish(
+            &source,
+            svc.attempts(),
+            svc.provider_metadata(),
+            &svc.config.client_auth(),
+            &svc.config.redirect_url,
+            KirinoCallback::new(&query2, None, &[]),
+        )
+        .await;
+        assert!(
+            matches!(refused2, Err(CallbackProblem::BindingMismatch)),
+            "{refused2:?}"
+        );
+    }
+
+    /// A door whose service carries the stub transport, so the ROUTES can
+    /// be driven end to end without a socket.
+    fn stubbed_door() -> RelayDoor {
+        RelayDoor::Relay(Arc::new(RelayService::new(relay_config()).with_transport(
+            Arc::new(StubSource {
+                token_calls: 0.into(),
+                userinfo_calls: 0.into(),
+            }),
+        )))
+    }
+
+    fn cookie_from(response: &axum::response::Response) -> String {
+        response
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|h| cookie_value(h, FLOW_COOKIE_NAME))
+            .expect("the entry sets the binding cookie")
+    }
+
+    async fn body_json(response: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_callback_route_completes_end_to_end_with_the_cookie_the_entry_set() {
+        // mut S2-2: the whole door through the MOUNTED routes. The entry sets
+        // the binding cookie; the callback route reads THAT cookie off the
+        // request and hands it to kirino, which accepts it — the reply is a
+        // LoginSession whose token resolves to a row joined to the subject.
+        let (app, db) = app_with_state(Some(stubbed_door()));
+        let begun = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("{RELAY_ENTRY_PATH}?return_to=%2Fmerge-requests"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(begun.status(), StatusCode::FOUND);
+        let binding = cookie_from(&begun);
+        let location = begun
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let state = location
+            .split('?')
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .find(|kv| kv.starts_with("state="))
+            .map(|kv| kv.split('=').nth(1).unwrap())
+            .unwrap();
+        let done = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("{RELAY_CALLBACK_PATH}?code=c-1&state={state}"))
+                    .header(header::COOKIE, format!("{FLOW_COOKIE_NAME}={binding}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.status(), StatusCode::OK, "{:?}", done.status());
+        // The spent attempt clears the binding cookie.
+        let cleared = done
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(cleared.contains("Max-Age=0"));
+        let doc = body_json(done).await;
+        assert_eq!(doc["name"], "ada");
+        assert_eq!(doc["role"], "admin", "first user on an empty table");
+        assert_eq!(doc["landing"], "/merge-requests");
+        let token = doc["token"].as_str().unwrap();
+        let identity = db.user_registry.resolve(token).await.expect("resolves");
+        assert_eq!(identity.name, "ada");
+        let row = db.user_registry.get("ada").await.unwrap().unwrap();
+        assert!(row
+            .relay_subject
+            .as_deref()
+            .is_some_and(|k| k.ends_with("|sub-ada")));
+    }
+
+    async fn start_state(app: &axum::Router) -> String {
+        let begun = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(RELAY_ENTRY_PATH)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let location = begun
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        location
+            .split('?')
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .find(|kv| kv.starts_with("state="))
+            .map(|kv| kv.split('=').nth(1).unwrap().to_string())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_callback_route_refuses_another_browsers_cookie() {
+        // mut S2-2: the route passes the cookie it was GIVEN to kirino, which
+        // refuses with BindingMismatch before any network call. The state was
+        // a live attempt and is now spent, so the stale binding IS cleared —
+        // exactly arona's rule (only an unknown/missing state clears nothing).
+        let app = app(Some(stubbed_door()));
+        let state = start_state(&app).await;
+        let refused = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("{RELAY_CALLBACK_PATH}?code=c-1&state={state}"))
+                    .header(
+                        header::COOKIE,
+                        format!("{FLOW_COOKIE_NAME}=0000-not-the-binding"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let cleared = refused
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            cleared.contains("Max-Age=0"),
+            "a spent attempt clears its binding: {cleared}"
+        );
+        let doc = body_json(refused).await;
+        assert_eq!(doc["error"], "binding");
+        // And the same attempt cannot be replayed, with or without a cookie.
+        let replay = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("{RELAY_CALLBACK_PATH}?code=c-1&state={state}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            replay.headers().get(header::SET_COOKIE).is_none(),
+            "unknown state clears nothing"
+        );
+        assert_eq!(body_json(replay).await["error"], "state");
+    }
+
+    #[tokio::test]
+    async fn the_callback_route_refuses_a_request_with_no_cookie() {
+        // No cookie at all is the same as the wrong one: kirino compares
+        // None against the binding the attempt parked and refuses.
+        let app = app(Some(stubbed_door()));
+        let state = start_state(&app).await;
+        let refused = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("{RELAY_CALLBACK_PATH}?code=c-1&state={state}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(refused).await["error"], "binding");
+    }
+
+    fn door_relay(door: &RelayDoor) -> &RelayService {
+        match door {
+            RelayDoor::Relay(svc) => svc,
+            RelayDoor::Token => panic!("not a relay door"),
+        }
     }
 }
