@@ -49,6 +49,29 @@ relay 브라우저 단계: 클릭은 브라우저를 서버 자체 입구 `GET /
 - **불완전한** relay 설정은 변수를 지적하는 기동 오류입니다 — 토큰 카드로 조용히 물러나지 않습니다.
 - 정적 앞문은 `/oauth/callback`을 콘솔 bundle로 응답하고(nginx vhost의 SPA 폴백이 이미 그렇습니다) `/api/`를 noa-server로 프록시해야 합니다. 바인딩 Cookie가 `Secure`를 가지려면 프록시의 `X-Forwarded-Proto: https`가 필요합니다.
 
+## Content-Security-Policy
+
+콘솔은 스켈레톤에 CSP 기준선을 `<meta http-equiv>`로 포함합니다(`packages/webui/index.html`, `src/csp.test.ts`가 고정):
+
+```
+default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'
+```
+
+- 콘솔은 **동일 출처만** 사용하므로(자체 `/assets`, `/api`(REST와 WebSocket), favicon) 모든 지시문이 `'self'`입니다. 빌드에 인라인 script/style 블록이 없어 `script-src`는 엄격합니다.
+- `style-src`는 스크립트에서 `style` 속성을 설정하는 세 개의 라벨 견본(`LabelCreateForm`, `LabelsView`, `MrLabels`)을 위해 `'unsafe-inline'`을 유지합니다; 정책에서 유일한 `unsafe-`입니다.
+- `connect-src 'self'`는 동일 출처 WebSocket 다이얼을 포함합니다(CSP3는 `ws:`/`wss:`에 스킴 승격 후 self origin으로 일치).
+
+**헤더 절반(배포 측).** meta 태그는 `frame-ancestors`를 실을 수 없고(`report-uri`/`sandbox`도 무시) 콘솔 앞의 리버스 프록시가 전체 헤더를 추가합니다——meta는 헤더를 빠뜨린 배포의 기준선으로 남습니다. daemon nginx vhost(정적 번들을 제공하는 `location /`):
+
+```nginx
+# 콘솔을 제공하는 server 블록 안, 정적 location에서만(/api/의 proxy_pass location은 서버 자신의 응답이라 CSP 불필요):
+add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
+add_header X-Content-Type-Options "nosniff" always;
+add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+```
+
+`nginx -t && nginx -s reload`; 그 다음 브라우저에서 `https://noa.celestia.world/`: 로그인 카드가 스타일 적용되어 렌더링되고 DevTools에 "Refused to …"가 없으며, 로그인 후 대시보드에 착지(RPC WebSocket 업그레이드 성공——`connect-src` 통과), 문서는 프레임화되지 않습니다(`frame-ancestors`). 롤백: `add_header` 두 줄을 지우고 reload; meta 기준선은 번들에 남습니다.
+
 ## systemd 유닛
 
 ```ini

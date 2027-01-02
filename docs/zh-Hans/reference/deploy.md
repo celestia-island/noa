@@ -46,6 +46,29 @@ relay 浏览器回合：点击把浏览器送到服务端自己的入口 `GET /a
 - **不完整**的 relay 配置是启动错误并点名变量——绝不悄悄退回 token 卡。
 - 静态前门须以控制台 bundle 应答 `/oauth/callback`（nginx vhost 的 SPA fallback 已如此），并把 `/api/` 反代到 noa-server；绑定 cookie 需要代理传入 `X-Forwarded-Proto: https` 才会带 `Secure`。
 
+## Content-Security-Policy
+
+控制台在骨架里带一份 CSP 基线（`packages/webui/index.html` 的 `<meta http-equiv>`，由 `src/csp.test.ts` 钉住）：
+
+```
+default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'
+```
+
+- 控制台**只有同源**（自己的 `/assets`、`/api`（REST 与 WebSocket）、favicon），所以每条指令都是 `'self'`；构建产物没有内联 script/style 块，`script-src` 可以是严格的。
+- `style-src` 保留 `'unsafe-inline'`，为了三处从脚本设置 `style` 属性的标签色块（`LabelCreateForm`、`LabelsView`、`MrLabels`）；它是策略里唯一的 `unsafe-`。
+- `connect-src 'self'` 覆盖同源 WebSocket 拨号（CSP3 对 `ws:`/`wss:` 按方案升级后的 self origin 匹配）。
+
+**头部一半（部署侧）。** meta 标签不能承载 `frame-ancestors`（且忽略 `report-uri`/`sandbox`），所以控制台前的反向代理加完整响应头——meta 作为任何忘了配头的部署的基线保留。daemon nginx vhost（服务静态 bundle 的 `location /`）：
+
+```nginx
+# 在服务控制台的 server 块里、仅静态 location（/api/ 的 proxy_pass location 是服务器自己的回答，不需要 CSP）：
+add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
+add_header X-Content-Type-Options "nosniff" always;
+add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+```
+
+`nginx -t && nginx -s reload`；然后在浏览器打开 `https://noa.celestia.world/`：登录卡有样式地渲染、DevTools 控制台没有 "Refused to …"、登录后落到仪表盘（RPC WebSocket 升级成功——`connect-src` 通过）、文档不可被嵌框（`frame-ancestors`）。回滚：删掉两行 `add_header` 并 reload；meta 基线仍在 bundle 里。
+
 ## systemd 单元
 
 ```ini

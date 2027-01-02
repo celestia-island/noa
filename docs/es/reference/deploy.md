@@ -45,6 +45,29 @@ El recorrido del navegador en relay: el clic envía el navegador a la entrada pr
 - Una configuración relay INCOMPLETA es un error de arranque que nombra la variable — nunca un retroceso silencioso a la tarjeta de token.
 - La puerta de entrada estática debe servir `/oauth/callback` con el bundle de la consola (el fallback SPA del vhost nginx ya lo hace) y retransmitir `/api/` a noa-server; la cookie de vínculo necesita `X-Forwarded-Proto: https` desde el proxy para llevar `Secure`.
 
+## Content-Security-Policy
+
+La consola incluye una línea base CSP como `<meta http-equiv>` en su esqueleto (`packages/webui/index.html`, fijada por `src/csp.test.ts`):
+
+```
+default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'
+```
+
+- La consola es **solo de mismo origen** (sus propios `/assets`, `/api` para REST y el WebSocket, el favicon), así que cada directiva es `'self'`; el build no tiene bloques script/style inline, de ahí un `script-src` estricto.
+- `style-src` conserva `'unsafe-inline'` para las tres muestras de etiqueta que fijan un atributo `style` desde el script (`LabelCreateForm`, `LabelsView`, `MrLabels`); es el único token `unsafe-` de la política.
+- `connect-src 'self'` cubre la marcación WebSocket de mismo origen (CSP3 casa el origen self con esquema elevado para `ws:`/`wss:`).
+
+**La mitad de cabecera (despliegue).** Una etiqueta meta no puede llevar `frame-ancestors` (e ignora `report-uri`/`sandbox`), así que el reverse proxy ante la consola añade la cabecera completa — la meta queda como línea base para todo despliegue que la olvide. Vhost nginx del daemon (la `location /` que sirve el bundle estático):
+
+```nginx
+# dentro del bloque server que sirve la consola, solo en la location estática (la location proxy_pass /api/ es la respuesta del propio servidor y no necesita CSP):
+add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
+add_header X-Content-Type-Options "nosniff" always;
+add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+```
+
+`nginx -t && nginx -s reload`; luego en un navegador en `https://noa.celestia.world/`: la tarjeta de inicio de sesión se renderiza con estilo, la consola de DevTools no muestra ningún "Refused to …", iniciar sesión aterriza en el panel (el WebSocket RPC negoció — `connect-src` pasado) y el documento no se enmarca por nada (`frame-ancestors`). Retroceso: quitar las dos líneas `add_header` y recargar; la base meta sigue en el bundle.
+
 ## Unidad de systemd
 
 ```ini

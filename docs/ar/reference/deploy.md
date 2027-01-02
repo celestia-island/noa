@@ -49,6 +49,29 @@
 - تكوين relay **غير المكتمل** خطأ إقلاع يسمّي المتغير — لا تراجع صامت إلى بطاقة الرمز أبدًا.
 - على الباب الأمامي الثابت أن يخدم `/oauth/callback` بحُزمة وحدة التحكم (fallback SPA في vhost nginx يفعل ذلك بالفعل) وأن يمرّر `/api/` إلى noa-server؛ وتحتاج cookie الربط إلى `X-Forwarded-Proto: https` من الوكيل لتحمل `Secure`.
 
+## Content-Security-Policy
+
+تُشحن وحدة التحكم خط CSP أساسي كوسم `<meta http-equiv>` في هيكلها (`packages/webui/index.html`، يثبته `src/csp.test.ts`):
+
+```
+default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'
+```
+
+- وحدة التحكم **من نفس الأصل فقط** (موجوداتها `/assets`، و`/api` لـ REST وWebSocket، والأيقونة)، فكل توجيه هو `'self'`؛ ولا يحوي البناء أي كتلة script/style مضمّنة، لذا `script-src` صارم.
+- يحتفظ `style-src` بـ `'unsafe-inline'` من أجل ثلاث عيّنات تسمية تضبط سمة `style` من السكربت (`LabelCreateForm`، `LabelsView`، `MrLabels`)؛ وهي وحدها الرمز `unsafe-` في السياسة.
+- يغطي `connect-src 'self'` اتصال WebSocket من نفس الأصل (CSP3 يطابق أصل self بعد ترقية المخطط لـ `ws:`/`wss:`).
+
+**نصف الترويسة (النشر).** وسم meta لا يستطيع حمل `frame-ancestors` (ويتجاهل `report-uri`/`sandbox`)، لذا يضيف الوكيل العكسي أمام وحدة التحكم الترويسة الكاملة — ويبقى الـ meta خط الأساس لأي نشر نسيها. vhost nginx على daemon (الـ `location /` التي تقدم الحزمة الثابتة):
+
+```nginx
+# داخل كتلة server التي تقدم وحدة التحكم، في الموقع الثابت فقط (موقع proxy_pass الخاص بـ /api/ هو رد الخادم نفسه ولا يحتاج CSP):
+add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
+add_header X-Content-Type-Options "nosniff" always;
+add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+```
+
+`nginx -t && nginx -s reload`؛ ثم في المتصفح على `https://noa.celestia.world/`: تُرسم بطاقة الدخول بأنماطها، ولا يظهر في DevTools أي "Refused to …"، ويؤدي الدخول إلى لوحة التحكم (نجح ترقية WebSocket لـ RPC — اجتاز `connect-src`)، ولا يُؤطَّر المستند بأي شيء (`frame-ancestors`). التراجع: احذف سطري `add_header` وأعد التحميل؛ يبقى أساس الـ meta في الحزمة.
+
 ## وحدة systemd
 
 ```ini

@@ -48,6 +48,30 @@ The relay browser leg: the click sends the browser to the server's own entry `GE
 - An INCOMPLETE relay configuration is a startup error naming the variable — never a quiet fall back to the token card.
 - The static front door must serve `/oauth/callback` with the console bundle (the nginx vhost's SPA fallback already does) and proxy `/api/` to noa-server; the binding cookie needs `X-Forwarded-Proto: https` from the proxy to carry `Secure`.
 
+## Content-Security-Policy
+
+The console ships a CSP baseline as a `<meta http-equiv>` in its skeleton (`packages/webui/index.html`, pinned by `src/csp.test.ts`):
+
+```
+default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'
+```
+
+- The console is same-origin only (its own `/assets`, `/api` for REST and the WebSocket, the favicon), so every directive is `'self'`; there is no remote origin and no inline script or style block in the build, so `script-src` is strict.
+- `style-src` keeps `'unsafe-inline'` for the three label swatches that set a `style` attribute from script (`LabelCreateForm`, `LabelsView`, `MrLabels`); it is the only `unsafe-` token in the policy.
+- `connect-src 'self'` covers the same-origin WebSocket dial (CSP3 matches the scheme-upgraded self origin for `ws:`/`wss:`).
+
+**The header half (deployment).** A meta tag cannot carry `frame-ancestors` (and ignores `report-uri`/`sandbox`), so the reverse proxy in front of the console adds the full header — the meta stays as the baseline for any deployment that forgets to. For the daemon nginx vhost (`location /` that serves the static bundle):
+
+```nginx
+# inside the server block serving the console, on the static location only (the
+# /api/ proxy_pass location is the server's own answer and needs no CSP):
+add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
+add_header X-Content-Type-Options "nosniff" always;
+add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+```
+
+`nginx -t && nginx -s reload`; then in a browser on `https://noa.celestia.world/`: the sign-in card renders styled, the DevTools console shows no "Refused to …" line, signing in lands on the dashboard (the RPC WebSocket upgraded — `connect-src` passed), and the document is framed by nothing (`frame-ancestors`). Rollback: remove the two `add_header` lines and reload; the meta baseline stays in the bundle.
+
 ## systemd unit
 
 ```ini

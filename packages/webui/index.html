@@ -3,6 +3,14 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- Content-Security-Policy baseline (L14663 residual; the console is
+         same-origin only: its own /assets, /api (REST + WebSocket) and the
+         favicon; three label swatches set a style attribute from script,
+         which is why style-src keeps 'unsafe-inline' — there is no inline
+         script or style block in the build, so script-src is strict).
+         frame-ancestors is ignored in a meta tag by design; the deployment
+         adds the full header (see docs/<locale>/reference/deploy.md). -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
     <!-- The favicon link is injected by the build (brandLogosPlugin): the
          project logo is materialized from the family's logo home and embedded
          as a content-hashed asset, never committed to this repository. -->
