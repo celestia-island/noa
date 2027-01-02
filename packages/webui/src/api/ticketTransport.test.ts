@@ -9,6 +9,8 @@ import { createTicketTransport, mintRpcTicket, RPC_TICKET_PATH, withTicket } fro
 //   * the dial happens ONLY after the mint resolves, and the URL carries
 //     `?ticket=` with the `token` query stripped (the bearer never rides
 //     the URL);
+//     MUT:ticket-not-token (M12) — keeping `?token=` in the dial URL turns
+//     "dials only after the mint" red.
 //   * the mint is a POST with the bearer in a HEADER to the mint route;
 //   * a refused mint closes the channel with the mint's status, so the RPC
 //     client falls back to the poll tier exactly as a refused upgrade does;
