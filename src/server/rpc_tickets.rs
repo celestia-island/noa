@@ -34,6 +34,11 @@ use crate::server::user_registry::Identity;
 /// How long a minted ticket may be spent.
 pub const TICKET_TTL_SECS: u64 = 30;
 
+/// The mint route's path, as the bearer middleware exempts it by exact
+/// match (see `server::auth_middleware`): minting writes nothing and a
+/// reader needs a ticket to open the RPC WebSocket at all.
+pub const RPC_TICKET_PATH: &str = "/api/auth/rpc-ticket";
+
 /// Upper bound on live (minted, unspent) tickets.
 pub const MAX_TICKETS: usize = 4096;
 
@@ -200,17 +205,23 @@ mod tests {
     use axum::response::IntoResponse;
     use tower::ServiceExt;
 
-    /// The mounted routes with a scratch redb (a TempDir file — redb has no
-    /// in-memory builder) and the bootstrap token.
-    fn app() -> (tempfile::TempDir, axum::Router) {
+    /// The state behind `app()`, for tests that mount their own routes.
+    fn app_state() -> (tempfile::TempDir, AppState) {
         let tmp = tempfile::TempDir::new().expect("tmp");
         let db = Arc::new(
             redb::Database::builder()
                 .create(tmp.path().join("t.redb"))
                 .expect("db"),
         );
-        let router =
-            crate::server::router(AppState::new(db).with_api_token("bootstrap-token".to_string()));
+        let state = AppState::new(db).with_api_token("bootstrap-token".to_string());
+        (tmp, state)
+    }
+
+    /// The mounted routes with a scratch redb (a TempDir file — redb has no
+    /// in-memory builder) and the bootstrap token.
+    fn app() -> (tempfile::TempDir, axum::Router) {
+        let (tmp, state) = app_state();
+        let router = crate::server::router(state);
         (tmp, router)
     }
 
@@ -235,6 +246,163 @@ mod tests {
         let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(doc["ticket"].as_str().map(str::len), Some(64));
         assert_eq!(doc["expires_in"], TICKET_TTL_SECS);
+    }
+
+    /// A READER may mint (the WebSocket is how a reader reads at all): the
+    /// route is exempt from the write gate by exact path, while the
+    /// unauthenticated 401 and the reader's 403 on a real write both stand.
+    #[tokio::test]
+    async fn a_reader_mints_a_ticket_but_still_cannot_write() {
+        let (_tmp, app) = app();
+        // Register a reader through the admin surface (the bootstrap token
+        // is admin), keep its one-time token.
+        let minted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/users")
+                    .header("Authorization", "Bearer bootstrap-token")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"name":"reader-one","role":"reader"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(minted.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(minted.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let reader_token = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!reader_token.is_empty());
+
+        // The reader mints a ticket: 200 with a ticket for THAT identity.
+        let mint = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(RPC_TICKET_PATH)
+                    .header("Authorization", format!("Bearer {reader_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mint.status(), StatusCode::OK, "a reader may mint a ticket");
+        let bytes = axum::body::to_bytes(mint.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let ticket = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["ticket"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(ticket.len(), 64);
+
+        // The SAME reader on a real write (another user row) is still 403.
+        let forbidden = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/users")
+                    .header("Authorization", format!("Bearer {reader_token}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"name":"reader-two","role":"reader"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // MUT:w935-reader-mint-only — widening the exemption to a prefix
+        // (`/api/auth/`) or dropping the `!identity.can_write()` arm turns
+        // this 403 into a 201 and goes red.
+        assert_eq!(
+            forbidden.status(),
+            StatusCode::FORBIDDEN,
+            "the reader still cannot write"
+        );
+    }
+
+    /// The write gate's ticket-mint exemption is by EXACT path. Built as a
+    /// bare router (the middleware over two POST routes under `/api/auth/`)
+    /// so a reader's verdict is read per route: 200 on the mint, 403 on the
+    /// sibling — a prefix exemption would turn the sibling into a 200.
+    #[tokio::test]
+    async fn the_write_gate_exempts_only_the_exact_mint_path() {
+        use axum::{routing::post, Router};
+        let (_tmp, state) = app_state();
+        let registry = state.user_registry.clone_for_tests();
+        let router: Router = Router::new()
+            .route(RPC_TICKET_PATH, post(|| async { StatusCode::OK }))
+            .route("/api/auth/other", post(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::server::auth_middleware_for_tests,
+            ))
+            .with_state(state);
+        // Register a reader (admin bootstrap mints it).
+        let row = registry.mint("reader-gate", "reader", None).await.unwrap();
+        let reader = row.raw_token;
+        let call = |path: &'static str, token: String| {
+            let router = router.clone();
+            async move {
+                router
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(path)
+                            .header("Authorization", format!("Bearer {token}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        assert_eq!(
+            call(RPC_TICKET_PATH, reader.clone()).await,
+            StatusCode::OK,
+            "the reader mints"
+        );
+        // MUT:w935-exact-mint-path — a prefix exemption (`/api/auth/`)
+        // makes this sibling 200 and goes red.
+        assert_eq!(
+            call("/api/auth/other", reader).await,
+            StatusCode::FORBIDDEN,
+            "the sibling POST under /api/auth/ is an ordinary write for a reader"
+        );
+    }
+    /// The exemption is by EXACT path: a POST one segment off the mint
+    /// route is no route at all (404) and is never treated as the mint —
+    /// the ordinary write gate still applies to every real write route (the
+    /// reader's 403 is pinned by `a_reader_mints_a_ticket_but_still_cannot_write`).
+    #[tokio::test]
+    async fn the_ticket_mint_exemption_is_by_exact_path() {
+        let (_tmp, app) = app();
+        let near_miss = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/rpc-ticket/extra")
+                    .header("Authorization", "Bearer bootstrap-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // Even as admin: the sibling path is not the mint route (no ticket).
+        // MUT:w935-exact-path — a prefix match (`/api/auth/`) would still
+        // be no route, so this pins the ROUTE, while the reader test above
+        // pins that the GATE did not widen.
+        assert_eq!(
+            near_miss.status(),
+            StatusCode::NOT_FOUND,
+            "{:?}",
+            near_miss.status()
+        );
     }
 
     #[tokio::test]

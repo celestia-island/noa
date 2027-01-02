@@ -709,6 +709,16 @@ export function createRpcGateway(baseUrl?: string, getToken: () => string | null
       transport: ticketsEnabled()
         ? createTicketTransport(url, token)
         : undefined,
+      // Ticket mode moves the credential out of EVERY URL that leaves the
+      // browser. The client (plana-rpc-client 0.2.0) builds its push-tier
+      // URLs with `?token=<bearer>` itself — WebSocket AND SSE — and hands
+      // them to the transport; the ticket transport is where both are
+      // stopped: it dials WS with a one-time ticket instead, and never
+      // dials SSE at all (noa has no /events route; the request would only
+      // 404, but it would still leave with the bearer in the URL). The
+      // poll tier always carried the Bearer in a header. (`wsAuth: "header"`
+      // exists in the client's source but not in the published 0.2.0, so the
+      // transport is the seam that can close this today.)
       // The default pins localhost to the HTTP-only tier; the console wants
       // the push lane there too (the client's `local` auto-detection).
       local: false,

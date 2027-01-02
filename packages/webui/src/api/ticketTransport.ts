@@ -24,6 +24,7 @@
 
 import {
   createBrowserTransport,
+  type SseChannel,
   type Transport,
   type WsChannel,
   type WsCloseInfo,
@@ -62,6 +63,37 @@ export function withTicket(url: string, ticket: string): string {
   parsed.searchParams.delete("token");
   parsed.searchParams.set("ticket", ticket);
   return parsed.toString();
+}
+
+/** Throw when a URL about to be dialled still carries the bearer in its
+ *  query. The whole point of ticket mode is that no URL does; this is the
+ *  seatbelt in front of the dial, not the mechanism (the client is told
+ *  `wsAuth: "header"` so it never puts one there). */
+export function assertNoBearer(url: string): void {
+  const params = new URL(url).searchParams;
+  const token = params.get("token");
+  if (token !== null && token !== "") {
+    throw new Error(`refusing to dial a URL that carries the bearer in its query: ${new URL(url).pathname}`);
+  }
+}
+
+/** A channel for a stream that must never be opened: already closed, so
+ *  the client's SSE tier resolves `false` at once and falls back to poll. */
+function neverDialSse(url: string): SseChannel {
+  // The incoming URL DOES carry the bearer (the client's query carriage);
+  // that is exactly why it is dropped rather than dialled. No assertion
+  // here: the seatbelt is for URLs about to LEAVE, and this one never does.
+  let _ = url;
+  return {
+    readyState: "closed",
+    onOpen: () => () => {},
+    onEvent: () => () => {},
+    onError: (cb) => {
+      queueMicrotask(() => cb(new Error("SSE is not offered in ticket mode; the poll tier carries the credential in a header")));
+      return () => {};
+    },
+    close() {},
+  };
 }
 
 /** A channel that forwards to a real one once it exists. Until then it is
@@ -159,16 +191,30 @@ export function createTicketTransport(
 ): Transport {
   return {
     request: (req) => inner.request(req),
-    openSse: (url, opts) => inner.openSse(url, opts),
+    // noa serves no SSE route (`/api/rpc/events` does not exist), so the
+    // client's SSE tier is a request that can only 404 — and in the client's
+    // `query` carriage it was a request with the bearer in the URL (W935
+    // S1). The transport answers with a channel that never dials: the
+    // client sees a closed stream and settles on the poll tier, which
+    // carries the Bearer in a HEADER (the HTTP lane always could). Nothing
+    // is sent, so nothing can leak.
+    openSse: (url) => neverDialSse(url),
     close: () => inner.close?.(),
     openWs(url: string, opts?: WsOptions): WsChannel {
       const channel = new DeferredChannel();
       void (async () => {
         try {
           const { ticket } = await mintRpcTicket(base, getToken);
+          // The client hands its dial URL over WITH `?token=<bearer>` (its
+          // default carriage, and the probe path always does); the ticket
+          // replaces it — `withTicket` strips the token before the ticket
+          // is joined — and the seatbelt then checks the URL that will
+          // actually leave, not the one that came in.
+          const dial = withTicket(url, ticket);
+          assertNoBearer(dial);
           // The ticket rides the URL; no header credential is sent with it
           // (a browser cannot, and the ticket is the whole credential).
-          channel.attach(inner.openWs(withTicket(url, ticket), opts));
+          channel.attach(inner.openWs(dial, opts));
         } catch (error) {
           const status = /^(?:ticket mint refused: )(\d+)$/.exec(
             error instanceof Error ? error.message : String(error),

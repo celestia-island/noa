@@ -139,12 +139,24 @@ describe("the ticket transport", () => {
     expect(channel.readyState).toBe("closed");
   });
 
-  it("passes request and SSE through to the inner transport", async () => {
+  it("passes requests through and never hands SSE to the inner transport", async () => {
+    // W935 S1: the HTTP lane (header-carried) passes through; the SSE tier
+    // is answered with a channel that never dials — the client's SSE URL
+    // carries the bearer in query mode, and noa has no /events route anyway.
     const inner = fakeInner();
     const transport = createTicketTransport("http://noa.test", () => "secret", inner.transport);
     await transport.request({ url: "http://noa.test/x", method: "GET" } as never);
-    transport.openSse?.("http://noa.test/s");
     expect(inner.transport.request).toHaveBeenCalledTimes(1);
-    expect(inner.transport.openSse).toHaveBeenCalledTimes(1);
+    // MUT:w935-sse-never-dialled — passing the URL to `inner.openSse`
+    // (the pre-W935 line) makes this red.
+    const sse = transport.openSse?.("http://noa.test/api/rpc/events?token=secret");
+    expect(inner.transport.openSse).not.toHaveBeenCalled();
+    expect(sse?.readyState).toBe("closed");
+    // A caller that still subscribes is told at once, so the client falls
+    // back to the poll tier instead of waiting on a stream that never opens.
+    const errors: unknown[] = [];
+    sse?.onError((e) => errors.push(e));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(errors).toHaveLength(1);
   });
 });
