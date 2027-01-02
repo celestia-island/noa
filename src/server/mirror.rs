@@ -259,7 +259,7 @@ impl MirrorEngine {
         // cannot push refs.
         if job.backflow && lane == "git" {
             match self.backflow_push(job, &scratch).await {
-                Ok(_) => notes.push("backflow=pushed".to_string()),
+                Ok(report) => notes.push(format!("backflow={report}")),
                 Err(e) => {
                     failed += 1;
                     notes.push(format!("backflow=FAILED: {e:#}"));
@@ -1059,28 +1059,90 @@ impl MirrorEngine {
     }
 
     /// W2a2 back-flow lane (authority-flip transition form): pushes the
-    /// scratch's mirrored state to the origin remote — local master, all
+    /// scratch's mirrored state to the origin remote — local heads, all
     /// tags, and the imported PR heads (`refs/pull-heads/<N>` →
-    /// `refs/noa/pr/<N>`; GitHub refuses pushes to `refs/pull/*`). Force
-    /// specs throughout: post-flip noa is the write authority, so the
-    /// origin's refs converge to the scratch's state.
-    async fn backflow_push(&self, job: &MirrorJob, scratch: &Path) -> Result<()> {
-        let mut argv: Vec<&str> = vec![
-            "push",
-            "--atomic",
-            "origin",
-            "+refs/heads/*:refs/heads/*",
-            "+refs/tags/*:refs/tags/*",
-        ];
-        // The PR spec only when the scratch actually carries pull-heads —
-        // an unmatched glob refspec fails the WHOLE atomic push (empty
-        // fixtures have none).
-        let pr_refs = self
-            .git_stdout(scratch, &["for-each-ref", "refs/pull-heads"])
+    /// `refs/noa/pr/<N>`; GitHub refuses pushes to `refs/pull/*`).
+    ///
+    /// Post-flip noa is the write authority for the refs IT advanced, and
+    /// the origin's refs converge to the scratch's state for those — but
+    /// only those. The scratch also carries heads noa never wrote (every
+    /// branch of the origin, mirrored), and for those the ORIGIN is the
+    /// authority: a head the origin moved past while the scratch held an
+    /// older tip must never be pushed back. Before W917 the push was a
+    /// forced GLOB (`+refs/heads/*:refs/heads/*`), so a stale local head
+    /// rewound the origin's advanced branch — which is exactly how
+    /// celestia-devtools #457's head was force-pushed back to a pre-restore
+    /// commit by the `celestia-devtools` job (2027-01-02 23:58 CST).
+    ///
+    /// So every local ref is classified against the origin's CURRENT tip
+    /// (`refs/remotes/origin/*`, fast-forward fetched by `ensure_scratch`
+    /// moments earlier) and only the noa-leading refs are pushed, each by
+    /// an EXPLICIT refspec — a stale or diverged ref is not in the push at
+    /// all, so the atomic push cannot carry it:
+    ///
+    /// | local vs origin                  | verdict                              |
+    /// |----------------------------------|--------------------------------------|
+    /// | no origin tip                    | push (a branch noa created)          |
+    /// | local descends from origin       | push (noa ahead — the normal case)   |
+    /// | equal                            | skip (nothing to move)               |
+    /// | local is an ancestor of origin   | skip (origin ahead; the next fetch converges the scratch) |
+    /// | diverged                         | skip + warn (both sides wrote; noa has no claim to overwrite) |
+    ///
+    /// Tags have no origin-tracking ref, so they are compared against the
+    /// tags the origin advertises (`ls-remote --tags`, which the same
+    /// `fetch --tags --prune-tags` just mirrored): a tag only the scratch
+    /// has is noa's (push), one both have with the same object is equal
+    /// (skip), and one that differs is pushed only when noa re-pointed it —
+    /// a local tag that is an ancestor of the origin's is stale and skipped.
+    /// PR heads land under `refs/noa/pr/*` on the origin, mirrored into
+    /// `refs/noa-remote/pr/*` at the top of this function; the same five
+    /// verdicts apply against that.
+    ///
+    /// The function returns the verdict counts so `execute` can record them
+    /// in the job detail (`backflow=pushed pushed=.. skipped=.. diverged=..`);
+    /// a divergence is reported, never silently dropped.
+    async fn backflow_push(&self, job: &MirrorJob, scratch: &Path) -> Result<BackflowReport> {
+        // The origin's view of its own PR refs, if it carries any: fetched
+        // separately because the scratch's configured refspec does not
+        // cover refs/noa/pr/*. Absent (or the origin has none) leaves PR
+        // heads classified as "no origin tip" and pushed — the normal
+        // import case for a PR the origin has not mirrored yet.
+        let _ = self
+            .git(
+                scratch,
+                &[
+                    "fetch",
+                    "--quiet",
+                    "origin",
+                    "+refs/noa/pr/*:refs/noa-remote/pr/*",
+                ],
+            )
+            .await;
+        let heads = self
+            .classify_refs(scratch, "refs/heads", "refs/remotes/origin", "refs/heads")
             .await?;
-        if !pr_refs.trim().is_empty() {
-            argv.push("+refs/pull-heads/*:refs/noa/pr/*");
+        let tags = self.classify_tags(scratch).await?;
+        let pr_heads = self.classify_pr_heads(scratch).await?;
+        let mut report = BackflowReport::default();
+        for class in [&heads, &tags, &pr_heads] {
+            report.absorb(class);
         }
+        for d in &report.diverged {
+            tracing::warn!(
+                "mirror {}: backflow skipped diverged ref {} (local {} ; origin {}): both sides advanced, noa does not overwrite the origin — reconcile by hand",
+                job.name, d.name, d.local, d.origin.as_deref().unwrap_or("<none>")
+            );
+        }
+        for s in &report.stale {
+            tracing::info!(
+                "mirror {}: backflow skipped stale ref {} (local {} is behind origin {}): the next fetch converges the scratch",
+                job.name, s.name, s.local, s.origin.as_deref().unwrap_or("<none>")
+            );
+        }
+        if report.push.is_empty() {
+            return Ok(report);
+        }
+        let mut argv: Vec<String> = vec!["push".to_string(), "--atomic".to_string()];
         // Push credential: the scratch's origin URL carries no token
         // (fetches on public repos are anonymous) — a bare `git push
         // origin` sends no credential and GitHub rejects the write. Embed
@@ -1097,12 +1159,160 @@ impl MirrorEngine {
             (Some(t), Some(rest)) => format!("https://x-access-token:{t}@{rest}"),
             _ => "origin".to_string(),
         };
-        argv[2] = &push_target;
-        self.git(scratch, &argv).await?;
-        let _ = job;
-        Ok(())
+        argv.push(push_target);
+        for spec in &report.push {
+            argv.push(format!("+{}:{}", spec.local, spec.remote));
+        }
+        let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
+        self.git(scratch, &argv_ref).await?;
+        Ok(report)
     }
 
+    /// Classify every local ref under `local_prefix` against the origin's
+    /// tip under `origin_prefix` (same suffix) for the five verdicts of
+    /// [`Self::backflow_push`]; `remote_prefix` is what a pushed local ref
+    /// is named on the origin.
+    async fn classify_refs(
+        &self,
+        scratch: &Path,
+        local_prefix: &str,
+        origin_prefix: &str,
+        remote_prefix: &str,
+    ) -> Result<RefClass> {
+        let listing = self
+            .git_stdout(
+                scratch,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    local_prefix,
+                ],
+            )
+            .await?;
+        let mut class = RefClass::default();
+        for line in listing.lines().filter(|l| !l.trim().is_empty()) {
+            let mut parts = line.split_whitespace();
+            let (Some(local_ref), Some(local_oid)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let suffix = local_ref
+                .strip_prefix(local_prefix)
+                .unwrap_or("")
+                .trim_start_matches('/');
+            if suffix.is_empty() {
+                continue;
+            }
+            let origin_ref = format!("{origin_prefix}/{suffix}");
+            let origin_oid = self
+                .git_stdout(scratch, &["rev-parse", "--verify", "--quiet", &origin_ref])
+                .await
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let remote_ref = format!("{remote_prefix}/{suffix}");
+            let verdict = self.decide(scratch, local_oid, origin_oid.as_deref()).await;
+            class.record(
+                verdict,
+                suffix.to_string(),
+                local_oid.to_string(),
+                origin_oid,
+                local_ref.to_string(),
+                remote_ref,
+            );
+        }
+        Ok(class)
+    }
+
+    /// The five verdicts for one ref by ancestry against the origin's tip.
+    async fn decide(&self, scratch: &Path, local: &str, origin: Option<&str>) -> RefVerdict {
+        let Some(origin) = origin else {
+            return RefVerdict::Push;
+        };
+        if local == origin {
+            return RefVerdict::SkipEqual;
+        }
+        if self.is_ancestor(scratch, origin, local).await {
+            // origin ⊆ local: noa is ahead (a fast-forward, or further).
+            return RefVerdict::Push;
+        }
+        if self.is_ancestor(scratch, local, origin).await {
+            // local ⊆ origin: the origin moved on and the scratch never
+            // wrote this head — stale, not ours to push.
+            return RefVerdict::SkipStale;
+        }
+        RefVerdict::SkipDiverged
+    }
+
+    /// Tags against the tags the origin advertises right now.
+    async fn classify_tags(&self, scratch: &Path) -> Result<RefClass> {
+        let local = self
+            .git_stdout(
+                scratch,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    "refs/tags",
+                ],
+            )
+            .await?;
+        let remote = self
+            .git_stdout(scratch, &["ls-remote", "--tags", "origin"])
+            .await
+            .unwrap_or_default();
+        let mut remote_tags: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for line in remote.lines() {
+            let mut parts = line.split_whitespace();
+            if let (Some(oid), Some(name)) = (parts.next(), parts.next()) {
+                remote_tags.insert(name.to_string(), oid.to_string());
+            }
+        }
+        let mut class = RefClass::default();
+        for line in local.lines().filter(|l| !l.trim().is_empty()) {
+            let mut parts = line.split_whitespace();
+            let (Some(local_ref), Some(local_oid)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            // An annotated tag advertises the tag object and its peeled
+            // commit; the local objectname is the tag object — match the
+            // un-peeled spelling.
+            let origin_oid = remote_tags.get(local_ref).cloned();
+            let verdict = self.decide(scratch, local_oid, origin_oid.as_deref()).await;
+            class.record(
+                verdict,
+                local_ref.trim_start_matches("refs/tags/").to_string(),
+                local_oid.to_string(),
+                origin_oid,
+                local_ref.to_string(),
+                local_ref.to_string(),
+            );
+        }
+        Ok(class)
+    }
+
+    /// PR heads (`refs/pull-heads/<N>`) are pushed to `refs/noa/pr/<N>` on
+    /// the origin; classify against the origin's `refs/noa/pr/*` as the
+    /// scratch last saw them (`refs/noa-remote/pr/*`, fetched at the top of
+    /// `backflow_push`; absent when the origin carries none).
+    async fn classify_pr_heads(&self, scratch: &Path) -> Result<RefClass> {
+        self.classify_refs(
+            scratch,
+            "refs/pull-heads",
+            "refs/noa-remote/pr",
+            "refs/noa/pr",
+        )
+        .await
+    }
+
+    /// `true` when `ancestor` is an ancestor of (or equal to) `descendant`.
+    async fn is_ancestor(&self, scratch: &Path, ancestor: &str, descendant: &str) -> bool {
+        self.git(
+            scratch,
+            &["merge-base", "--is-ancestor", ancestor, descendant],
+        )
+        .await
+        .is_ok()
+    }
     async fn reconcile_tag_refs(&self, job: &MirrorJob, live: &[String]) -> Result<()> {
         let prefix = format!("mirror/{}/tags/", job.name);
         let ref_store = RedbRefStore::new(Arc::clone(&self.db))?;
@@ -1628,6 +1838,123 @@ fn bad_request(msg: impl std::fmt::Display) -> (StatusCode, Json<ApiError>) {
             error: msg.to_string(),
         }),
     )
+}
+
+// ── W917: what the back-flow lane may push ─────────────────────────────────
+//
+// The back-flow lane is noa's authority as a WRITER: it pushes the refs
+// noa advanced and nothing else. Every local ref is classified against
+// the origin's current tip before the push, and only the noa-leading refs
+// enter the (still atomic) push by explicit refspec — a stale or diverged
+// ref is never in it. The report rides into the job detail so an operator
+// can see what was held back and why.
+
+/// One ref's verdict against the origin's tip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefVerdict {
+    /// No origin tip, or the local descends from it: noa leads, push.
+    Push,
+    /// Same object on both sides: nothing to move.
+    SkipEqual,
+    /// The local is an ancestor of the origin's: the origin moved on and
+    /// noa never wrote this head — stale, not ours to push.
+    SkipStale,
+    /// Neither side is an ancestor of the other: both wrote; noa has no
+    /// claim to overwrite the origin.
+    SkipDiverged,
+}
+
+/// A ref the back-flow lane will push: the local ref and what it is named
+/// on the origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RefSpec {
+    local: String,
+    remote: String,
+}
+
+/// One ref the lane held back, with both tips for the log line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeldRef {
+    name: String,
+    local: String,
+    origin: Option<String>,
+}
+
+/// The classification of one ref family (heads, tags, PR heads).
+#[derive(Debug, Default)]
+struct RefClass {
+    push: Vec<RefSpec>,
+    stale: Vec<HeldRef>,
+    diverged: Vec<HeldRef>,
+    equal: usize,
+}
+
+impl RefClass {
+    fn record(
+        &mut self,
+        verdict: RefVerdict,
+        name: String,
+        local: String,
+        origin: Option<String>,
+        local_ref: String,
+        remote_ref: String,
+    ) {
+        match verdict {
+            RefVerdict::Push => self.push.push(RefSpec {
+                local: local_ref,
+                remote: remote_ref,
+            }),
+            RefVerdict::SkipEqual => self.equal += 1,
+            RefVerdict::SkipStale => self.stale.push(HeldRef {
+                name,
+                local,
+                origin,
+            }),
+            RefVerdict::SkipDiverged => self.diverged.push(HeldRef {
+                name,
+                local,
+                origin,
+            }),
+        }
+    }
+}
+
+/// What one back-flow push did, recorded in the job detail.
+#[derive(Debug, Default)]
+struct BackflowReport {
+    push: Vec<RefSpec>,
+    equal: usize,
+    stale: Vec<HeldRef>,
+    diverged: Vec<HeldRef>,
+}
+
+impl BackflowReport {
+    fn absorb(&mut self, class: &RefClass) {
+        self.push.extend(class.push.iter().cloned());
+        self.equal += class.equal;
+        self.stale.extend(class.stale.iter().cloned());
+        self.diverged.extend(class.diverged.iter().cloned());
+    }
+}
+
+impl std::fmt::Display for BackflowReport {
+    /// The job-detail spelling: `pushed=N skipped=.. diverged=..`, then
+    /// the held refs by name so an operator can act on them. Begins with
+    /// `pushed` so the pre-W917 `backflow=pushed` grep keeps matching.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "pushed={} unchanged={} stale={} diverged={}",
+            self.push.len(),
+            self.equal,
+            self.stale.len(),
+            self.diverged.len()
+        )?;
+        for h in self.stale.iter().chain(self.diverged.iter()) {
+            write!(f, " held={}", h.name)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3019,6 +3346,460 @@ mod tests {
         assert_eq!(
             git_blob_oid(b"hello\n"),
             "ce013625030ba8dba906f756967f9e9ca394464a"
+        );
+    }
+    // ── W917: the back-flow lane never rewinds the origin ──────────────────
+    //
+    // celestia-devtools #457 was force-pushed back to a pre-restore commit
+    // by the `celestia-devtools` job: its scratch held a stale
+    // `native-controls` the origin had moved past, and the old glob
+    // `+refs/heads/*:refs/heads/*` pushed it over the advanced branch. The
+    // lane now classifies every local ref against the origin's current tip
+    // and pushes only the noa-leading ones, by explicit refspec. Each case
+    // below builds one origin/scratch shape, runs `backflow_push` against a
+    // `file://` origin (no token needed; the push really lands), and reads
+    // the ORIGIN back — the only witness that matters.
+
+    /// A back-flow-enabled job over a fresh origin, after one mirror wave
+    /// has built the scratch: the scratch mirrors the origin's master.
+    async fn backflow_fixture(
+        label: &str,
+    ) -> (tempfile::TempDir, MirrorEngine, String, PathBuf, PathBuf) {
+        let (dir, engine, name) = engine_with_fixture(label).await;
+        engine.run_job(&name).await.unwrap();
+        let store = MirrorJobStore::new(Arc::clone(&engine.db)).unwrap();
+        let mut job = store.get(&name).await.unwrap().unwrap();
+        job.backflow = true;
+        job.branches = vec!["master".into()];
+        store.upsert(job).await.unwrap();
+        let scratch = engine.cfg.scratch_dir.join(format!("{name}.git"));
+        let origin = dir.path().join("origin.git");
+        (dir, engine, name, scratch, origin)
+    }
+
+    /// Add a commit to a branch of a bare `file://` origin through a
+    /// throwaway work clone, and return the new tip.
+    fn advance_origin(origin: &Path, branch: &str, file: &str, content: &[u8]) -> String {
+        let work = tempfile::tempdir().unwrap();
+        run(
+            work.path(),
+            &[
+                "clone",
+                "--quiet",
+                "--branch",
+                branch,
+                origin.to_str().unwrap(),
+                ".",
+            ],
+        );
+        std::fs::write(work.path().join(file), content).unwrap();
+        run(work.path(), &["add", "-A"]);
+        run(
+            work.path(),
+            &[
+                "commit",
+                "--quiet",
+                "-m",
+                "origin-side",
+                "--author=dev <d@x.local>",
+            ],
+        );
+        run(work.path(), &["push", "--quiet", "origin", branch]);
+        run_out(work.path(), &["rev-parse", "HEAD"])
+    }
+
+    /// Move a LOCAL head of the scratch to `oid` (what a noa-side write
+    /// or a stale mirror leaves behind).
+    fn set_local(scratch: &Path, ref_name: &str, oid: &str) {
+        run(scratch, &["update-ref", ref_name, oid]);
+    }
+
+    /// The tip a bare repo holds for `ref_name`.
+    fn tip(repo: &Path, ref_name: &str) -> String {
+        run_out(repo, &["rev-parse", "--verify", "--quiet", ref_name])
+    }
+
+    /// Refresh the scratch's `refs/remotes/origin/*` from the origin the
+    /// way `ensure_scratch` does (fast-forward fetch), so classification
+    /// sees the origin's current tips without a full wave.
+    async fn refetch_origin(engine: &MirrorEngine, scratch: &Path) {
+        engine
+            .git(
+                scratch,
+                &[
+                    "fetch",
+                    "--quiet",
+                    "origin",
+                    "+refs/heads/*:refs/remotes/origin/*",
+                ],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn backflow_does_not_rewind_an_origin_that_moved_past_a_stale_local() {
+        // The #457 shape: origin advances `master` to a new commit; the
+        // scratch keeps the OLD tip (noa never wrote it). The push must
+        // leave the origin alone.
+        let (_d, engine, name, scratch, origin) = backflow_fixture("bf-stale").await;
+        let stale = tip(&origin, "refs/heads/master");
+        let advanced = advance_origin(&origin, "master", "upstream.md", b"from the origin\n");
+        assert_ne!(stale, advanced);
+        // The scratch still holds the old tip and now learns the origin's.
+        refetch_origin(&engine, &scratch).await;
+        let job = MirrorJobStore::new(Arc::clone(&engine.db))
+            .unwrap()
+            .get(&name)
+            .await
+            .unwrap()
+            .unwrap();
+        let report = engine.backflow_push(&job, &scratch).await.unwrap();
+        // Nothing of the scratch's is ahead of the origin → nothing pushed.
+        assert!(report.push.is_empty(), "{report:?}");
+        assert_eq!(report.stale.len(), 1, "master is reported stale");
+        // MUT:w917-stale-not-rewound — the pre-W917 glob would have
+        // force-pushed `stale` here and the origin would read it back.
+        assert_eq!(
+            tip(&origin, "refs/heads/master"),
+            advanced,
+            "the origin was rewound"
+        );
+        assert!(report.to_string().starts_with("pushed=0"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn backflow_pushes_a_head_noa_advanced() {
+        // The normal authority-flip case: a noa-side write lands on the
+        // scratch's LOCAL master (a receive-pack push), the origin is
+        // behind — the push carries it, origin converges.
+        let (_d, engine, name, scratch, origin) = backflow_fixture("bf-ahead").await;
+        let base = tip(&origin, "refs/heads/master");
+        // A noa-side commit on top of the origin's tip, written straight
+        // into the scratch (what a receive-pack push leaves behind).
+        let work = tempfile::tempdir().unwrap();
+        run(
+            work.path(),
+            &["clone", "--quiet", scratch.to_str().unwrap(), "."],
+        );
+        std::fs::write(work.path().join("noa.md"), b"written on the noa side\n").unwrap();
+        run(work.path(), &["add", "-A"]);
+        run(
+            work.path(),
+            &[
+                "commit",
+                "--quiet",
+                "-m",
+                "noa-side",
+                "--author=noa <n@x.local>",
+            ],
+        );
+        let noa_tip = run_out(work.path(), &["rev-parse", "HEAD"]);
+        run(
+            work.path(),
+            &["push", "--quiet", "origin", "master:refs/heads/master"],
+        );
+        set_local(&scratch, "refs/heads/master", &noa_tip);
+        assert_eq!(
+            tip(&origin, "refs/heads/master"),
+            base,
+            "the origin is still behind"
+        );
+        let job = MirrorJobStore::new(Arc::clone(&engine.db))
+            .unwrap()
+            .get(&name)
+            .await
+            .unwrap()
+            .unwrap();
+        let report = engine.backflow_push(&job, &scratch).await.unwrap();
+        assert_eq!(report.push.len(), 1, "{report:?}");
+        assert_eq!(
+            tip(&origin, "refs/heads/master"),
+            noa_tip,
+            "the origin did not converge to noa"
+        );
+    }
+
+    #[tokio::test]
+    async fn backflow_pushes_a_fast_forward_and_skips_an_equal_head() {
+        // Equal: master is the same object on both sides after the mirror
+        // wave → skip. Fast-forward: the ORIGIN's `feature` sits at master's
+        // tip and noa advanced the scratch's local `feature` by one commit
+        // (local descends from the origin's) → push.
+        let (_d, engine, name, scratch, origin) = backflow_fixture("bf-ff-eq").await;
+        let base = run_out(
+            &origin,
+            &["rev-parse", "--verify", "--quiet", "refs/heads/master"],
+        );
+        run(&origin, &["branch", "feature", &base]);
+        refetch_origin(&engine, &scratch).await;
+        run(
+            &scratch,
+            &[
+                "fetch",
+                "--quiet",
+                "origin",
+                "+refs/heads/feature:refs/heads/feature",
+            ],
+        );
+        // noa advances the local feature by one commit, objects written INTO
+        // the scratch (a receive-pack push lands there).
+        let work = tempfile::tempdir().unwrap();
+        run(
+            work.path(),
+            &[
+                "clone",
+                "--quiet",
+                "--branch",
+                "feature",
+                scratch.to_str().unwrap(),
+                ".",
+            ],
+        );
+        std::fs::write(work.path().join("f.md"), b"f\n").unwrap();
+        run(work.path(), &["add", "-A"]);
+        run(
+            work.path(),
+            &[
+                "commit",
+                "--quiet",
+                "-m",
+                "noa-ff",
+                "--author=noa <n@x.local>",
+            ],
+        );
+        let feature_noa = run_out(work.path(), &["rev-parse", "HEAD"]);
+        run(
+            work.path(),
+            &["push", "--quiet", "origin", "feature:refs/heads/feature"],
+        );
+        assert_eq!(tip(&scratch, "refs/heads/feature"), feature_noa);
+        assert_eq!(
+            tip(&origin, "refs/heads/feature"),
+            base,
+            "the origin is still at the old tip"
+        );
+        let job = MirrorJobStore::new(Arc::clone(&engine.db))
+            .unwrap()
+            .get(&name)
+            .await
+            .unwrap()
+            .unwrap();
+        let report = engine.backflow_push(&job, &scratch).await.unwrap();
+        // master equal (skipped), feature fast-forward (pushed).
+        assert_eq!(report.push.len(), 1, "{report:?}");
+        assert_eq!(report.equal, 1, "{report}");
+        assert!(
+            report.stale.is_empty() && report.diverged.is_empty(),
+            "{report:?}"
+        );
+        // MUT:w917-ff-pushed — treating "local descends from origin" as
+        // stale would leave the origin at `base` here.
+        assert_eq!(
+            tip(&origin, "refs/heads/feature"),
+            feature_noa,
+            "the fast-forward did not land"
+        );
+        assert_eq!(
+            tip(&origin, "refs/heads/master"),
+            base,
+            "equal master moved"
+        );
+    }
+
+    #[tokio::test]
+    async fn backflow_skips_a_diverged_head_and_reports_it() {
+        // Both sides wrote: origin advanced master from base→O, the
+        // scratch's master moved base→N with N not descending from O. The
+        // push must not touch the origin; the report names the ref.
+        let (_d, engine, name, scratch, origin) = backflow_fixture("bf-diverged").await;
+        let base = run_out(
+            &origin,
+            &["rev-parse", "--verify", "--quiet", "refs/heads/master"],
+        );
+        let origin_tip = advance_origin(&origin, "master", "o.md", b"origin\n");
+        // A DIFFERENT commit on the local, from the same base, its objects
+        // pushed INTO the scratch so the bare repo can hold the ref.
+        let work = tempfile::tempdir().unwrap();
+        run(
+            work.path(),
+            &["clone", "--quiet", scratch.to_str().unwrap(), "."],
+        );
+        run(work.path(), &["checkout", "--quiet", "--detach", &base]);
+        std::fs::write(work.path().join("n.md"), b"noa\n").unwrap();
+        run(work.path(), &["add", "-A"]);
+        run(
+            work.path(),
+            &[
+                "commit",
+                "--quiet",
+                "-m",
+                "noa-diverge",
+                "--author=noa <n@x.local>",
+            ],
+        );
+        let local_tip = run_out(work.path(), &["rev-parse", "HEAD"]);
+        run(
+            work.path(),
+            &["push", "--quiet", "origin", "HEAD:refs/heads/master"],
+        );
+        assert_eq!(tip(&scratch, "refs/heads/master"), local_tip);
+        refetch_origin(&engine, &scratch).await;
+        let job = MirrorJobStore::new(Arc::clone(&engine.db))
+            .unwrap()
+            .get(&name)
+            .await
+            .unwrap()
+            .unwrap();
+        let report = engine.backflow_push(&job, &scratch).await.unwrap();
+        assert!(report.push.is_empty(), "{report:?}");
+        assert_eq!(report.diverged.len(), 1);
+        // MUT:w917-diverged-held — a forced glob would carry local_tip.
+        assert_eq!(
+            tip(&origin, "refs/heads/master"),
+            origin_tip,
+            "a diverged local overwrote the origin"
+        );
+        assert!(
+            report.to_string().contains("diverged=1 held=master"),
+            "{report}"
+        );
+    }
+    #[tokio::test]
+    async fn backflow_pushes_a_new_branch_noa_created() {
+        // No origin tip for the ref: a branch noa created — pushed.
+        let (_d, engine, name, scratch, origin) = backflow_fixture("bf-new").await;
+        let base = tip(&origin, "refs/heads/master");
+        run(&scratch, &["branch", "noa-only", &base]);
+        let job = MirrorJobStore::new(Arc::clone(&engine.db))
+            .unwrap()
+            .get(&name)
+            .await
+            .unwrap()
+            .unwrap();
+        let report = engine.backflow_push(&job, &scratch).await.unwrap();
+        assert_eq!(report.push.len(), 1, "{report:?}");
+        assert_eq!(
+            tip(&origin, "refs/heads/noa-only"),
+            base,
+            "the new branch did not reach the origin"
+        );
+        assert_eq!(
+            report.to_string(),
+            "pushed=1 unchanged=1 stale=0 diverged=0"
+        );
+    }
+
+    #[tokio::test]
+    async fn backflow_multi_ref_push_carries_the_good_head_and_not_the_stale_one() {
+        // One atomic push over several refs: `master` is stale (origin
+        // ahead), `noa-only` is new, `feature` is noa-ahead. The push must
+        // land the two noa-leading refs and leave master alone — and must
+        // not FAIL as a whole because of the stale one (the pre-W917 glob
+        // would have pushed all three, stale included).
+        let (_d, engine, name, scratch, origin) = backflow_fixture("bf-multi").await;
+        let base = tip(&origin, "refs/heads/master");
+        // master: origin advances, scratch stays at base (stale).
+        let master_origin = advance_origin(&origin, "master", "m.md", b"m\n");
+        // feature: origin has it at base; noa advances the local by a commit.
+        run(&origin, &["branch", "feature", &base]);
+        refetch_origin(&engine, &scratch).await;
+        run(
+            &scratch,
+            &[
+                "fetch",
+                "--quiet",
+                "origin",
+                "+refs/heads/feature:refs/heads/feature",
+            ],
+        );
+        let work = tempfile::tempdir().unwrap();
+        run(
+            work.path(),
+            &[
+                "clone",
+                "--quiet",
+                "--branch",
+                "feature",
+                scratch.to_str().unwrap(),
+                ".",
+            ],
+        );
+        std::fs::write(work.path().join("f.md"), b"f\n").unwrap();
+        run(work.path(), &["add", "-A"]);
+        run(
+            work.path(),
+            &[
+                "commit",
+                "--quiet",
+                "-m",
+                "noa-feature",
+                "--author=noa <n@x.local>",
+            ],
+        );
+        let feature_noa = run_out(work.path(), &["rev-parse", "HEAD"]);
+        run(
+            work.path(),
+            &["push", "--quiet", "origin", "feature:refs/heads/feature"],
+        );
+        set_local(&scratch, "refs/heads/feature", &feature_noa);
+        // noa-only: new on the scratch.
+        run(&scratch, &["branch", "noa-only", &base]);
+        let job = MirrorJobStore::new(Arc::clone(&engine.db))
+            .unwrap()
+            .get(&name)
+            .await
+            .unwrap()
+            .unwrap();
+        let report = engine.backflow_push(&job, &scratch).await.unwrap();
+        assert_eq!(report.push.len(), 2, "feature + noa-only: {report:?}");
+        assert_eq!(report.stale.len(), 1, "master held: {report:?}");
+        assert_eq!(
+            tip(&origin, "refs/heads/master"),
+            master_origin,
+            "stale master rewound the origin"
+        );
+        assert_eq!(
+            tip(&origin, "refs/heads/feature"),
+            feature_noa,
+            "noa-ahead feature did not land"
+        );
+        assert_eq!(
+            tip(&origin, "refs/heads/noa-only"),
+            base,
+            "new branch did not land"
+        );
+        assert!(
+            report.to_string().contains("stale=1") && report.to_string().contains("held=master"),
+            "{report}"
+        );
+    }
+
+    #[tokio::test]
+    async fn backflow_report_is_recorded_in_the_job_detail() {
+        // End to end through `run_job` with backflow on and nothing to
+        // push: the detail carries the report, beginning with `pushed=` so
+        // the pre-W917 `backflow=pushed` monitoring keeps matching.
+        let (_d, engine, name, _scratch, _origin) = backflow_fixture("bf-detail").await;
+        engine.run_job(&name).await.unwrap();
+        let job = MirrorJobStore::new(Arc::clone(&engine.db))
+            .unwrap()
+            .get(&name)
+            .await
+            .unwrap()
+            .unwrap();
+        let detail = job.last_detail.clone().unwrap();
+        // Nothing leads in this fixture, so the honest report is pushed=0;
+        // the detail carries the report and still begins with `backflow=pushed`
+        // so pre-W917 monitoring keeps matching.
+        assert!(
+            detail.contains("backflow=pushed=0 unchanged=1 stale=0 diverged=0"),
+            "detail: {detail}"
+        );
+        assert!(
+            job.last_status.as_deref() == Some("ok"),
+            "{:?}",
+            job.last_status
         );
     }
 }
